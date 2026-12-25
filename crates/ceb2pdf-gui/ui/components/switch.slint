@@ -1,0 +1,83 @@
+import { Theme } from "../theme.slint";
+
+export component AppleSwitch inherits Rectangle {
+    in-out property <bool> checked: false;
+    in property <bool> enabled: true;
+    callback toggled(bool);
+
+    width: 38px;
+    height: 22px;
+    border-radius: 11px;
+    background: checked ? Theme.accent : (Theme.dark-mode ? #3C404D : #D1D5DF);
+    opacity: enabled ? 1.0 : 0.45;
+
+    animate background { duration: 150ms; easing: ease-out; }
+
+    Rectangle {
+        x: checked ? parent.width - self.width - 2px : 2px;
+        y: 2px;
+        width: 18px;
+        height: 18px;
+        border-radius: 9px;
+        background: #FFFFFF;
+        drop-shadow-blur: 3px;
+        drop-shadow-offset-y: 1px;
+        drop-shadow-color: #00000028;
+
+        animate x { duration: 150ms; easing: ease-out; }
+    }
+
+    TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        clicked => {
+            root.checked = !root.checked;
+            root.toggled(root.checked);
+        }
+    }
+}
+
+export component SoftButton inherits Rectangle {
+    in property <string> label: "";
+    in property <bool> primary: false;
+    in property <bool> soft-accent: false;
+    in property <bool> enabled: true;
+    callback clicked();
+
+    height: 30px;
+    min-width: 64px;
+    border-radius: 7px;
+    border-width: (primary || soft-accent) ? 0px : 1px;
+    border-color: Theme.control-border;
+    background: primary
+        ? (ta.pressed ? Theme.accent-hover : (ta.has-hover ? Theme.accent-hover : Theme.accent))
+        : (soft-accent
+            ? (ta.has-hover ? (Theme.dark-mode ? #203F64 : #D9EAFE) : Theme.accent-soft-bg)
+            : (ta.has-hover ? Theme.sidebar-item-hover : Theme.control-bg));
+    opacity: enabled ? 1.0 : 0.45;
+
+    animate background { duration: 110ms; }
+
+    HorizontalLayout {
+        padding-left: 11px;
+        padding-right: 11px;
+        spacing: 5px;
+        alignment: center;
+
+        @children
+
+        if root.label != "" : Text {
+            text: root.label;
+            font-size: 12px;
+            font-weight: (root.primary || root.soft-accent) ? 500 : 400;
+            color: root.primary ? #FFFFFF : (root.soft-accent ? Theme.accent-soft-text : Theme.text-primary);
+            vertical-alignment: center;
+        }
+    }
+
+    ta := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}

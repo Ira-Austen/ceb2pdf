@@ -1,0 +1,32 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/ceb2pdf-core",
+    "crates/ceb2pdf-cli",
+    "crates/ceb2pdf-gui",
+]
+default-members = ["crates/ceb2pdf-cli", "crates/ceb2pdf-gui"]
+
+[workspace.package]
+version = "0.2.0"
+edition = "2024"
+license = "MIT"
+
+[workspace.dependencies]
+anyhow = "1"
+encoding_rs = "0.8"
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+
+[profile.dev]
+# Line tables only cuts PDB/DWARF size by 60%+ and speeds up linking dramatically.
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+# Pre-optimize third-party crates once so Slint software rendering & crypto run smoothly in dev builds.
+opt-level = 2
+debug = false
+
+[profile.release]
+lto = "thin"
+codegen-units = 16
+strip = "symbols"

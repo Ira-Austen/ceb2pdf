@@ -1,0 +1,31 @@
+[package]
+name = "ceb2pdf-gui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Cross-platform Slint desktop GUI for converting non-DRM CEB files to PDF, editable DOCX, and Markdown"
+build = "build.rs"
+
+[[bin]]
+name = "ceb2pdf"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+ceb2pdf-core = { path = "../ceb2pdf-core" }
+# Pure-Rust Slint stack (Winit + FemtoVG GPU + Software CPU fallback + winit-030 file drag-drop hook).
+# Excludes Skia C++ & Qt for fast compile times and rock-solid UOS 20 / Kylin V10 SP1 compatibility.
+slint = { version = "1", default-features = false, features = [
+    "std",
+    "compat-1-2",
+    "backend-winit",
+    "unstable-winit-030",
+    "renderer-femtovg",
+    "renderer-software",
+] }
+# On Linux, rfd defaults to pure-Rust xdg-portal + async-std (zero GTK3 dev deps),
+# with automatic runtime fallback to kdialog / zenity in dialog.rs.
+rfd = "0.15"
+
+[build-dependencies]
+slint-build = "1"

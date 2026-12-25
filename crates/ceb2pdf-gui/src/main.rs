@@ -1,0 +1,933 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod dialog;
+mod worker;
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::sync::{Arc, Mutex};
+use std::thread;
+
+use anyhow::Result;
+use ceb2pdf_core::docx::DocxOptions;
+use ceb2pdf_core::pdf::PdfOptions;
+use ceb2pdf_core::stamp::SealStamp;
+use ceb2pdf_core::toc::TocNode;
+use ceb2pdf_core::{CebInfo, ConvertOptions, OutputFormat, inspect_bytes};
+use slint::winit_030::{EventResult, WinitWindowAccessor, winit::event::WindowEvent};
+use slint::{ComponentHandle, Image, ModelRc, Rgba8Pixel, SharedPixelBuffer, SharedString, VecModel};
+
+use crate::worker::{BatchController, BatchJob, WorkerEvent};
+
+slint::include_modules!();
+
+#[derive(Debug, Clone)]
+struct TaskRecord {
+    id: i32,
+    path: PathBuf,
+    file_name: String,
+    file_size: u64,
+    status: i32, // 0=pending, 1=running, 2=done, 3=failed
+    progress: f32,
+    status_detail: String,
+    warning_text: String,
+    elapsed_text: String,
+    output_badge: String,
+    written_files: Vec<PathBuf>,
+    info: Option<CebInfo>,
+}
+
+struct AppState {
+    next_id: i32,
+    tasks: Vec<TaskRecord>,
+    active_filter: i32,
+    selected_id: i32,
+    custom_output_dir: Option<PathBuf>,
+    controller: BatchController,
+}
+
+impl AppState {
+    fn new() -> Self {
+        Self {
+            next_id: 1,
+            tasks: Vec::new(),
+            active_filter: 0,
+            selected_id: -1,
+            custom_output_dir: None,
+            controller: BatchController::new(),
+        }
+    }
+}
+
+fn platform_ui_font() -> &'static str {
+    #[cfg(target_os = "windows")]
+    {
+        "Microsoft YaHei UI"
+    }
+    #[cfg(target_os = "macos")]
+    {
+        "PingFang SC"
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        "Noto Sans CJK SC"
+    }
+}
+
+/// Generate a crisp Apple-style 64x64 rounded blue document app icon at runtime
+/// (zero external PNG asset needed, works identically on Windows/macOS/Linux).
+fn generate_app_icon() -> Image {
+    const SIZE: u32 = 64;
+    let mut buf = SharedPixelBuffer::<Rgba8Pixel>::new(SIZE, SIZE);
+    let pixels = buf.make_mut_slice();
+    let r = 14.0f32;
+    let half = (SIZE as f32) * 0.5;
+
+    for y in 0..SIZE {
+        for x in 0..SIZE {
+            let px = x as f32 + 0.5;
+            let py = y as f32 + 0.5;
+
+            // Signed distance to rounded square [2..62]
+            let dx = (px - half).abs() - (half - 2.0 - r);
+            let dy = (py - half).abs() - (half - 2.0 - r);
+            let dist = (dx.max(0.0).hypot(dy.max(0.0))) + dx.max(dy).min(0.0) - r;
+            if dist > 0.75 {
+                pixels[(y * SIZE + x) as usize] = Rgba8Pixel::new(0, 0, 0, 0);
+                continue;
+            }
+            let alpha = ((0.75 - dist).clamp(0.0, 1.0) * 255.0) as u8;
+
+            // Vertical Apple blue gradient (#2E9BFF -> #0066E5)
+            let t = (py / SIZE as f32).clamp(0.0, 1.0);
+            let mut cr = (46.0 * (1.0 - t) + 0.0 * t) as u8;
+            let mut cg = (155.0 * (1.0 - t) + 102.0 * t) as u8;
+            let mut cb = (255.0 * (1.0 - t) + 229.0 * t) as u8;
+
+            // White folded document sheet inside [17..47, 13..51] with top-right dog-ear
+            let in_doc = px >= 17.0 && px <= 47.0 && py >= 13.0 && py <= 51.0;
+            let cut_corner = (px - 37.0) + (13.0 - py) > 0.0 && px > 37.0 && py < 23.0;
+            if in_doc && !cut_corner {
+                let in_fold = px >= 37.0 && py <= 23.0;
+                if in_fold {
+                    cr = 212;
+                    cg = 230;
+                    cb = 252;
+                } else {
+                    cr = 255;
+                    cg = 255;
+                    cb = 255;
+                }
+                // Subtle horizontal document text lines
+                let line1 = py >= 26.0 && py <= 29.0 && px >= 22.0 && px <= 40.0;
+                let line2 = py >= 33.0 && py <= 36.0 && px >= 22.0 && px <= 42.0;
+                // Red seal accent dot on lower-right of document
+                let seal_d = (px - 38.0).hypot(py - 43.0);
+                if seal_d <= 4.6 {
+                    cr = 217;
+                    cg = 56;
+                    cb = 58;
+                } else if line1 || line2 {
+                    cr = 152;
+                    cg = 186;
+                    cb = 232;
+                }
+            }
+
+            pixels[(y * SIZE + x) as usize] = Rgba8Pixel::new(cr, cg, cb, alpha);
+        }
+    }
+
+    Image::from_rgba8(buf)
+}
+
+fn main() -> Result<()> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut initial_files: Vec<PathBuf> = Vec::new();
+    let mut force_software = false;
+    let mut force_gpu = false;
+
+    for arg in args {
+        if arg == "--software-render" {
+            force_software = true;
+        } else if arg == "--gpu-render" {
+            force_gpu = true;
+        } else {
+            let p = PathBuf::from(&arg);
+            if p.exists() {
+                initial_files.push(p);
+            }
+        }
+    }
+
+    // On Windows, Slint's Software renderer produces significantly sharper CJK text
+    // at 100%/125% DPI than FemtoVG's unhinted OpenGL glyph atlas (and avoids GPU driver
+    // quirks on older systems). Users can still override via SLINT_BACKEND or --gpu-render.
+    let env_backend_set = std::env::var("SLINT_BACKEND").is_ok();
+    let use_software = force_software
+        || (!force_gpu && !env_backend_set && cfg!(target_os = "windows"));
+
+    if use_software {
+        // SAFETY: called single-threaded before Slint initializes any threads/backends.
+        unsafe {
+            std::env::set_var("SLINT_BACKEND", "winit-software");
+        }
+    }
+
+    let ui = AppWindow::new()?;
+    ui.set_ui_font_family(platform_ui_font().into());
+    ui.set_window_icon(generate_app_icon());
+
+    let cpu_count = thread::available_parallelism()
+        .map(|n| n.get() as i32)
+        .unwrap_or(4);
+    ui.set_max_threads(cpu_count.max(2));
+    ui.set_worker_threads(cpu_count.clamp(2, 6));
+    ui.set_platform_info(
+        format!(
+            "{} / {} · ceb2pdf v{}",
+            std::env::consts::OS,
+            std::env::consts::ARCH,
+            env!("CARGO_PKG_VERSION")
+        )
+        .into(),
+    );
+    ui.set_renderer_info(
+        if use_software
+            || std::env::var("SLINT_BACKEND")
+                .map(|v| v.contains("software"))
+                .unwrap_or(false)
+        {
+            "Winit + Software (高清抗锯齿 CPU 渲染 · 零 GPU 依赖)".into()
+        } else {
+            "Winit + FemtoVG GPU（异常自动降级 Software CPU）".into()
+        },
+    );
+
+    let state = Arc::new(Mutex::new(AppState::new()));
+
+    // Helper: add files/folders and trigger async inspection
+    let enqueue_paths = {
+        let state = Arc::clone(&state);
+        let ui_weak = ui.as_weak();
+        move |raw_paths: Vec<PathBuf>| {
+            let mut expanded = Vec::new();
+            for p in raw_paths {
+                if p.is_dir() {
+                    collect_ceb_dir(&p, &mut expanded);
+                } else {
+                    expanded.push(p);
+                }
+            }
+
+            let mut added: Vec<(i32, PathBuf)> = Vec::new();
+            {
+                let mut st = state.lock().unwrap();
+                for path in expanded {
+                    if !path
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|e| e.eq_ignore_ascii_case("ceb"))
+                    {
+                        continue;
+                    }
+                    if st.tasks.iter().any(|t| t.path == path) {
+                        continue;
+                    }
+                    let id = st.next_id;
+                    st.next_id += 1;
+                    let file_name = path
+                        .file_name()
+                        .map(|s| s.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| path.display().to_string());
+                    let file_size = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+                    st.tasks.push(TaskRecord {
+                        id,
+                        path: path.clone(),
+                        file_name,
+                        file_size,
+                        status: 0,
+                        progress: 0.0,
+                        status_detail: String::new(),
+                        warning_text: String::new(),
+                        elapsed_text: String::new(),
+                        output_badge: "PDF".to_string(),
+                        written_files: Vec::new(),
+                        info: None,
+                    });
+                    if st.selected_id < 0 {
+                        st.selected_id = id;
+                    }
+                    added.push((id, path));
+                }
+            }
+
+            if let Some(ui) = ui_weak.upgrade() {
+                sync_ui(&ui, &state.lock().unwrap());
+            }
+
+            // Inspect added CEB files on a background thread so UI stays responsive.
+            for (id, path) in added {
+                let st_bg = Arc::clone(&state);
+                let weak_bg = ui_weak.clone();
+                thread::spawn(move || {
+                    let inspected = fs::read(&path).ok().and_then(|b| inspect_bytes(&b).ok());
+                    let _ = slint::invoke_from_event_loop(move || {
+                        let mut st = st_bg.lock().unwrap();
+                        if let Some(task) = st.tasks.iter_mut().find(|t| t.id == id) {
+                            task.info = inspected;
+                        }
+                        if let Some(ui) = weak_bg.upgrade() {
+                            sync_ui(&ui, &st);
+                        }
+                    });
+                });
+            }
+        }
+    };
+
+    // Native OS Drag-and-Drop (supports dropping .ceb files or folders onto the window)
+    {
+        let enqueue = enqueue_paths.clone();
+        let ui_weak = ui.as_weak();
+        ui.window().on_winit_window_event(move |_win, event| {
+            match event {
+                WindowEvent::HoveredFile(_) => {
+                    if let Some(ui) = ui_weak.upgrade() {
+                        ui.set_is_dragging_file(true);
+                    }
+                }
+                WindowEvent::HoveredFileCancelled => {
+                    if let Some(ui) = ui_weak.upgrade() {
+                        ui.set_is_dragging_file(false);
+                    }
+                }
+                WindowEvent::DroppedFile(path) => {
+                    if let Some(ui) = ui_weak.upgrade() {
+                        ui.set_is_dragging_file(false);
+                        ui.set_active_tab(0);
+                    }
+                    enqueue(vec![path.clone()]);
+                }
+                _ => {}
+            }
+            EventResult::Propagate
+        });
+    }
+
+    // Add Files
+    {
+        let enqueue = enqueue_paths.clone();
+        ui.on_add_files(move || {
+            let files = dialog::pick_ceb_files();
+            if !files.is_empty() {
+                enqueue(files);
+            }
+        });
+    }
+
+    // Add Folder
+    {
+        let enqueue = enqueue_paths.clone();
+        ui.on_add_folder(move || {
+            if let Some(dir) = dialog::pick_folder("选择包含 CEB 文件的文件夹") {
+                enqueue(vec![dir]);
+            }
+        });
+    }
+
+    // Clear tasks
+    {
+        let state = Arc::clone(&state);
+        let ui_weak = ui.as_weak();
+        ui.on_clear_tasks(move || {
+            let mut st = state.lock().unwrap();
+            st.tasks.clear();
+            st.selected_id = -1;
+            if let Some(ui) = ui_weak.upgrade() {
+                sync_ui(&ui, &st);
+            }
+        });
+    }
+
+    // Browse / Reset output dir
+    {
+        let state = Arc::clone(&state);
+        let ui_weak = ui.as_weak();
+        ui.on_browse_output_dir(move || {
+            if let Some(dir) = dialog::pick_folder("选择导出目录") {
+                let disp = dir.display().to_string();
+                let mut st = state.lock().unwrap();
+                st.custom_output_dir = Some(dir);
+                if let Some(ui) = ui_weak.upgrade() {
+                    ui.set_output_dir_display(disp.into());
+                    ui.set_has_custom_output_dir(true);
+                }
+            }
+        });
+    }
+    {
+        let state = Arc::clone(&state);
+        let ui_weak = ui.as_weak();
+        ui.on_reset_output_dir(move || {
+            let mut st = state.lock().unwrap();
+            st.custom_output_dir = None;
+            if let Some(ui) = ui_weak.upgrade() {
+                ui.set_output_dir_display("与源文件同目录".into());
+                ui.set_has_custom_output_dir(false);
+            }
+        });
+    }
+
+    // Filter changed
+    {
+        let state = Arc::clone(&state);
+        let ui_weak = ui.as_weak();
+        ui.on_filter_changed(move |idx| {
+            let mut st = state.lock().unwrap();
+            st.active_filter = idx;
+            if let Some(ui) = ui_weak.upgrade() {
+                sync_ui(&ui, &st);
+            }
+        });
+    }
+
+    // Select task -> updates passport & opens detail if clicked again
+    {
+        let state = Arc::clone(&state);
+        let ui_weak = ui.as_weak();
+        ui.on_select_task(move |id| {
+            let mut st = state.lock().unwrap();
+            let already = st.selected_id == id;
+            st.selected_id = id;
+            if let Some(ui) = ui_weak.upgrade() {
+                sync_ui(&ui, &st);
+                if already {
+                    ui.set_active_tab(1);
+                }
+            }
+        });
+    }
+
+    // Remove task
+    {
+        let state = Arc::clone(&state);
+        let ui_weak = ui.as_weak();
+        ui.on_remove_task(move |id| {
+            let mut st = state.lock().unwrap();
+            st.tasks.retain(|t| t.id != id);
+            if st.selected_id == id {
+                st.selected_id = st.tasks.first().map(|t| t.id).unwrap_or(-1);
+            }
+            if let Some(ui) = ui_weak.upgrade() {
+                sync_ui(&ui, &st);
+            }
+        });
+    }
+
+    // Cancel running task
+    {
+        let state = Arc::clone(&state);
+        ui.on_cancel_task(move |id| {
+            let st = state.lock().unwrap();
+            st.controller.cancel_task(id);
+        });
+    }
+
+    // Open / Reveal output
+    {
+        let state = Arc::clone(&state);
+        ui.on_open_task_output(move |id| {
+            let st = state.lock().unwrap();
+            if let Some(task) = st.tasks.iter().find(|t| t.id == id) {
+                if let Some(first) = task.written_files.first() {
+                    dialog::open_file(first);
+                }
+            }
+        });
+    }
+    {
+        let state = Arc::clone(&state);
+        ui.on_reveal_task_output(move |id| {
+            let st = state.lock().unwrap();
+            if let Some(task) = st.tasks.iter().find(|t| t.id == id) {
+                if let Some(first) = task.written_files.first() {
+                    dialog::reveal_in_file_manager(first);
+                }
+            }
+        });
+    }
+
+    // Format selector
+    {
+        let ui_weak = ui.as_weak();
+        ui.on_cycle_format(move || {
+            if let Some(ui) = ui_weak.upgrade() {
+                let next = (ui.get_output_format_index() + 1) % 4;
+                ui.set_output_format_index(next);
+            }
+        });
+    }
+    {
+        let ui_weak = ui.as_weak();
+        ui.on_set_format(move |idx| {
+            if let Some(ui) = ui_weak.upgrade() {
+                ui.set_output_format_index(idx.clamp(0, 3));
+            }
+        });
+    }
+
+    // Theme & worker threads
+    {
+        let ui_weak = ui.as_weak();
+        ui.on_toggle_theme(move || {
+            if let Some(ui) = ui_weak.upgrade() {
+                let theme = ui.global::<Theme>();
+                theme.set_dark_mode(!theme.get_dark_mode());
+            }
+        });
+    }
+    {
+        let ui_weak = ui.as_weak();
+        ui.on_set_worker_threads(move |n| {
+            if let Some(ui) = ui_weak.upgrade() {
+                let max = ui.get_max_threads().max(1);
+                ui.set_worker_threads(n.clamp(1, max));
+            }
+        });
+    }
+
+    // Pause / Resume batch
+    {
+        let state = Arc::clone(&state);
+        let ui_weak = ui.as_weak();
+        ui.on_toggle_pause(move || {
+            let st = state.lock().unwrap();
+            let next = !st.controller.is_paused();
+            st.controller.set_paused(next);
+            if let Some(ui) = ui_weak.upgrade() {
+                ui.set_is_paused(next);
+            }
+        });
+    }
+
+    // Start Batch Conversion
+    {
+        let state = Arc::clone(&state);
+        let ui_weak = ui.as_weak();
+        ui.on_start_batch(move || {
+            let Some(ui) = ui_weak.upgrade() else {
+                return;
+            };
+            let format = match ui.get_output_format_index() {
+                0 => OutputFormat::Pdf,
+                1 => OutputFormat::Docx,
+                2 => OutputFormat::PdfAndDocx,
+                _ => OutputFormat::Markdown,
+            };
+            let badge = match format {
+                OutputFormat::Pdf => "PDF",
+                OutputFormat::Docx => "DOC",
+                OutputFormat::PdfAndDocx => "ALL",
+                OutputFormat::Markdown | OutputFormat::All => "MD",
+            }
+            .to_string();
+
+            let raw_pwd = ui.get_opt_password().to_string();
+            let password = if raw_pwd.is_empty() {
+                None
+            } else {
+                Some(raw_pwd)
+            };
+            let opts = ConvertOptions {
+                format,
+                pdf: PdfOptions {
+                    normalize_fonts: ui.get_opt_normalize_fonts(),
+                    verify_streams: ui.get_opt_verify_streams(),
+                    embed_stamps: ui.get_opt_embed_stamps(),
+                    embed_toc: ui.get_opt_embed_toc(),
+                    password,
+                },
+                docx: DocxOptions {
+                    preserve_page_breaks: ui.get_opt_docx_page_breaks(),
+                },
+            };
+            let threads = ui.get_worker_threads().max(1) as usize;
+
+            let jobs: Vec<BatchJob> = {
+                let mut st = state.lock().unwrap();
+                st.controller.reset();
+                let out_dir = st.custom_output_dir.clone();
+                let mut list = Vec::new();
+                for task in &mut st.tasks {
+                    if task.status != 1 {
+                        task.status = 0;
+                        task.progress = 0.0;
+                        task.status_detail.clear();
+                        task.warning_text.clear();
+                        task.elapsed_text.clear();
+                        task.output_badge = badge.clone();
+                        list.push(BatchJob {
+                            id: task.id,
+                            input_path: task.path.clone(),
+                            output_dir: out_dir.clone(),
+                            options: opts.clone(),
+                        });
+                    }
+                }
+                list
+            };
+
+            if jobs.is_empty() {
+                return;
+            }
+
+            ui.set_is_converting(true);
+            ui.set_is_paused(false);
+            sync_ui(&ui, &state.lock().unwrap());
+
+            let st_cb = Arc::clone(&state);
+            let weak_cb = ui_weak.clone();
+            let st = state.lock().unwrap();
+            st.controller.start_batch(jobs, threads, move |event| {
+                let st_ev = Arc::clone(&st_cb);
+                let weak_ev = weak_cb.clone();
+                let _ = slint::invoke_from_event_loop(move || {
+                    let mut st = st_ev.lock().unwrap();
+                    match event {
+                        WorkerEvent::Started { id } => {
+                            if let Some(t) = st.tasks.iter_mut().find(|t| t.id == id) {
+                                t.status = 1;
+                                t.progress = 0.15;
+                            }
+                        }
+                        WorkerEvent::Progress {
+                            id,
+                            progress,
+                            detail,
+                        } => {
+                            if let Some(t) = st.tasks.iter_mut().find(|t| t.id == id) {
+                                t.progress = progress;
+                                t.status_detail = detail;
+                            }
+                        }
+                        WorkerEvent::Finished {
+                            id,
+                            written_files,
+                            elapsed_ms,
+                            summary,
+                            warnings,
+                        } => {
+                            if let Some(t) = st.tasks.iter_mut().find(|t| t.id == id) {
+                                t.status = 2;
+                                t.progress = 1.0;
+                                t.written_files = written_files;
+                                t.status_detail = summary;
+                                t.warning_text = warnings.join("；");
+                                t.elapsed_text = format_elapsed(elapsed_ms);
+                            }
+                        }
+                        WorkerEvent::Failed { id, error } => {
+                            if let Some(t) = st.tasks.iter_mut().find(|t| t.id == id) {
+                                t.status = 3;
+                                t.progress = 0.0;
+                                t.status_detail = error;
+                            }
+                        }
+                        WorkerEvent::Cancelled { id } => {
+                            if let Some(t) = st.tasks.iter_mut().find(|t| t.id == id) {
+                                t.status = 0;
+                                t.progress = 0.0;
+                                t.status_detail = "已取消".to_string();
+                            }
+                        }
+                        WorkerEvent::BatchDone => {
+                            if let Some(ui) = weak_ev.upgrade() {
+                                ui.set_is_converting(false);
+                                ui.set_is_paused(false);
+                            }
+                        }
+                    }
+                    if let Some(ui) = weak_ev.upgrade() {
+                        sync_ui(&ui, &st);
+                    }
+                });
+            });
+        });
+    }
+
+    // Load any files passed via command line arguments
+    if !initial_files.is_empty() {
+        enqueue_paths(initial_files);
+    }
+
+    ui.run()?;
+    Ok(())
+}
+
+fn sync_ui(ui: &AppWindow, st: &AppState) {
+    let total = st.tasks.len() as i32;
+    let running = st.tasks.iter().filter(|t| t.status == 1).count() as i32;
+    let done = st.tasks.iter().filter(|t| t.status == 2).count() as i32;
+    let pending = st.tasks.iter().filter(|t| t.status == 0).count() as i32;
+
+    ui.set_count_all(total);
+    ui.set_count_running(running);
+    ui.set_count_done(done);
+    ui.set_count_pending(pending);
+    ui.set_selected_task_id(st.selected_id);
+
+    let total_bytes: u64 = st.tasks.iter().map(|t| t.file_size).sum();
+    let summary = if total == 0 {
+        "请拖放或添加 .ceb 文件开始转换".to_string()
+    } else if running > 0 {
+        format!(
+            "正在转换 {}/{} 个文件 · 总大小 {}",
+            done + running,
+            total,
+            format_size(total_bytes)
+        )
+    } else if done > 0 && done == total {
+        let warn_count = st
+            .tasks
+            .iter()
+            .filter(|t| t.status == 2 && !t.warning_text.is_empty())
+            .count();
+        if warn_count > 0 {
+            format!(
+                "全部 {} 个文件转换完成（{} 个无文本层，建议优先转 PDF） · 总大小 {}",
+                done,
+                warn_count,
+                format_size(total_bytes)
+            )
+        } else {
+            format!(
+                "全部 {} 个文件转换完成 · 总大小 {}",
+                done,
+                format_size(total_bytes)
+            )
+        }
+    } else {
+        format!(
+            "已选 {} 个文件 · 总大小 {}",
+            total,
+            format_size(total_bytes)
+        )
+    };
+    ui.set_bottom_summary(summary.into());
+
+    let visible: Vec<TaskItem> = st
+        .tasks
+        .iter()
+        .filter(|t| match st.active_filter {
+            1 => t.status == 1,
+            2 => t.status == 2,
+            3 => t.status == 0,
+            _ => true,
+        })
+        .map(record_to_ui_item)
+        .collect();
+    ui.set_visible_tasks(ModelRc::from(Rc::new(VecModel::from(visible))));
+
+    // Update Document Passport & Seal Preview (Tab 1)
+    if let Some(sel) = st.tasks.iter().find(|t| t.id == st.selected_id) {
+        ui.set_detail_has_selection(true);
+        ui.set_detail_file_name(sel.file_name.clone().into());
+        ui.set_detail_file_path(sel.path.display().to_string().into());
+        if let Some(ref info) = sel.info {
+            ui.set_detail_ceb_version(
+                format!("CEB {}.{:02}", info.version_major, info.version_minor).into(),
+            );
+            ui.set_detail_cipher(
+                info.stream_algorithm
+                    .map(|a| a.name().to_string())
+                    .unwrap_or_else(|| "无流加密".to_string())
+                    .into(),
+            );
+            ui.set_detail_protection(
+                if info.is_drm {
+                    "DRM 加密（不支持）"
+                } else {
+                    "非 DRM 公开文档"
+                }
+                .into(),
+            );
+            if let Some(ref pdf) = info.pdf {
+                ui.set_detail_pages(pdf.page_count as i32);
+                ui.set_detail_streams(pdf.stream_count as i32);
+                ui.set_detail_fonts(pdf.fonts.join(" · ").into());
+            } else {
+                ui.set_detail_pages(0);
+                ui.set_detail_streams(0);
+                ui.set_detail_fonts(SharedString::default());
+            }
+
+            if let Some(stamp) = info.stamps.first() {
+                ui.set_detail_has_stamp(true);
+                ui.set_detail_stamp_image(stamp_to_slint_image(stamp));
+                ui.set_detail_stamp_meta(
+                    format!(
+                        "签章人：{} · 第 {} 页 · 原始尺寸 {}×{} · 坐标 ({:.0}, {:.0})–({:.0}, {:.0})",
+                        stamp.signer.as_deref().unwrap_or("未标注"),
+                        stamp.page,
+                        stamp.width,
+                        stamp.height,
+                        stamp.rect.left,
+                        stamp.rect.top,
+                        stamp.rect.right,
+                        stamp.rect.bottom
+                    )
+                    .into(),
+                );
+            } else {
+                ui.set_detail_has_stamp(false);
+                ui.set_detail_stamp_meta(SharedString::default());
+            }
+
+            let mut toc_flat = Vec::new();
+            flatten_toc_preview(&info.toc_tree, 0, &mut toc_flat);
+            ui.set_detail_toc_items(ModelRc::from(Rc::new(VecModel::from(toc_flat))));
+        } else {
+            ui.set_detail_ceb_version("解析中...".into());
+            ui.set_detail_cipher("-".into());
+            ui.set_detail_protection("-".into());
+            ui.set_detail_pages(0);
+            ui.set_detail_fonts(SharedString::default());
+            ui.set_detail_has_stamp(false);
+            ui.set_detail_toc_items(ModelRc::default());
+        }
+
+        let outs: Vec<String> = sel
+            .written_files
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect();
+        ui.set_detail_warning_text(sel.warning_text.clone().into());
+        ui.set_detail_outputs_text(outs.join("\n").into());
+    } else {
+        ui.set_detail_has_selection(false);
+        ui.set_detail_has_stamp(false);
+        ui.set_detail_warning_text(SharedString::default());
+        ui.set_detail_toc_items(ModelRc::default());
+    }
+}
+
+fn record_to_ui_item(t: &TaskRecord) -> TaskItem {
+    let (pages, ver, cipher, is_drm, is_password_protected, stamp_cnt, signer, toc_cnt) = match &t.info {
+        Some(info) => (
+            info.pdf.as_ref().map(|p| p.page_count as i32).unwrap_or(0),
+            format!("CEB {}.{:02}", info.version_major, info.version_minor),
+            info.stream_algorithm
+                .map(|a| a.name().to_string())
+                .unwrap_or_default(),
+            info.is_drm,
+            info.pdf
+                .as_ref()
+                .and_then(|p| p.encrypt_filter.as_deref())
+                .is_some_and(|f| f == "SECURITY_CEB" || f == "Standard"),
+            info.stamps.len() as i32,
+            info.stamps
+                .first()
+                .and_then(|s| s.signer.clone())
+                .unwrap_or_default(),
+            info.toc_entries.len() as i32,
+        ),
+        None => (0, String::new(), String::new(), false, false, 0, String::new(), 0),
+    };
+
+    let primary_out = t
+        .written_files
+        .first()
+        .map(|p| p.display().to_string())
+        .unwrap_or_default();
+    let open_label = match t
+        .written_files
+        .first()
+        .and_then(|p| p.extension())
+        .and_then(|e| e.to_str())
+    {
+        Some("docx") => "打开 Word",
+        Some("pdf") => "打开 PDF",
+        Some("md") => "打开 MD",
+        _ => "打开文件",
+    };
+
+    TaskItem {
+        id: t.id,
+        file_name: t.file_name.clone().into(),
+        file_path: t.path.display().to_string().into(),
+        size_text: format_size(t.file_size).into(),
+        page_count: pages,
+        ceb_version: ver.into(),
+        cipher_name: cipher.into(),
+        is_drm,
+        is_password_protected,
+        stamp_count: stamp_cnt,
+        stamp_signer: signer.into(),
+        toc_count: toc_cnt,
+        status: t.status,
+        progress: t.progress,
+        status_detail: t.status_detail.clone().into(),
+        has_warning: !t.warning_text.is_empty(),
+        warning_text: t.warning_text.clone().into(),
+        elapsed_text: t.elapsed_text.clone().into(),
+        output_badge: t.output_badge.clone().into(),
+        primary_output_path: primary_out.into(),
+        open_button_label: open_label.into(),
+    }
+}
+
+fn stamp_to_slint_image(stamp: &SealStamp) -> Image {
+    let mut buf = SharedPixelBuffer::<Rgba8Pixel>::new(stamp.width, stamp.height);
+    let dst = buf.make_mut_bytes();
+    let n = dst.len().min(stamp.rgba.len());
+    dst[..n].copy_from_slice(&stamp.rgba[..n]);
+    Image::from_rgba8(buf)
+}
+
+fn flatten_toc_preview(nodes: &[TocNode], depth: i32, out: &mut Vec<TocPreviewItem>) {
+    for node in nodes {
+        out.push(TocPreviewItem {
+            indent: depth.min(4),
+            title: node.entry.title.clone().into(),
+            page: node.entry.page as i32,
+        });
+        flatten_toc_preview(&node.children, depth + 1, out);
+    }
+}
+
+fn collect_ceb_dir(dir: &Path, out: &mut Vec<PathBuf>) {
+    if let Ok(rd) = fs::read_dir(dir) {
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                collect_ceb_dir(&p, out);
+            } else if p
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("ceb"))
+            {
+                out.push(p);
+            }
+        }
+    }
+}
+
+fn format_size(bytes: u64) -> String {
+    if bytes >= 1024 * 1024 {
+        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    } else if bytes >= 1024 {
+        format!("{:.1} KB", bytes as f64 / 1024.0)
+    } else {
+        format!("{} B", bytes)
+    }
+}
+
+fn format_elapsed(ms: u128) -> String {
+    if ms >= 1000 {
+        format!("{:.2}s", ms as f64 / 1000.0)
+    } else {
+        format!("{}ms", ms)
+    }
+}

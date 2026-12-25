@@ -1,0 +1,278 @@
+// Pure-vector SVG Path icon library (24x24 viewBox, zero system-font symbol glyphs).
+// Guarantees identical crisp rendering on Windows, macOS, UOS 20, and Kylin V10 SP1.
+
+export component IconFile inherits Path {
+    in property <color> color: #6E6E73;
+    width: 16px;
+    height: 16px;
+    viewbox-width: 24;
+    viewbox-height: 24;
+    stroke: color;
+    stroke-width: 1.8px;
+    stroke-line-cap: round;
+    stroke-line-join: round;
+    fill: transparent;
+    commands: "M 14 2 H 6 C 4.9 2 4 2.9 4 4 V 20 C 4 21.1 4.9 22 6 22 H 18 C 19.1 22 20 21.1 20 20 V 8 Z M 14 2 V 8 H 20 M 8 13 H 16 M 8 17 H 13";
+}
+
+export component IconRefresh inherits Path {
+    in property <color> color: #6E6E73;
+    width: 16px;
+    height: 16px;
+    viewbox-width: 24;
+    viewbox-height: 24;
+    stroke: color;
+    stroke-width: 1.9px;
+    stroke-line-cap: round;
+    stroke-line-join: round;
+    fill: transparent;
+    commands: "M 20 11 A 8 8 0 0 0 6.3 5.3 L 4 8 M 4 4 V 8 H 8 M 4 13 A 8 8 0 0 0 17.7 18.7 L 20 16 M 20 20 V 16 H 16";
+}
+
+export component IconCheckCircle inherits Rectangle {
+    in property <color> bg: #28C840;
+    in property <color> check-color: #FFFFFF;
+    width: 16px;
+    height: 16px;
+    border-radius: 8px;
+    background: bg;
+
+    Path {
+        width: 10px;
+        height: 10px;
+        x: 3px;
+        y: 3px;
+        viewbox-width: 24;
+        viewbox-height: 24;
+        stroke: root.check-color;
+        stroke-width: 3px;
+        stroke-line-cap: round;
+        stroke-line-join: round;
+        fill: transparent;
+        commands: "M 4 12.5 L 9.5 18 L 20 6.5";
+    }
+}
+
+export component IconClock inherits Path {
+    in property <color> color: #6E6E73;
+    width: 16px;
+    height: 16px;
+    viewbox-width: 24;
+    viewbox-height: 24;
+    stroke: color;
+    stroke-width: 1.8px;
+    stroke-line-cap: round;
+    stroke-line-join: round;
+    fill: transparent;
+    commands: "M 12 21 A 9 9 0 1 0 12 3 A 9 9 0 1 0 12 21 Z M 12 7 V 12 L 15.5 14";
+}
+
+export component IconCheck inherits Path {
+    in property <color> color: #1B7F42;
+    width: 12px;
+    height: 12px;
+    viewbox-width: 24;
+    viewbox-height: 24;
+    stroke: color;
+    stroke-width: 2.6px;
+    stroke-line-cap: round;
+    stroke-line-join: round;
+    fill: transparent;
+    commands: "M 4 12.5 L 9.5 18 L 20 6.5";
+}
+
+export component IconClose inherits Path {
+    in property <color> color: #6E6E73;
+    width: 12px;
+    height: 12px;
+    viewbox-width: 24;
+    viewbox-height: 24;
+    stroke: color;
+    stroke-width: 2.4px;
+    stroke-line-cap: round;
+    fill: transparent;
+    commands: "M 6 6 L 18 18 M 18 6 L 6 18";
+}
+
+export component IconPlus inherits Path {
+    in property <color> color: #0066E5;
+    width: 14px;
+    height: 14px;
+    viewbox-width: 24;
+    viewbox-height: 24;
+    stroke: color;
+    stroke-width: 2.2px;
+    stroke-line-cap: round;
+    fill: transparent;
+    commands: "M 12 5 V 19 M 5 12 H 19";
+}
+
+export component IconMinus inherits Path {
+    in property <color> color: #1D1D1F;
+    width: 14px;
+    height: 14px;
+    viewbox-width: 24;
+    viewbox-height: 24;
+    stroke: color;
+    stroke-width: 2.2px;
+    stroke-line-cap: round;
+    fill: transparent;
+    commands: "M 5 12 H 19";
+}
+
+export component IconFolder inherits Path {
+    in property <color> color: #1D1D1F;
+    width: 14px;
+    height: 14px;
+    viewbox-width: 24;
+    viewbox-height: 24;
+    stroke: color;
+    stroke-width: 1.8px;
+    stroke-line-cap: round;
+    stroke-line-join: round;
+    fill: transparent;
+    commands: "M 3 7 C 3 5.9 3.9 5 5 5 H 9.5 L 11.5 7.5 H 19 C 20.1 7.5 21 8.4 21 9.5 V 18 C 21 19.1 20.1 20 19 20 H 5 C 3.9 20 3 19.1 3 18 Z";
+}
+
+export component IconTrash inherits Path {
+    in property <color> color: #1D1D1F;
+    width: 14px;
+    height: 14px;
+    viewbox-width: 24;
+    viewbox-height: 24;
+    stroke: color;
+    stroke-width: 1.8px;
+    stroke-line-cap: round;
+    stroke-line-join: round;
+    fill: transparent;
+    commands: "M 4 7 H 20 M 9 7 V 4 H 15 V 7 M 6 7 L 7 20 C 7 20.6 7.5 21 8 21 H 16 C 16.5 21 17 20.6 17 20 L 18 7 M 10 11 V 17 M 14 11 V 17";
+}
+
+export component IconArrowRight inherits Path {
+    in property <color> color: #8E95A2;
+    width: 20px;
+    height: 20px;
+    viewbox-width: 24;
+    viewbox-height: 24;
+    stroke: color;
+    stroke-width: 2px;
+    stroke-line-cap: round;
+    stroke-line-join: round;
+    fill: transparent;
+    commands: "M 4 12 H 20 M 14 6 L 20 12 L 14 18";
+}
+
+export component IconChevronUpDown inherits Path {
+    in property <color> color: #8E95A2;
+    width: 14px;
+    height: 14px;
+    viewbox-width: 24;
+    viewbox-height: 24;
+    stroke: color;
+    stroke-width: 2px;
+    stroke-line-cap: round;
+    stroke-line-join: round;
+    fill: transparent;
+    commands: "M 8 9 L 12 5 L 16 9 M 8 15 L 12 19 L 16 15";
+}
+
+export component IconPause inherits Path {
+    in property <color> color: #1D1D1F;
+    width: 13px;
+    height: 13px;
+    viewbox-width: 24;
+    viewbox-height: 24;
+    fill: color;
+    commands: "M 6 4 H 10 V 20 H 6 Z M 14 4 H 18 V 20 H 14 Z";
+}
+
+export component IconPlay inherits Path {
+    in property <color> color: #1D1D1F;
+    width: 13px;
+    height: 13px;
+    viewbox-width: 24;
+    viewbox-height: 24;
+    fill: color;
+    commands: "M 6 4 L 20 12 L 6 20 Z";
+}
+
+export component IconBolt inherits Path {
+    in property <color> color: #007AFF;
+    width: 13px;
+    height: 13px;
+    viewbox-width: 24;
+    viewbox-height: 24;
+    fill: color;
+    commands: "M 13 2 L 4 14 H 11 L 10 22 L 20 10 H 13 Z";
+}
+
+// Folded-corner document badge used in Drop Zone and Task Cards
+export component DocTypeGlyph inherits Rectangle {
+    in property <string> label: "CEB";
+    in property <color> stroke-color: #6B7485;
+    in property <color> fill-color: #F4F6FA;
+    in property <color> badge-bg: #6B7485;
+    in property <color> badge-fg: #FFFFFF;
+    in property <bool> show-badge: true;
+
+    width: 40px;
+    height: 46px;
+
+    // Document body outline with dog-ear fold
+    Path {
+        width: parent.width;
+        height: parent.height;
+        viewbox-width: 40;
+        viewbox-height: 46;
+        fill: root.fill-color;
+        stroke: root.stroke-color;
+        stroke-width: 1.8px;
+        stroke-line-join: round;
+        commands: "M 6 2 H 26 L 35 11 V 41 C 35 42.7 33.7 44 32 44 H 6 C 4.3 44 3 42.7 3 41 V 5 C 3 3.3 4.3 2 6 2 Z";
+    }
+
+    // Folded corner crease
+    Path {
+        width: parent.width;
+        height: parent.height;
+        viewbox-width: 40;
+        viewbox-height: 46;
+        fill: transparent;
+        stroke: root.stroke-color;
+        stroke-width: 1.6px;
+        stroke-line-join: round;
+        commands: "M 26 2 V 11 H 35";
+    }
+
+    // Subtle text lines
+    Path {
+        width: parent.width;
+        height: parent.height;
+        viewbox-width: 40;
+        viewbox-height: 46;
+        fill: transparent;
+        stroke: root.stroke-color;
+        stroke-width: 1.5px;
+        stroke-line-cap: round;
+        opacity: 0.45;
+        commands: "M 9 16 H 23 M 9 21 H 29";
+    }
+
+    if root.show-badge : Rectangle {
+        x: 5px;
+        y: 26px;
+        width: 28px;
+        height: 14px;
+        border-radius: 3px;
+        background: root.badge-bg;
+
+        Text {
+            text: root.label;
+            font-size: 9px;
+            font-weight: 600;
+            color: root.badge-fg;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+    }
+}

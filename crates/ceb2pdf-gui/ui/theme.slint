@@ -1,0 +1,53 @@
+export global Theme {
+    in-out property <bool> dark-mode: false;
+
+    // Surface palette (Light = macOS Finder/Compressor studio matching reference mockup; Dark = macOS Sequoia Dark)
+    out property <color> window-bg: dark-mode ? #17181B : #FFFFFF;
+    out property <color> sidebar-bg: dark-mode ? #1F2127 : #EFF2F7;
+    out property <color> sidebar-divider: dark-mode ? #2E313A : #E0E4EC;
+    out property <color> sidebar-item-hover: dark-mode ? #292C35 : #E4E8F0;
+    out property <color> sidebar-item-active: dark-mode ? #323642 : #DCE1EC;
+
+    out property <color> card-bg: dark-mode ? #22242B : #FFFFFF;
+    out property <color> card-border: dark-mode ? #323540 : #E5E8EF;
+    out property <color> card-hover-border: dark-mode ? #4B5568 : #C5D4EC;
+    out property <color> card-selected-border: dark-mode ? #0A84FF : #007AFF;
+    out property <color> dropzone-bg: dark-mode ? #1C1E24 : #F8FAFD;
+    out property <color> dropzone-border: dark-mode ? #3A3F4D : #CBD3E1;
+    out property <color> control-bg: dark-mode ? #2A2D36 : #FFFFFF;
+    out property <color> control-border: dark-mode ? #3D414F : #D7DCE5;
+    out property <color> segment-bg: dark-mode ? #242730 : #F0F2F6;
+    out property <color> segment-active-bg: dark-mode ? #343846 : #FFFFFF;
+
+    // Typography inks
+    out property <color> text-primary: dark-mode ? #F5F5F7 : #1D1D1F;
+    out property <color> text-secondary: dark-mode ? #A1A6B2 : #6E6E73;
+    out property <color> text-muted: dark-mode ? #7B808E : #8E95A2;
+
+    // Apple semantic accents
+    out property <color> accent: dark-mode ? #0A84FF : #007AFF;
+    out property <color> accent-hover: dark-mode ? #2C96FF : #0066E5;
+    out property <color> accent-soft-bg: dark-mode ? #18304D : #E8F2FF;
+    out property <color> accent-soft-text: dark-mode ? #64B5FF : #0066E5;
+
+    out property <color> success-bg: dark-mode ? #173324 : #E7F7ED;
+    out property <color> success-text: dark-mode ? #4ADE80 : #1B7F42;
+    out property <color> success-dot: #28C840;
+
+    out property <color> seal-bg: dark-mode ? #3B1B1D : #FDECEC;
+    out property <color> seal-text: dark-mode ? #F87171 : #C8232C;
+
+    out property <color> pending-bg: dark-mode ? #2C303A : #F1F3F7;
+    out property <color> pending-text: dark-mode ? #A1A6B2 : #68707E;
+
+    out property <color> error-bg: dark-mode ? #3D1A1D : #FEECEC;
+    out property <color> error-text: dark-mode ? #FCA5A5 : #C92A2A;
+
+    out property <color> warning-bg: dark-mode ? #3B2F16 : #FFF5E0;
+    out property <color> warning-text: dark-mode ? #FBBF24 : #B45309;
+
+    out property <color> badge-pdf-bg: dark-mode ? #3D1F1F : #FCEAEA;
+    out property <color> badge-pdf-fg: #D9383A;
+    out property <color> badge-word-bg: dark-mode ? #1B2D47 : #E7F0FD;
+    out property <color> badge-word-fg: #1F6FEB;
+}

@@ -1,0 +1,15 @@
+[package]
+name = "ceb2pdf-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Command-line interface for ceb2pdf"
+
+[[bin]]
+name = "ceb2pdf-cli"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+ceb2pdf-core = { path = "../ceb2pdf-core" }
+clap = { version = "4", default-features = false, features = ["std", "derive", "help", "usage", "error-context"] }

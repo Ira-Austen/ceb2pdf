@@ -1,0 +1,15 @@
+[package]
+name = "ceb2pdf-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Core pure-Rust engine for parsing non-DRM Founder CEB files and exporting PDF, DOCX, and Markdown"
+
+[dependencies]
+anyhow.workspace = true
+des = "0.8"
+encoding_rs.workspace = true
+flate2.workspace = true
+idea = "0.5"
+num-bigint = "0.4"
+zip = { version = "2", default-features = false, features = ["deflate"] }

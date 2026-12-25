@@ -1,0 +1,379 @@
+import { Theme } from "../theme.slint";
+import { SoftButton } from "switch.slint";
+import { IconCheck, IconClose, DocTypeGlyph } from "icons.slint";
+
+export struct TaskItem {
+    id: int,
+    file-name: string,
+    file-path: string,
+    size-text: string,
+    page-count: int,
+    ceb-version: string,
+    cipher-name: string,
+    is-drm: bool,
+    is-password-protected: bool,
+    stamp-count: int,
+    stamp-signer: string,
+    toc-count: int,
+    // 0 = pending, 1 = running, 2 = done, 3 = failed
+    status: int,
+    progress: float,
+    status-detail: string,
+    has-warning: bool,
+    warning-text: string,
+    elapsed-text: string,
+    output-badge: string,
+    primary-output-path: string,
+    open-button-label: string,
+}
+
+export component TaskCard inherits Rectangle {
+    in property <TaskItem> item;
+    in property <bool> selected: false;
+
+    callback select-item(int);
+    callback remove-item(int);
+    callback cancel-item(int);
+    callback open-output(int);
+    callback reveal-output(int);
+
+    height: (item.status == 2 && item.has-warning) ? 98px : 70px;
+    border-radius: 10px;
+    background: Theme.card-bg;
+    border-width: selected ? 1.5px : 1px;
+    border-color: selected
+        ? Theme.card-selected-border
+        : (card-ta.has-hover ? Theme.card-hover-border : Theme.card-border);
+
+    animate border-color { duration: 120ms; }
+
+    card-ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.select-item(root.item.id); }
+    }
+
+    VerticalLayout {
+        spacing: 0px;
+
+        HorizontalLayout {
+            vertical-stretch: 1;
+            padding-left: 14px;
+            padding-right: 14px;
+            spacing: 12px;
+            alignment: stretch;
+
+        // Left folded-corner vector document badge
+        VerticalLayout {
+            alignment: center;
+            width: 42px;
+
+            DocTypeGlyph {
+                width: 38px;
+                height: 44px;
+                label: item.status == 2 ? item.output-badge : "CEB";
+                fill-color: item.status == 2
+                    ? (item.output-badge == "PDF" ? Theme.badge-pdf-bg : Theme.badge-word-bg)
+                    : (Theme.dark-mode ? #2A2E38 : #F4F6FA);
+                stroke-color: item.status == 2
+                    ? (item.output-badge == "PDF" ? Theme.badge-pdf-fg : Theme.badge-word-fg)
+                    : (Theme.dark-mode ? #6C7588 : #848E9F);
+                badge-bg: item.status == 2
+                    ? (item.output-badge == "PDF" ? Theme.badge-pdf-fg : Theme.badge-word-fg)
+                    : (Theme.dark-mode ? #545C6E : #6E7787);
+                badge-fg: #FFFFFF;
+            }
+        }
+
+        // File title & metadata subtitle
+        VerticalLayout {
+            alignment: center;
+            spacing: 4px;
+            horizontal-stretch: 2;
+
+            HorizontalLayout {
+                spacing: 6px;
+                alignment: start;
+
+                Text {
+                    text: item.file-name;
+                    font-size: 13px;
+                    font-weight: 500;
+                    color: Theme.text-primary;
+                    overflow: elide;
+                    vertical-alignment: center;
+                }
+
+                if item.stamp-count > 0 : Rectangle {
+                    height: 18px;
+                    border-radius: 4px;
+                    background: Theme.seal-bg;
+                    HorizontalLayout {
+                        padding-left: 6px;
+                        padding-right: 6px;
+                        Text {
+                            text: item.stamp-signer != "" ? ("红章 · " + item.stamp-signer) : "含红章";
+                            font-size: 10px;
+                            font-weight: 500;
+                            color: Theme.seal-text;
+                            vertical-alignment: center;
+                        }
+                    }
+                }
+
+                if item.toc-count > 0 : Rectangle {
+                    height: 18px;
+                    border-radius: 4px;
+                    background: Theme.accent-soft-bg;
+                    HorizontalLayout {
+                        padding-left: 6px;
+                        padding-right: 6px;
+                        Text {
+                            text: "目录 " + item.toc-count;
+                            font-size: 10px;
+                            font-weight: 500;
+                            color: Theme.accent-soft-text;
+                            vertical-alignment: center;
+                        }
+                    }
+                }
+
+                if item.is-password-protected : Rectangle {
+                    height: 18px;
+                    border-radius: 4px;
+                    background: Theme.warning-bg;
+                    HorizontalLayout {
+                        padding-left: 6px;
+                        padding-right: 6px;
+                        Text {
+                            text: "口令保护";
+                            font-size: 10px;
+                            font-weight: 500;
+                            color: Theme.warning-text;
+                            vertical-alignment: center;
+                        }
+                    }
+                }
+
+                if item.status == 2 && item.has-warning : Rectangle {
+                    height: 18px;
+                    border-radius: 4px;
+                    background: Theme.warning-bg;
+                    HorizontalLayout {
+                        padding-left: 6px;
+                        padding-right: 6px;
+                        Text {
+                            text: "无文本层 · 建议转PDF";
+                            font-size: 10px;
+                            font-weight: 500;
+                            color: Theme.warning-text;
+                            vertical-alignment: center;
+                        }
+                    }
+                }
+            }
+
+            Text {
+                text: item.size-text
+                    + (item.page-count > 0 ? (" · 共 " + item.page-count + " 页") : "")
+                    + (item.elapsed-text != "" ? (" · 耗时 " + item.elapsed-text) : "")
+                    + (item.status == 3 && item.status-detail != "" ? (" · " + item.status-detail) : "");
+                font-size: 11px;
+                color: item.status == 3 ? Theme.error-text : Theme.text-secondary;
+                overflow: elide;
+            }
+        }
+
+        // Middle status / progress area
+        VerticalLayout {
+            alignment: center;
+            width: 156px;
+
+            if item.status == 0 : HorizontalLayout {
+                alignment: start;
+                Rectangle {
+                    height: 24px;
+                    border-radius: 12px;
+                    background: Theme.pending-bg;
+                    HorizontalLayout {
+                        padding-left: 10px;
+                        padding-right: 10px;
+                        Text {
+                            text: item.is-drm ? "不支持 DRM" : "等待中";
+                            font-size: 11px;
+                            font-weight: 400;
+                            color: item.is-drm ? Theme.error-text : Theme.pending-text;
+                            vertical-alignment: center;
+                        }
+                    }
+                }
+            }
+
+            if item.status == 1 : VerticalLayout {
+                spacing: 5px;
+                Rectangle {
+                    height: 6px;
+                    border-radius: 3px;
+                    background: Theme.pending-bg;
+                    clip: true;
+                    Rectangle {
+                        x: 0px;
+                        y: 0px;
+                        height: parent.height;
+                        width: parent.width * clamp(item.progress, 0.08, 1.0);
+                        border-radius: 3px;
+                        background: Theme.accent;
+                        animate width { duration: 150ms; easing: ease-out; }
+                    }
+                }
+                Text {
+                    text: item.status-detail != "" ? item.status-detail : "正在转换...";
+                    font-size: 11px;
+                    color: Theme.text-secondary;
+                }
+            }
+
+            if item.status == 2 : HorizontalLayout {
+                alignment: start;
+                Rectangle {
+                    height: 24px;
+                    border-radius: 12px;
+                    background: item.has-warning ? Theme.warning-bg : Theme.success-bg;
+                    HorizontalLayout {
+                        padding-left: 9px;
+                        padding-right: 10px;
+                        spacing: 5px;
+                        VerticalLayout {
+                            alignment: center;
+                            IconCheck {
+                                color: item.has-warning ? Theme.warning-text : Theme.success-text;
+                                width: 12px;
+                                height: 12px;
+                            }
+                        }
+                        Text {
+                            text: item.has-warning ? "已完成 · 有提示" : "已完成";
+                            font-size: 11px;
+                            font-weight: 500;
+                            color: item.has-warning ? Theme.warning-text : Theme.success-text;
+                            vertical-alignment: center;
+                        }
+                    }
+                }
+            }
+
+            if item.status == 3 : HorizontalLayout {
+                alignment: start;
+                Rectangle {
+                    height: 24px;
+                    border-radius: 12px;
+                    background: Theme.error-bg;
+                    HorizontalLayout {
+                        padding-left: 9px;
+                        padding-right: 10px;
+                        spacing: 5px;
+                        VerticalLayout {
+                            alignment: center;
+                            IconClose {
+                                color: Theme.error-text;
+                                width: 11px;
+                                height: 11px;
+                            }
+                        }
+                        Text {
+                            text: "转换失败";
+                            font-size: 11px;
+                            font-weight: 500;
+                            color: Theme.error-text;
+                            vertical-alignment: center;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Right contextual actions
+        HorizontalLayout {
+            alignment: end;
+            spacing: 6px;
+
+            if item.status == 1 : VerticalLayout {
+                alignment: center;
+                SoftButton {
+                    label: "取消";
+                    height: 28px;
+                    min-width: 56px;
+                    clicked => { root.cancel-item(root.item.id); }
+                }
+            }
+
+            if item.status == 2 : HorizontalLayout {
+                spacing: 6px;
+                alignment: end;
+                VerticalLayout {
+                    alignment: center;
+                    SoftButton {
+                        label: item.open-button-label;
+                        height: 28px;
+                        clicked => { root.open-output(root.item.id); }
+                    }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    SoftButton {
+                        label: "显示目录";
+                        height: 28px;
+                        clicked => { root.reveal-output(root.item.id); }
+                    }
+                }
+            }
+
+            if item.status == 0 || item.status == 3 : VerticalLayout {
+                alignment: center;
+                Rectangle {
+                    width: 24px;
+                    height: 24px;
+                    border-radius: 12px;
+                    background: rm-ta.has-hover ? (Theme.dark-mode ? #4B5060 : #D8DDE6) : (Theme.dark-mode ? #343844 : #E5E8EE);
+
+                    IconClose {
+                        width: 10px;
+                        height: 10px;
+                        x: 7px;
+                        y: 7px;
+                        color: Theme.text-secondary;
+                    }
+
+                    rm-ta := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { root.remove-item(root.item.id); }
+                    }
+                }
+            }
+        }
+        }
+
+        if item.status == 2 && item.has-warning : HorizontalLayout {
+            padding-left: 14px;
+            padding-right: 14px;
+            padding-bottom: 8px;
+
+            Rectangle {
+                height: 24px;
+                border-radius: 6px;
+                background: Theme.warning-bg;
+
+                HorizontalLayout {
+                    padding-left: 9px;
+                    padding-right: 9px;
+                    Text {
+                        text: "提示：" + item.warning-text;
+                        font-size: 11px;
+                        color: Theme.warning-text;
+                        overflow: elide;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+        }
+    }
+}
