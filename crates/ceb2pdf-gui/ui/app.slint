@@ -45,6 +45,7 @@ export component AppWindow inherits Window {
 
     // Platform Appearance
     in property <string> ui-font-family: "Microsoft YaHei UI";
+    in property <string> app-version: "v0.3.0";
     in property <image> window-icon;
 
     // Navigation & Filter State
@@ -181,7 +182,7 @@ export component AppWindow inherits Window {
                             }
                         }
                         Text {
-                            text: "v0.2.0";
+                            text: root.app-version;
                             font-size: 11px;
                             color: Theme.text-muted;
                             vertical-alignment: center;

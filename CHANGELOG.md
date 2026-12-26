@@ -2,6 +2,23 @@
 
 本项目的所有重要变更都将记录在此文件中。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 
+## [v0.3.0] - 2026-12-26
+
+新增方正 CEBX（`.cebx`）全链路转换与 `<LocalSecurity>` 口令解密支持，并全面优化桌面端视觉细节与交互体验。
+
+### ✨ 核心引擎（`ceb2pdf-core`）
+- **CEBX 文档转换支持**：纯 Rust 解析 `@XDA`（`C.En` / `C.BS`，支持多级过滤器链）与 ZIP 容器，支持明文 UTF-8 XML 与 `??SXC` 二进制 XML（基于内嵌 `.bsg` Schema）、`!IFC` 图像簇、`!EFC` 内嵌字体簇、矢量路径、页面模板及 `<Outlines>` 目录书签，重建为标准 PDF 1.5 并支持导出可编辑 Word（`.docx`）与 Markdown（`.md`）。
+- **CEBX `<LocalSecurity>` 口令解密**：新增纯 Rust `SHA-1`、`Base64` 解码与 `AES-128-CTR`，支持 CEBX v1.0 / v1.1 / v1.2+（16 字节 IV 前缀）、规范化 `<RightsObject>`、`AES-128-CTR/CBC`、分段密钥（`MD5` / `SHA-1` / `SHA-256`）及空用户口令自动解锁；商业 `<DRMSecurity>` 文档继续拒绝。
+- **测试覆盖**：新增密码学向量测试与合成加密 CEBX（XDA/ZIP、v1.0/v1.1/v1.2+、分段密钥、空口令自动解锁、DRM 检视/拒绝）端到端测试。
+
+### 🖥️ 桌面主程序（`ceb2pdf`）
+- **官方纯矢量 Logo**：侧边栏底部状态栏将单闪电图标替换为各自的纯矢量 `IconRust` 与 `IconSlint` 徽标，适配亮色/暗色模式与任意 DPI。
+- **CEB / CEBX 视觉区分**：任务卡片与拖拽区/全窗拖拽遮罩区分灰色 `CEB` 与靛蓝色 `CEBX` 折角图标，拖拽区采用 `CEB` 压在 `CEBX` 前方的叠放设计（完整露出 `CEB` 与 `X`）。
+- **口令交互优化**：队列存在待转换/失败的口令保护文档且口令为空时，侧边栏显示琥珀色「待填写」标签并轻高亮输入框边框，对应卡片提供一键「填口令」聚焦按钮。
+- **布局与文案修正**：加宽侧边栏并调整标题字号消除截断、左上角改为 `CEB · CEBX` 并自动同步 `Cargo.toml` 版本号、锁定 `vertical-stretch` 修复口令框上方空白拉伸、居中顶部三段导航、底栏状态文案防溢出，并将「文档详情」适配 CEBX 与锁定态页数展示。
+
+---
+
 ## [v0.2.0] - 2026-12-26
 
 首个跨平台纯 Rust 公开版本，支持将非 DRM 方正 CEB（`.ceb`）文件转换为标准 PDF、可编辑 Word（`.docx`）与 Markdown（`.md`），零 C / Qt / Skia 原生依赖。

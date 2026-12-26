@@ -173,7 +173,7 @@ jobs:
             <key>CFBundleName</key>
             <string>CEB2PDF</string>
             <key>CFBundleDisplayName</key>
-            <string>CEB 转 PDF &amp; Word</string>
+            <string>CEB / CEBX 转 PDF &amp; Word</string>
             <key>CFBundleIdentifier</key>
             <string>io.github.ceb2pdf</string>
             <key>CFBundlePackageType</key>
@@ -181,9 +181,9 @@ jobs:
             <key>CFBundleExecutable</key>
             <string>ceb2pdf</string>
             <key>CFBundleVersion</key>
-            <string>0.2.0</string>
+            <string>0.3.0</string>
             <key>CFBundleShortVersionString</key>
-            <string>0.2.0</string>
+            <string>0.3.0</string>
             <key>LSMinimumSystemVersion</key>
             <string>11.0</string>
             <key>NSHighResolutionCapable</key>

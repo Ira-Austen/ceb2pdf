@@ -235,6 +235,7 @@ fn main() -> Result<()> {
             .unwrap_or_else(|| "当前目录不可写（未启用持久化）".to_string())
             .into(),
     );
+    ui.set_app_version(format!("v{}", env!("CARGO_PKG_VERSION")).into());
     ui.set_platform_info(
         format!(
             "{} / {} · ceb2pdf v{}",
