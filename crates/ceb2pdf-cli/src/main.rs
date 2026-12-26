@@ -178,14 +178,16 @@ fn print_info(path: &Path) -> Result<()> {
         "CEB Version: {}.{:02}",
         info.version_major, info.version_minor
     );
-    println!(
-        "Protection: {}",
-        if info.is_drm {
-            "DRM-protected (Section 10 / Apabi Rights - NOT supported)"
-        } else {
-            "Non-DRM public CEB"
+    let protection = if info.is_drm {
+        "DRM-protected (Section 10 / Apabi Rights - NOT supported)"
+    } else {
+        match info.pdf.as_ref().and_then(|p| p.encrypt_filter.as_deref()) {
+            Some("SECURITY_CEB") => "Password-protected CEB (/Filter /SECURITY_CEB)",
+            Some("Standard") => "Password-protected PDF (/Filter /Standard)",
+            _ => "Non-DRM public CEB",
         }
-    );
+    };
+    println!("Protection: {}", protection);
     if let Some(alg) = info.stream_algorithm {
         println!("Stream Cipher: {}", alg.name());
     }

@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod config;
 mod dialog;
 mod worker;
 
@@ -202,11 +203,36 @@ fn main() -> Result<()> {
     ui.set_ui_font_family(platform_ui_font().into());
     ui.set_window_icon(generate_app_icon());
 
+    let (cfg, cfg_path) = config::AppConfig::load();
     let cpu_count = thread::available_parallelism()
         .map(|n| n.get() as i32)
         .unwrap_or(4);
-    ui.set_max_threads(cpu_count.max(2));
-    ui.set_worker_threads(cpu_count.clamp(2, 6));
+    let max_threads = cpu_count.max(2);
+    let initial_threads = cfg
+        .worker_threads
+        .unwrap_or_else(|| cpu_count.clamp(2, 6))
+        .clamp(1, max_threads);
+
+    ui.set_max_threads(max_threads);
+    ui.set_worker_threads(initial_threads);
+    ui.set_theme_mode(cfg.theme_mode.clamp(0, 2));
+    ui.set_output_format_index(cfg.output_format_index.clamp(0, 3));
+    ui.set_opt_embed_stamps(cfg.embed_stamps);
+    ui.set_opt_embed_toc(cfg.embed_toc);
+    ui.set_opt_normalize_fonts(cfg.normalize_fonts);
+    ui.set_opt_verify_streams(cfg.verify_streams);
+    ui.set_opt_docx_page_breaks(cfg.docx_page_breaks);
+    if let Some(ref dir) = cfg.custom_output_dir {
+        ui.set_output_dir_display(dir.display().to_string().into());
+        ui.set_has_custom_output_dir(true);
+    }
+    ui.set_config_path_info(
+        cfg_path
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "当前目录不可写（未启用持久化）".to_string())
+            .into(),
+    );
     ui.set_platform_info(
         format!(
             "{} / {} · ceb2pdf v{}",
@@ -228,7 +254,10 @@ fn main() -> Result<()> {
         },
     );
 
-    let state = Arc::new(Mutex::new(AppState::new()));
+    let mut initial_state = AppState::new();
+    initial_state.theme_mode = cfg.theme_mode.clamp(0, 2);
+    initial_state.custom_output_dir = cfg.custom_output_dir.clone();
+    let state = Arc::new(Mutex::new(initial_state));
 
     // Helper: add files/folders and trigger async inspection
     let enqueue_paths = {
@@ -382,7 +411,11 @@ fn main() -> Result<()> {
             let mut st = state.lock().unwrap();
             st.tasks.clear();
             st.selected_id = -1;
+            if st.active_filter == 4 {
+                st.active_filter = 0;
+            }
             if let Some(ui) = ui_weak.upgrade() {
+                ui.set_active_filter(st.active_filter);
                 sync_ui(&ui, &st);
             }
         });
@@ -400,6 +433,7 @@ fn main() -> Result<()> {
                 if let Some(ui) = ui_weak.upgrade() {
                     ui.set_output_dir_display(disp.into());
                     ui.set_has_custom_output_dir(true);
+                    persist_config(&ui, &st);
                 }
             }
         });
@@ -413,6 +447,7 @@ fn main() -> Result<()> {
             if let Some(ui) = ui_weak.upgrade() {
                 ui.set_output_dir_display("与源文件同目录".into());
                 ui.set_has_custom_output_dir(false);
+                persist_config(&ui, &st);
             }
         });
     }
@@ -457,7 +492,11 @@ fn main() -> Result<()> {
             if st.selected_id == id {
                 st.selected_id = st.tasks.first().map(|t| t.id).unwrap_or(-1);
             }
+            if st.active_filter == 4 && !st.tasks.iter().any(|t| t.status == 3) {
+                st.active_filter = 0;
+            }
             if let Some(ui) = ui_weak.upgrade() {
+                ui.set_active_filter(st.active_filter);
                 sync_ui(&ui, &st);
             }
         });
@@ -486,6 +525,17 @@ fn main() -> Result<()> {
     }
     {
         let state = Arc::clone(&state);
+        ui.on_open_task_second_output(move |id| {
+            let st = state.lock().unwrap();
+            if let Some(task) = st.tasks.iter().find(|t| t.id == id) {
+                if let Some(second) = task.written_files.get(1) {
+                    dialog::open_file(second);
+                }
+            }
+        });
+    }
+    {
+        let state = Arc::clone(&state);
         ui.on_reveal_task_output(move |id| {
             let st = state.lock().unwrap();
             if let Some(task) = st.tasks.iter().find(|t| t.id == id) {
@@ -498,19 +548,23 @@ fn main() -> Result<()> {
 
     // Format selector
     {
+        let state_fmt = Arc::clone(&state);
         let ui_weak = ui.as_weak();
         ui.on_cycle_format(move || {
             if let Some(ui) = ui_weak.upgrade() {
                 let next = (ui.get_output_format_index() + 1) % 4;
                 ui.set_output_format_index(next);
+                persist_config(&ui, &state_fmt.lock().unwrap());
             }
         });
     }
     {
+        let state_fmt = Arc::clone(&state);
         let ui_weak = ui.as_weak();
         ui.on_set_format(move |idx| {
             if let Some(ui) = ui_weak.upgrade() {
                 ui.set_output_format_index(idx.clamp(0, 3));
+                persist_config(&ui, &state_fmt.lock().unwrap());
             }
         });
     }
@@ -527,15 +581,27 @@ fn main() -> Result<()> {
             };
             if let Some(ui) = ui_weak.upgrade() {
                 apply_theme(&ui, mode, system_dark);
+                persist_config(&ui, &state_theme.lock().unwrap());
             }
         });
     }
     {
+        let state_thr = Arc::clone(&state);
         let ui_weak = ui.as_weak();
         ui.on_set_worker_threads(move |n| {
             if let Some(ui) = ui_weak.upgrade() {
                 let max = ui.get_max_threads().max(1);
                 ui.set_worker_threads(n.clamp(1, max));
+                persist_config(&ui, &state_thr.lock().unwrap());
+            }
+        });
+    }
+    {
+        let state_cfg = Arc::clone(&state);
+        let ui_weak = ui.as_weak();
+        ui.on_settings_changed(move || {
+            if let Some(ui) = ui_weak.upgrade() {
+                persist_config(&ui, &state_cfg.lock().unwrap());
             }
         });
     }
@@ -554,148 +620,23 @@ fn main() -> Result<()> {
         });
     }
 
-    // Start Batch Conversion
+    // Start Batch Conversion & Single-task Retry (shared helper)
     {
         let state = Arc::clone(&state);
         let ui_weak = ui.as_weak();
         ui.on_start_batch(move || {
-            let Some(ui) = ui_weak.upgrade() else {
-                return;
-            };
-            let format = match ui.get_output_format_index() {
-                0 => OutputFormat::Pdf,
-                1 => OutputFormat::Docx,
-                2 => OutputFormat::PdfAndDocx,
-                _ => OutputFormat::Markdown,
-            };
-            let badge = match format {
-                OutputFormat::Pdf => "PDF",
-                OutputFormat::Docx => "DOC",
-                OutputFormat::PdfAndDocx => "ALL",
-                OutputFormat::Markdown | OutputFormat::All => "MD",
+            if let Some(ui) = ui_weak.upgrade() {
+                launch_jobs(&ui, &state, &ui_weak, None);
             }
-            .to_string();
-
-            let raw_pwd = ui.get_opt_password().to_string();
-            let password = if raw_pwd.is_empty() {
-                None
-            } else {
-                Some(raw_pwd)
-            };
-            let opts = ConvertOptions {
-                format,
-                pdf: PdfOptions {
-                    normalize_fonts: ui.get_opt_normalize_fonts(),
-                    verify_streams: ui.get_opt_verify_streams(),
-                    embed_stamps: ui.get_opt_embed_stamps(),
-                    embed_toc: ui.get_opt_embed_toc(),
-                    password,
-                },
-                docx: DocxOptions {
-                    preserve_page_breaks: ui.get_opt_docx_page_breaks(),
-                },
-            };
-            let threads = ui.get_worker_threads().max(1) as usize;
-
-            let jobs: Vec<BatchJob> = {
-                let mut st = state.lock().unwrap();
-                st.controller.reset();
-                let out_dir = st.custom_output_dir.clone();
-                let mut list = Vec::new();
-                for task in &mut st.tasks {
-                    if task.status != 1 {
-                        task.status = 0;
-                        task.progress = 0.0;
-                        task.status_detail.clear();
-                        task.warning_text.clear();
-                        task.elapsed_text.clear();
-                        task.output_badge = badge.clone();
-                        list.push(BatchJob {
-                            id: task.id,
-                            input_path: task.path.clone(),
-                            output_dir: out_dir.clone(),
-                            options: opts.clone(),
-                        });
-                    }
-                }
-                list
-            };
-
-            if jobs.is_empty() {
-                return;
+        });
+    }
+    {
+        let state = Arc::clone(&state);
+        let ui_weak = ui.as_weak();
+        ui.on_retry_task(move |id| {
+            if let Some(ui) = ui_weak.upgrade() {
+                launch_jobs(&ui, &state, &ui_weak, Some(vec![id]));
             }
-
-            ui.set_is_converting(true);
-            ui.set_is_paused(false);
-            sync_ui(&ui, &state.lock().unwrap());
-
-            let st_cb = Arc::clone(&state);
-            let weak_cb = ui_weak.clone();
-            let st = state.lock().unwrap();
-            st.controller.start_batch(jobs, threads, move |event| {
-                let st_ev = Arc::clone(&st_cb);
-                let weak_ev = weak_cb.clone();
-                let _ = slint::invoke_from_event_loop(move || {
-                    let mut st = st_ev.lock().unwrap();
-                    match event {
-                        WorkerEvent::Started { id } => {
-                            if let Some(t) = st.tasks.iter_mut().find(|t| t.id == id) {
-                                t.status = 1;
-                                t.progress = 0.15;
-                            }
-                        }
-                        WorkerEvent::Progress {
-                            id,
-                            progress,
-                            detail,
-                        } => {
-                            if let Some(t) = st.tasks.iter_mut().find(|t| t.id == id) {
-                                t.progress = progress;
-                                t.status_detail = detail;
-                            }
-                        }
-                        WorkerEvent::Finished {
-                            id,
-                            written_files,
-                            elapsed_ms,
-                            summary,
-                            warnings,
-                        } => {
-                            if let Some(t) = st.tasks.iter_mut().find(|t| t.id == id) {
-                                t.status = 2;
-                                t.progress = 1.0;
-                                t.written_files = written_files;
-                                t.status_detail = summary;
-                                t.warning_text = warnings.join("；");
-                                t.elapsed_text = format_elapsed(elapsed_ms);
-                            }
-                        }
-                        WorkerEvent::Failed { id, error } => {
-                            if let Some(t) = st.tasks.iter_mut().find(|t| t.id == id) {
-                                t.status = 3;
-                                t.progress = 0.0;
-                                t.status_detail = error;
-                            }
-                        }
-                        WorkerEvent::Cancelled { id } => {
-                            if let Some(t) = st.tasks.iter_mut().find(|t| t.id == id) {
-                                t.status = 0;
-                                t.progress = 0.0;
-                                t.status_detail = "已取消".to_string();
-                            }
-                        }
-                        WorkerEvent::BatchDone => {
-                            if let Some(ui) = weak_ev.upgrade() {
-                                ui.set_is_converting(false);
-                                ui.set_is_paused(false);
-                            }
-                        }
-                    }
-                    if let Some(ui) = weak_ev.upgrade() {
-                        sync_ui(&ui, &st);
-                    }
-                });
-            });
         });
     }
 
@@ -728,16 +669,201 @@ fn main() -> Result<()> {
     Ok(())
 }
 
+fn persist_config(ui: &AppWindow, st: &AppState) {
+    let cfg = config::AppConfig {
+        theme_mode: st.theme_mode.clamp(0, 2),
+        output_format_index: ui.get_output_format_index().clamp(0, 3),
+        custom_output_dir: st.custom_output_dir.clone(),
+        embed_stamps: ui.get_opt_embed_stamps(),
+        embed_toc: ui.get_opt_embed_toc(),
+        normalize_fonts: ui.get_opt_normalize_fonts(),
+        verify_streams: ui.get_opt_verify_streams(),
+        docx_page_breaks: ui.get_opt_docx_page_breaks(),
+        worker_threads: Some(ui.get_worker_threads().max(1)),
+    };
+    let saved = cfg.save();
+    ui.set_config_path_info(
+        saved
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "当前目录不可写（未启用持久化）".to_string())
+            .into(),
+    );
+}
+
+fn launch_jobs(
+    ui: &AppWindow,
+    state: &Arc<Mutex<AppState>>,
+    ui_weak: &slint::Weak<AppWindow>,
+    target_ids: Option<Vec<i32>>,
+) {
+    if ui.get_is_converting() {
+        return;
+    }
+    let format = match ui.get_output_format_index() {
+        0 => OutputFormat::Pdf,
+        1 => OutputFormat::Docx,
+        2 => OutputFormat::PdfAndDocx,
+        _ => OutputFormat::Markdown,
+    };
+    let badge = match format {
+        OutputFormat::Pdf => "PDF",
+        OutputFormat::Docx => "DOC",
+        OutputFormat::PdfAndDocx => "P+W",
+        OutputFormat::Markdown | OutputFormat::All => "MD",
+    }
+    .to_string();
+
+    let raw_pwd = ui.get_opt_password().to_string();
+    let password = if raw_pwd.is_empty() {
+        None
+    } else {
+        Some(raw_pwd)
+    };
+    let opts = ConvertOptions {
+        format,
+        pdf: PdfOptions {
+            normalize_fonts: ui.get_opt_normalize_fonts(),
+            verify_streams: ui.get_opt_verify_streams(),
+            embed_stamps: ui.get_opt_embed_stamps(),
+            embed_toc: ui.get_opt_embed_toc(),
+            password,
+        },
+        docx: DocxOptions {
+            preserve_page_breaks: ui.get_opt_docx_page_breaks(),
+        },
+    };
+    let threads = ui.get_worker_threads().max(1) as usize;
+
+    let jobs: Vec<BatchJob> = {
+        let mut st = state.lock().unwrap();
+        st.controller.reset();
+        let out_dir = st.custom_output_dir.clone();
+        let mut list = Vec::new();
+        for task in &mut st.tasks {
+            let selected = match &target_ids {
+                Some(ids) => ids.contains(&task.id),
+                None => true,
+            };
+            if selected && task.status != 1 {
+                task.status = 0;
+                task.progress = 0.0;
+                task.status_detail.clear();
+                task.warning_text.clear();
+                task.elapsed_text.clear();
+                task.written_files.clear();
+                task.output_badge = badge.clone();
+                list.push(BatchJob {
+                    id: task.id,
+                    input_path: task.path.clone(),
+                    output_dir: out_dir.clone(),
+                    options: opts.clone(),
+                });
+            }
+        }
+        if st.active_filter == 4 && !st.tasks.iter().any(|t| t.status == 3) {
+            st.active_filter = 0;
+        }
+        list
+    };
+
+    if jobs.is_empty() {
+        return;
+    }
+
+    ui.set_is_converting(true);
+    ui.set_is_paused(false);
+    {
+        let st = state.lock().unwrap();
+        ui.set_active_filter(st.active_filter);
+        sync_ui(ui, &st);
+    }
+
+    let st_cb = Arc::clone(state);
+    let weak_cb = ui_weak.clone();
+    let st = state.lock().unwrap();
+    st.controller.start_batch(jobs, threads, move |event| {
+        let st_ev = Arc::clone(&st_cb);
+        let weak_ev = weak_cb.clone();
+        let _ = slint::invoke_from_event_loop(move || {
+            let mut st = st_ev.lock().unwrap();
+            match event {
+                WorkerEvent::Started { id } => {
+                    if let Some(t) = st.tasks.iter_mut().find(|t| t.id == id) {
+                        t.status = 1;
+                        t.progress = 0.15;
+                    }
+                }
+                WorkerEvent::Progress {
+                    id,
+                    progress,
+                    detail,
+                } => {
+                    if let Some(t) = st.tasks.iter_mut().find(|t| t.id == id) {
+                        t.progress = progress;
+                        t.status_detail = detail;
+                    }
+                }
+                WorkerEvent::Finished {
+                    id,
+                    written_files,
+                    elapsed_ms,
+                    summary,
+                    warnings,
+                } => {
+                    if let Some(t) = st.tasks.iter_mut().find(|t| t.id == id) {
+                        t.status = 2;
+                        t.progress = 1.0;
+                        t.written_files = written_files;
+                        t.status_detail = summary;
+                        t.warning_text = warnings.join("；");
+                        t.elapsed_text = format_elapsed(elapsed_ms);
+                    }
+                }
+                WorkerEvent::Failed { id, error } => {
+                    if let Some(t) = st.tasks.iter_mut().find(|t| t.id == id) {
+                        t.status = 3;
+                        t.progress = 0.0;
+                        t.status_detail = error;
+                    }
+                }
+                WorkerEvent::Cancelled { id } => {
+                    if let Some(t) = st.tasks.iter_mut().find(|t| t.id == id) {
+                        t.status = 0;
+                        t.progress = 0.0;
+                        t.status_detail = "已取消".to_string();
+                    }
+                }
+                WorkerEvent::BatchDone => {
+                    if let Some(ui) = weak_ev.upgrade() {
+                        ui.set_is_converting(false);
+                        ui.set_is_paused(false);
+                    }
+                }
+            }
+            if st.active_filter == 4 && !st.tasks.iter().any(|t| t.status == 3) {
+                st.active_filter = 0;
+            }
+            if let Some(ui) = weak_ev.upgrade() {
+                ui.set_active_filter(st.active_filter);
+                sync_ui(&ui, &st);
+            }
+        });
+    });
+}
+
 fn sync_ui(ui: &AppWindow, st: &AppState) {
     let total = st.tasks.len() as i32;
     let running = st.tasks.iter().filter(|t| t.status == 1).count() as i32;
     let done = st.tasks.iter().filter(|t| t.status == 2).count() as i32;
     let pending = st.tasks.iter().filter(|t| t.status == 0).count() as i32;
+    let failed = st.tasks.iter().filter(|t| t.status == 3).count() as i32;
 
     ui.set_count_all(total);
     ui.set_count_running(running);
     ui.set_count_done(done);
     ui.set_count_pending(pending);
+    ui.set_count_failed(failed);
     ui.set_selected_task_id(st.selected_id);
 
     let total_bytes: u64 = st.tasks.iter().map(|t| t.file_size).sum();
@@ -770,6 +896,30 @@ fn sync_ui(ui: &AppWindow, st: &AppState) {
                 format_size(total_bytes)
             )
         }
+    } else if failed > 0 && done + failed == total {
+        if done > 0 {
+            format!(
+                "转换结束：成功 {} 个，失败 {} 个 · 总大小 {}",
+                done,
+                failed,
+                format_size(total_bytes)
+            )
+        } else {
+            format!(
+                "转换失败：{} 个文件均未成功 · 总大小 {}",
+                failed,
+                format_size(total_bytes)
+            )
+        }
+    } else if failed > 0 && pending > 0 {
+        format!(
+            "已选 {} 个文件（成功 {}，失败 {}，待转换 {}） · 总大小 {}",
+            total,
+            done,
+            failed,
+            pending,
+            format_size(total_bytes)
+        )
     } else {
         format!(
             "已选 {} 个文件 · 总大小 {}",
@@ -786,6 +936,7 @@ fn sync_ui(ui: &AppWindow, st: &AppState) {
             1 => t.status == 1,
             2 => t.status == 2,
             3 => t.status == 0,
+            4 => t.status == 3,
             _ => true,
         })
         .map(record_to_ui_item)
@@ -807,14 +958,16 @@ fn sync_ui(ui: &AppWindow, st: &AppState) {
                     .unwrap_or_else(|| "无流加密".to_string())
                     .into(),
             );
-            ui.set_detail_protection(
-                if info.is_drm {
-                    "DRM 加密（不支持）"
-                } else {
-                    "非 DRM 公开文档"
+            let protection_label = if info.is_drm {
+                "DRM 加密（不支持）"
+            } else {
+                match info.pdf.as_ref().and_then(|p| p.encrypt_filter.as_deref()) {
+                    Some("SECURITY_CEB") => "口令保护 (SECURITY_CEB)",
+                    Some("Standard") => "口令保护 (Standard)",
+                    _ => "非 DRM 公开文档",
                 }
-                .into(),
-            );
+            };
+            ui.set_detail_protection(protection_label.into());
             if let Some(ref pdf) = info.pdf {
                 ui.set_detail_pages(pdf.page_count as i32);
                 ui.set_detail_streams(pdf.stream_count as i32);
@@ -865,12 +1018,21 @@ fn sync_ui(ui: &AppWindow, st: &AppState) {
             .iter()
             .map(|p| p.display().to_string())
             .collect();
+        ui.set_detail_error_text(
+            if sel.status == 3 {
+                sel.status_detail.clone().into()
+            } else {
+                SharedString::default()
+            },
+        );
         ui.set_detail_warning_text(sel.warning_text.clone().into());
         ui.set_detail_outputs_text(outs.join("\n").into());
     } else {
         ui.set_detail_has_selection(false);
         ui.set_detail_has_stamp(false);
+        ui.set_detail_error_text(SharedString::default());
         ui.set_detail_warning_text(SharedString::default());
+        ui.set_detail_outputs_text(SharedString::default());
         ui.set_detail_toc_items(ModelRc::default());
     }
 }
@@ -903,16 +1065,31 @@ fn record_to_ui_item(t: &TaskRecord) -> TaskItem {
         .first()
         .map(|p| p.display().to_string())
         .unwrap_or_default();
-    let open_label = match t
-        .written_files
-        .first()
-        .and_then(|p| p.extension())
-        .and_then(|e| e.to_str())
-    {
-        Some("docx") => "打开 Word",
-        Some("pdf") => "打开 PDF",
-        Some("md") => "打开 MD",
-        _ => "打开文件",
+    let short_label = |p: &Path| match p.extension().and_then(|e| e.to_str()) {
+        Some("docx") => "Word",
+        Some("pdf") => "PDF",
+        Some("md") => "MD",
+        _ => "打开",
+    };
+    let has_second_output = t.written_files.len() >= 2;
+    let (open_label, second_open_label) = if has_second_output {
+        (
+            short_label(&t.written_files[0]),
+            short_label(&t.written_files[1]),
+        )
+    } else {
+        let lbl = match t
+            .written_files
+            .first()
+            .and_then(|p| p.extension())
+            .and_then(|e| e.to_str())
+        {
+            Some("docx") => "打开 Word",
+            Some("pdf") => "打开 PDF",
+            Some("md") => "打开 MD",
+            _ => "打开文件",
+        };
+        (lbl, "")
     };
 
     TaskItem {
@@ -937,6 +1114,8 @@ fn record_to_ui_item(t: &TaskRecord) -> TaskItem {
         output_badge: t.output_badge.clone().into(),
         primary_output_path: primary_out.into(),
         open_button_label: open_label.into(),
+        has_second_output,
+        second_open_button_label: second_open_label.into(),
     }
 }
 

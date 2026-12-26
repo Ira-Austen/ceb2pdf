@@ -25,19 +25,24 @@ export struct TaskItem {
     output-badge: string,
     primary-output-path: string,
     open-button-label: string,
+    has-second-output: bool,
+    second-open-button-label: string,
 }
 
 export component TaskCard inherits Rectangle {
     in property <TaskItem> item;
     in property <bool> selected: false;
+    in property <bool> busy: false;
 
     callback select-item(int);
     callback remove-item(int);
     callback cancel-item(int);
+    callback retry-item(int);
     callback open-output(int);
+    callback open-second-output(int);
     callback reveal-output(int);
 
-    height: (item.status == 2 && item.has-warning) ? 98px : 70px;
+    height: ((item.status == 2 && item.has-warning) || (item.status == 3 && item.status-detail != "")) ? 98px : 70px;
     border-radius: 10px;
     background: Theme.card-bg;
     border-width: selected ? 1.5px : 1px;
@@ -66,6 +71,7 @@ export component TaskCard inherits Rectangle {
         VerticalLayout {
             alignment: center;
             width: 42px;
+            horizontal-stretch: 0;
 
             DocTypeGlyph {
                 width: 38px;
@@ -84,27 +90,37 @@ export component TaskCard inherits Rectangle {
             }
         }
 
-        // File title & metadata subtitle
-        VerticalLayout {
-            alignment: center;
-            spacing: 4px;
-            horizontal-stretch: 2;
+        // File title & metadata subtitle (clamped flex column so status column never shifts)
+        Rectangle {
+            horizontal-stretch: 1;
+            min-width: 0px;
+            clip: true;
 
-            HorizontalLayout {
-                spacing: 6px;
-                alignment: start;
+            VerticalLayout {
+                x: 0px;
+                y: 0px;
+                width: 100%;
+                height: 100%;
+                alignment: center;
+                spacing: 4px;
 
-                Text {
-                    text: item.file-name;
-                    font-size: 13px;
-                    font-weight: 500;
-                    color: Theme.text-primary;
-                    overflow: elide;
-                    vertical-alignment: center;
-                }
+                HorizontalLayout {
+                    spacing: 6px;
+
+                    Text {
+                        text: item.file-name;
+                        font-size: 13px;
+                        font-weight: 500;
+                        color: Theme.text-primary;
+                        overflow: elide;
+                        min-width: 0px;
+                        horizontal-stretch: 0;
+                        vertical-alignment: center;
+                    }
 
                 if item.stamp-count > 0 : Rectangle {
                     height: 18px;
+                    horizontal-stretch: 0;
                     border-radius: 4px;
                     background: Theme.seal-bg;
                     HorizontalLayout {
@@ -122,6 +138,7 @@ export component TaskCard inherits Rectangle {
 
                 if item.toc-count > 0 : Rectangle {
                     height: 18px;
+                    horizontal-stretch: 0;
                     border-radius: 4px;
                     background: Theme.accent-soft-bg;
                     HorizontalLayout {
@@ -139,6 +156,7 @@ export component TaskCard inherits Rectangle {
 
                 if item.is-password-protected : Rectangle {
                     height: 18px;
+                    horizontal-stretch: 0;
                     border-radius: 4px;
                     background: Theme.warning-bg;
                     HorizontalLayout {
@@ -156,6 +174,7 @@ export component TaskCard inherits Rectangle {
 
                 if item.status == 2 && item.has-warning : Rectangle {
                     height: 18px;
+                    horizontal-stretch: 0;
                     border-radius: 4px;
                     background: Theme.warning-bg;
                     HorizontalLayout {
@@ -170,23 +189,29 @@ export component TaskCard inherits Rectangle {
                         }
                     }
                 }
+
+                Rectangle {
+                    horizontal-stretch: 1;
+                    min-width: 0px;
+                }
             }
 
             Text {
                 text: item.size-text
                     + (item.page-count > 0 ? (" · 共 " + item.page-count + " 页") : "")
-                    + (item.elapsed-text != "" ? (" · 耗时 " + item.elapsed-text) : "")
-                    + (item.status == 3 && item.status-detail != "" ? (" · " + item.status-detail) : "");
+                    + (item.elapsed-text != "" ? (" · 耗时 " + item.elapsed-text) : "");
                 font-size: 11px;
-                color: item.status == 3 ? Theme.error-text : Theme.text-secondary;
+                color: Theme.text-secondary;
                 overflow: elide;
+            }
             }
         }
 
-        // Middle status / progress area
+        // Middle status / progress area (fixed width for pixel-exact alignment across rows)
         VerticalLayout {
             alignment: center;
-            width: 156px;
+            width: 128px;
+            horizontal-stretch: 0;
 
             if item.status == 0 : HorizontalLayout {
                 alignment: start;
@@ -291,8 +316,10 @@ export component TaskCard inherits Rectangle {
             }
         }
 
-        // Right contextual actions
+        // Right contextual actions (fixed width so status column stays aligned regardless of state)
         HorizontalLayout {
+            width: 176px;
+            horizontal-stretch: 0;
             alignment: end;
             spacing: 6px;
 
@@ -306,7 +333,7 @@ export component TaskCard inherits Rectangle {
                 }
             }
 
-            if item.status == 2 : HorizontalLayout {
+            if item.status == 2 && !item.has-second-output : HorizontalLayout {
                 spacing: 6px;
                 alignment: end;
                 VerticalLayout {
@@ -327,7 +354,76 @@ export component TaskCard inherits Rectangle {
                 }
             }
 
-            if item.status == 0 || item.status == 3 : VerticalLayout {
+            if item.status == 2 && item.has-second-output : HorizontalLayout {
+                spacing: 5px;
+                alignment: end;
+                VerticalLayout {
+                    alignment: center;
+                    SoftButton {
+                        label: item.open-button-label;
+                        height: 28px;
+                        min-width: 44px;
+                        clicked => { root.open-output(root.item.id); }
+                    }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    SoftButton {
+                        label: item.second-open-button-label;
+                        height: 28px;
+                        min-width: 44px;
+                        clicked => { root.open-second-output(root.item.id); }
+                    }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    SoftButton {
+                        label: "目录";
+                        height: 28px;
+                        min-width: 44px;
+                        clicked => { root.reveal-output(root.item.id); }
+                    }
+                }
+            }
+
+            if item.status == 3 : HorizontalLayout {
+                spacing: 6px;
+                alignment: end;
+                VerticalLayout {
+                    alignment: center;
+                    SoftButton {
+                        label: "重试";
+                        height: 26px;
+                        min-width: 48px;
+                        enabled: !root.busy;
+                        clicked => { root.retry-item(root.item.id); }
+                    }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    Rectangle {
+                        width: 24px;
+                        height: 24px;
+                        border-radius: 12px;
+                        background: rm-err-ta.has-hover ? (Theme.dark-mode ? #4B5060 : #D8DDE6) : (Theme.dark-mode ? #343844 : #E5E8EE);
+
+                        IconClose {
+                            width: 10px;
+                            height: 10px;
+                            x: 7px;
+                            y: 7px;
+                            color: Theme.text-secondary;
+                        }
+
+                        rm-err-ta := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => { root.remove-item(root.item.id); }
+                        }
+                    }
+                }
+            }
+
+            if item.status == 0 : VerticalLayout {
                 alignment: center;
                 Rectangle {
                     width: 24px;
@@ -369,6 +465,30 @@ export component TaskCard inherits Rectangle {
                         text: "说明：" + item.warning-text;
                         font-size: 11px;
                         color: Theme.warning-text;
+                        overflow: elide;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+        }
+
+        if item.status == 3 && item.status-detail != "" : HorizontalLayout {
+            padding-left: 14px;
+            padding-right: 14px;
+            padding-bottom: 8px;
+
+            Rectangle {
+                height: 24px;
+                border-radius: 6px;
+                background: Theme.error-bg;
+
+                HorizontalLayout {
+                    padding-left: 9px;
+                    padding-right: 9px;
+                    Text {
+                        text: "错误：" + item.status-detail;
+                        font-size: 11px;
+                        color: Theme.error-text;
                         overflow: elide;
                         vertical-alignment: center;
                     }

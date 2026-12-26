@@ -6,6 +6,7 @@ import {
     IconRefresh,
     IconCheckCircle,
     IconClock,
+    IconAlertCircle,
     IconPlus,
     IconMinus,
     IconFolder,
@@ -18,6 +19,8 @@ import {
     IconMonitor,
     IconSun,
     IconMoon,
+    IconEye,
+    IconEyeOff,
     DocTypeGlyph,
 } from "components/icons.slint";
 
@@ -54,6 +57,7 @@ export component AppWindow inherits Window {
     in property <int> count-running: 0;
     in property <int> count-done: 0;
     in property <int> count-pending: 0;
+    in property <int> count-failed: 0;
 
     // Output Configuration
     in-out property <string> output-dir-display: "与源文件同目录";
@@ -74,6 +78,7 @@ export component AppWindow inherits Window {
     in property <int> max-threads: 16;
     in property <string> platform-info: "Rust + Slint Native";
     in property <string> renderer-info: "GPU / Software 自适应";
+    in property <string> config-path-info: "";
 
     // Queue State
     in property <[TaskItem]> visible-tasks: [];
@@ -95,6 +100,7 @@ export component AppWindow inherits Window {
     in property <image> detail-stamp-image;
     in property <string> detail-stamp-meta: "";
     in property <[TocPreviewItem]> detail-toc-items: [];
+    in property <string> detail-error-text: "";
     in property <string> detail-warning-text: "";
     in property <string> detail-outputs-text: "";
 
@@ -108,7 +114,9 @@ export component AppWindow inherits Window {
     callback select-task(int);
     callback remove-task(int);
     callback cancel-task(int);
+    callback retry-task(int);
     callback open-task-output(int);
+    callback open-task-second-output(int);
     callback reveal-task-output(int);
     callback start-batch();
     callback toggle-pause();
@@ -116,6 +124,7 @@ export component AppWindow inherits Window {
     callback set-format(int);
     callback set-theme-mode(int);
     callback set-worker-threads(int);
+    callback settings-changed();
 
     HorizontalLayout {
         spacing: 0px;
@@ -333,6 +342,43 @@ export component AppWindow inherits Window {
                             }
                         }
                     }
+
+                    // Filter 4: 已失败 (progressive disclosure: only shown when failures exist)
+                    if root.count-failed > 0 || root.active-filter == 4 : Rectangle {
+                        height: 32px;
+                        border-radius: 7px;
+                        background: root.active-filter == 4
+                            ? Theme.sidebar-item-active
+                            : (f4-ta.has-hover ? Theme.sidebar-item-hover : transparent);
+                        HorizontalLayout {
+                            padding-left: 10px;
+                            padding-right: 10px;
+                            spacing: 9px;
+                            VerticalLayout {
+                                alignment: center;
+                                IconAlertCircle {
+                                    width: 15px;
+                                    height: 15px;
+                                    color: Theme.error-text;
+                                }
+                            }
+                            Text {
+                                text: "已失败 (" + root.count-failed + ")";
+                                font-size: 13px;
+                                font-weight: root.active-filter == 4 ? 500 : 400;
+                                color: root.active-filter == 4 ? Theme.error-text : Theme.text-primary;
+                                vertical-alignment: center;
+                            }
+                        }
+                        f4-ta := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => {
+                                root.active-filter = 4;
+                                root.active-tab = 0;
+                                root.filter-changed(4);
+                            }
+                        }
+                    }
                 }
 
                 Rectangle {
@@ -530,22 +576,40 @@ export component AppWindow inherits Window {
                                         input-type: root.show-password ? InputType.text : InputType.password;
                                         vertical-alignment: center;
                                         single-line: true;
+                                        accepted => {
+                                            if root.count-all > 0 && !root.is-converting {
+                                                root.start-batch();
+                                            }
+                                        }
                                     }
                                 }
 
                                 VerticalLayout {
                                     alignment: center;
-                                    TouchArea {
-                                        width: 30px;
-                                        height: 22px;
-                                        mouse-cursor: pointer;
-                                        clicked => { root.show-password = !root.show-password; }
-                                        Text {
-                                            text: root.show-password ? "隐藏" : "显示";
-                                            font-size: 11px;
-                                            color: Theme.accent;
-                                            horizontal-alignment: center;
-                                            vertical-alignment: center;
+                                    Rectangle {
+                                        width: 24px;
+                                        height: 24px;
+                                        border-radius: 5px;
+                                        background: pwd-eye-ta.has-hover ? Theme.sidebar-item-hover : transparent;
+
+                                        if !root.show-password : IconEye {
+                                            width: 14px;
+                                            height: 14px;
+                                            x: 5px;
+                                            y: 5px;
+                                            color: pwd-eye-ta.has-hover ? Theme.text-primary : Theme.text-secondary;
+                                        }
+                                        if root.show-password : IconEyeOff {
+                                            width: 14px;
+                                            height: 14px;
+                                            x: 5px;
+                                            y: 5px;
+                                            color: pwd-eye-ta.has-hover ? Theme.text-primary : Theme.text-secondary;
+                                        }
+
+                                        pwd-eye-ta := TouchArea {
+                                            mouse-cursor: pointer;
+                                            clicked => { root.show-password = !root.show-password; }
                                         }
                                     }
                                 }
@@ -564,6 +628,7 @@ export component AppWindow inherits Window {
                         }
                         AppleSwitch {
                             checked <=> root.opt-embed-stamps;
+                            toggled(_) => { root.settings-changed(); }
                         }
                     }
 
@@ -578,6 +643,7 @@ export component AppWindow inherits Window {
                         }
                         AppleSwitch {
                             checked <=> root.opt-embed-toc;
+                            toggled(_) => { root.settings-changed(); }
                         }
                     }
 
@@ -592,6 +658,7 @@ export component AppWindow inherits Window {
                         }
                         AppleSwitch {
                             checked <=> root.opt-normalize-fonts;
+                            toggled(_) => { root.settings-changed(); }
                         }
                     }
                 }
@@ -925,28 +992,49 @@ export component AppWindow inherits Window {
                     vertical-stretch: 1;
                     clip: true;
 
-                    if root.visible-tasks.length > 0 : Flickable {
+                    if root.visible-tasks.length > 0 : Rectangle {
                         x: 0px;
                         y: 0px;
                         width: 100%;
                         height: 100%;
-                        content-width: self.width;
-                        content-height: task-list.preferred-height;
 
-                        task-list := VerticalLayout {
-                            width: parent.width;
-                            spacing: 10px;
-                            padding-bottom: 8px;
+                        task-flick := Flickable {
+                            x: 0px;
+                            y: 0px;
+                            width: 100%;
+                            height: 100%;
+                            content-width: self.width;
+                            content-height: task-list.preferred-height;
 
-                            for task in root.visible-tasks : TaskCard {
-                                item: task;
-                                selected: task.id == root.selected-task-id;
-                                select-item(id) => { root.select-task(id); }
-                                remove-item(id) => { root.remove-task(id); }
-                                cancel-item(id) => { root.cancel-task(id); }
-                                open-output(id) => { root.open-task-output(id); }
-                                reveal-output(id) => { root.reveal-task-output(id); }
+                            task-list := VerticalLayout {
+                                width: parent.width;
+                                spacing: 10px;
+                                padding-right: 8px;
+                                padding-bottom: 8px;
+
+                                for task in root.visible-tasks : TaskCard {
+                                    item: task;
+                                    selected: task.id == root.selected-task-id;
+                                    busy: root.is-converting;
+                                    select-item(id) => { root.select-task(id); }
+                                    remove-item(id) => { root.remove-task(id); }
+                                    cancel-item(id) => { root.cancel-task(id); }
+                                    retry-item(id) => { root.retry-task(id); }
+                                    open-output(id) => { root.open-task-output(id); }
+                                    open-second-output(id) => { root.open-task-second-output(id); }
+                                    reveal-output(id) => { root.reveal-task-output(id); }
+                                }
                             }
+                        }
+
+                        // Subtle macOS-style overlay scrollbar indicator when task list overflows
+                        if task-flick.content-height > task-flick.height : Rectangle {
+                            x: parent.width - 5px;
+                            y: (parent.height - self.height) * clamp(-task-flick.content-y / max(1px, task-flick.content-height - task-flick.height), 0.0, 1.0);
+                            width: 4px;
+                            height: max(28px, parent.height * (task-flick.height / max(1px, task-flick.content-height)));
+                            border-radius: 2px;
+                            background: Theme.dark-mode ? #FFFFFF38 : #0000002E;
                         }
                     }
 
@@ -1028,13 +1116,13 @@ export component AppWindow inherits Window {
                                     font-size: 16px;
                                     font-weight: 600;
                                     color: Theme.text-primary;
-                                    overflow: elide;
+                                    wrap: word-wrap;
                                 }
                                 Text {
                                     text: root.detail-file-path;
                                     font-size: 11px;
                                     color: Theme.text-muted;
-                                    overflow: elide;
+                                    wrap: word-wrap;
                                 }
 
                                 HorizontalLayout {
@@ -1193,6 +1281,29 @@ export component AppWindow inherits Window {
                                         font-size: 11px;
                                         color: Theme.text-muted;
                                     }
+                                }
+                            }
+                        }
+
+                        if root.detail-error-text != "" : Rectangle {
+                            border-radius: 12px;
+                            background: Theme.error-bg;
+                            border-width: 1px;
+                            border-color: Theme.card-border;
+                            VerticalLayout {
+                                padding: 14px;
+                                spacing: 4px;
+                                Text {
+                                    text: "转换失败原因";
+                                    font-size: 12px;
+                                    font-weight: 500;
+                                    color: Theme.error-text;
+                                }
+                                Text {
+                                    text: root.detail-error-text;
+                                    font-size: 12px;
+                                    color: Theme.text-primary;
+                                    wrap: word-wrap;
                                 }
                             }
                         }
@@ -1356,7 +1467,10 @@ export component AppWindow inherits Window {
                                         color: Theme.text-muted;
                                     }
                                 }
-                                AppleSwitch { checked <=> root.opt-verify-streams; }
+                                AppleSwitch {
+                                    checked <=> root.opt-verify-streams;
+                                    toggled(_) => { root.settings-changed(); }
+                                }
                             }
 
                             Rectangle { height: 1px; background: Theme.card-border; }
@@ -1377,7 +1491,10 @@ export component AppWindow inherits Window {
                                         color: Theme.text-muted;
                                     }
                                 }
-                                AppleSwitch { checked <=> root.opt-docx-page-breaks; }
+                                AppleSwitch {
+                                    checked <=> root.opt-docx-page-breaks;
+                                    toggled(_) => { root.settings-changed(); }
+                                }
                             }
 
                             Rectangle { height: 1px; background: Theme.card-border; }
@@ -1492,6 +1609,12 @@ export component AppWindow inherits Window {
                                 font-size: 12px;
                                 color: Theme.text-secondary;
                             }
+                            if root.config-path-info != "" : Text {
+                                text: "配置文件：" + root.config-path-info;
+                                font-size: 12px;
+                                color: Theme.text-secondary;
+                                wrap: word-wrap;
+                            }
                             Text {
                                 text: "Linux（含 UOS 20 / 银河麒麟 V10 SP1 及各类国产显卡）与 Windows 默认均直接使用纯 CPU 软件渲染（零 OpenGL/GPU 驱动依赖）；如需尝鲜 GPU 渲染可传 --gpu-render。";
                                 font-size: 11px;
@@ -1580,6 +1703,59 @@ export component AppWindow inherits Window {
                             }
                         }
                     }
+                }
+            }
+        }
+    }
+
+    // Full-window drag-and-drop overlay when hovering .ceb files or folders over the window
+    if root.is-dragging-file : Rectangle {
+        x: 0px;
+        y: 0px;
+        width: 100%;
+        height: 100%;
+        background: Theme.dark-mode ? #0F1117CC : #FFFFFFCC;
+
+        Rectangle {
+            width: 380px;
+            height: 180px;
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            border-radius: 16px;
+            background: Theme.card-bg;
+            border-width: 2px;
+            border-color: Theme.accent;
+            drop-shadow-blur: 24px;
+            drop-shadow-offset-y: 8px;
+            drop-shadow-color: #00000028;
+
+            VerticalLayout {
+                alignment: center;
+                spacing: 10px;
+                HorizontalLayout {
+                    alignment: center;
+                    DocTypeGlyph {
+                        width: 42px;
+                        height: 48px;
+                        label: "CEB";
+                        fill-color: Theme.accent-soft-bg;
+                        stroke-color: Theme.accent;
+                        badge-bg: Theme.accent;
+                        badge-fg: #FFFFFF;
+                    }
+                }
+                Text {
+                    text: "松开鼠标即可导入 CEB 文件或文件夹";
+                    font-size: 15px;
+                    font-weight: 600;
+                    color: Theme.text-primary;
+                    horizontal-alignment: center;
+                }
+                Text {
+                    text: "支持单个或多个 .ceb 文档及目录递归导入";
+                    font-size: 12px;
+                    color: Theme.text-secondary;
+                    horizontal-alignment: center;
                 }
             }
         }

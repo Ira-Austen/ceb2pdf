@@ -2,8 +2,12 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 /// Open native file picker to select one or more `.ceb` files.
-/// On Linux (UOS 20 / Kylin V10 SP1), tries XDG Desktop Portal first and gracefully falls back to `kdialog` / `zenity`.
+/// On Linux (UOS 20 / Kylin V10 SP1), tries XDG Desktop Portal first and only falls back
+/// to `kdialog` / `zenity` if the portal returns immediately (unavailable), not on user cancel.
 pub fn pick_ceb_files() -> Vec<PathBuf> {
+    #[cfg(target_os = "linux")]
+    let started = std::time::Instant::now();
+
     if let Some(files) = rfd::FileDialog::new()
         .set_title("选择 CEB 文件")
         .add_filter("方正 CEB 文档", &["ceb", "CEB"])
@@ -12,12 +16,15 @@ pub fn pick_ceb_files() -> Vec<PathBuf> {
         if !files.is_empty() {
             return files;
         }
+        return Vec::new();
     }
 
     #[cfg(target_os = "linux")]
     {
-        if let Some(files) = linux_fallback_pick_files() {
-            return files;
+        if started.elapsed().as_millis() < 150 {
+            if let Some(files) = linux_fallback_pick_files() {
+                return files;
+            }
         }
     }
 
@@ -26,14 +33,19 @@ pub fn pick_ceb_files() -> Vec<PathBuf> {
 
 /// Open native folder picker (for batch input directory or custom output directory).
 pub fn pick_folder(title: &str) -> Option<PathBuf> {
+    #[cfg(target_os = "linux")]
+    let started = std::time::Instant::now();
+
     if let Some(dir) = rfd::FileDialog::new().set_title(title).pick_folder() {
         return Some(dir);
     }
 
     #[cfg(target_os = "linux")]
     {
-        if let Some(dir) = linux_fallback_pick_folder(title) {
-            return Some(dir);
+        if started.elapsed().as_millis() < 150 {
+            if let Some(dir) = linux_fallback_pick_folder(title) {
+                return Some(dir);
+            }
         }
     }
 
@@ -44,9 +56,7 @@ pub fn pick_folder(title: &str) -> Option<PathBuf> {
 pub fn open_file(path: &Path) {
     #[cfg(target_os = "windows")]
     {
-        let _ = Command::new("cmd")
-            .args(["/C", "start", "", &path.to_string_lossy()])
-            .spawn();
+        let _ = Command::new("explorer.exe").arg(path).spawn();
     }
 
     #[cfg(target_os = "macos")]
@@ -65,8 +75,9 @@ pub fn open_file(path: &Path) {
 pub fn reveal_in_file_manager(path: &Path) {
     #[cfg(target_os = "windows")]
     {
-        let _ = Command::new("explorer")
-            .arg(format!("/select,{}", path.display()))
+        use std::os::windows::process::CommandExt;
+        let _ = Command::new("explorer.exe")
+            .raw_arg(format!("/select,\"{}\"", path.display()))
             .spawn();
     }
 

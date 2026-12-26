@@ -14,7 +14,8 @@
   - **跨平台中文字体名规范化**：将 GBK 十六进制字体名（如 `/#cb#ce#cc#e5`、`/#b7#c2#cb#ce_GB2312`）规范化为标准 PostScript CJK 名称（`SimSun`、`FangSong`、`SimHei`、`KaiTi`、`FZXiaoBiaoSong-B05S` 等）。
   - **用户授权口令解密**：支持提供打开口令或权限口令解锁 `/Filter /SECURITY_CEB`（方正 `Base64(MD5(password))` 校验）与 `/Filter /Standard`（ISO 32000-1/2 `R=2..6`，RC4-40/128、AES-128/256）；商业 Section 10（Apabi Rights DRM）继续拒绝。
 - **现代 Slint 桌面主程序（`ceb2pdf`）**：
-  - 浅色 / 深色双主题 macOS Studio 风格界面，纯矢量 SVG Path 图标，支持**直接拖拽 `.ceb` 文件或文件夹到窗口导入**、文件筛选、批量并发转换、暂停/取消、输出目录自定义、实时电子签章预览、目录书签树预览与快捷打开文件/显示目录。
+  - **跟随系统 / 亮色 / 暗色**三模式 macOS Studio 外观（原生窗口标题栏同步切换），纯矢量 SVG Path 图标，支持**直接拖拽 `.ceb` 文件或文件夹到窗口导入**（含全窗拖拽遮罩）、文件筛选（含渐进显示的「已失败」筛选）、批量并发转换、单任务失败重试、暂停/取消、双格式快捷分别打开 PDF/Word、实时电子签章预览与目录书签树预览。
+  - **便携配置记忆**：自动在程序所在目录保存 `ceb2pdf.ini`（macOS 保存于 `ceb2pdf.app` 同级目录），记忆主题、输出格式、导出目录、开关与并发线程数，**绝不保存打开口令**。
   - **信创系统深度适配**：Slint 采用纯 Rust `Winit + Software CPU / FemtoVG GPU` 栈（Windows 与 Linux 默认直接使用纯 CPU 软件渲染，零 OpenGL/GPU 驱动依赖；支持 `--gpu-render` 显式启用 GPU），Linux 下 `rfd` 使用纯 Rust `xdg-portal` 并自动降级 `kdialog` / `zenity`，文件管理器定位兼容 `dde-file-manager`（UOS 20）、`peony`（麒麟 V10 SP1）与 `xdg-open`。
 - **编译时间优化**：
   - Workspace 三 crate 隔离（`ceb2pdf-core` / `ceb2pdf-cli` / `ceb2pdf-gui`），彻底剔除 Skia C++ 与 Qt。
