@@ -3,6 +3,8 @@
 本文总结了 `ceb2pdf` 项目在逆向分析、解析、解密、扩展段提取及转换方正 CEB（`.ceb`）文件过程中的核心结构、关键算法、工程踩坑与验证方法，便于后续维护、复现或在其他语言/平台中重新实现。
 
 > **注**：文中所有二进制偏移、函数地址、加密流程与边界规则均已在 [`crates/ceb2pdf-core/src/`](../crates/ceb2pdf-core/src/) 的 Rust 实现及 10+ 份真实跨领域公开样本中验证通过。
+>
+> **配套文档**：关于 `.cebx` 原生 XML 版式容器、`??SXC` 二进制 XML、`!IFC`/`!EFC` 资源簇与 `<LocalSecurity>` 口令解密，请参阅 [CEBX 文件逆向分析与解析实战指南](cebx-format-and-parsing-guide.md)。
 
 ---
 

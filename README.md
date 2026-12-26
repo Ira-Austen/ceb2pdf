@@ -25,6 +25,7 @@
 ## 技术文档
 
 - [CEB 文件逆向分析与解析实战指南](docs/ceb-format-and-parsing-guide.md)：涵盖 Apabi Reader 逆向定位、容器二进制结构、双层解密算法（变体 RC4 + 3DES/IDEA/RC5 × OFB/CFB/CBC-CTS）、电子签章/目录书签解析、字体与转曲踩坑及通用 DOCX 布局重建经验。
+- [CEBX 文件逆向分析与解析实战指南](docs/cebx-format-and-parsing-guide.md)：涵盖 `XEKrnl.dll` 逆向分析、`@XDA` / ZIP 物理容器与多级过滤器链、`@CEBX` `.bsg` Schema 与 `??SXC` 二进制 XML、`!IFC`/`!EFC` 资源簇、`<LocalSecurity>` 口令保护解密（v1.0/v1.1/v1.2+ 与分段密钥）及 PDF 1.5 重建经验。
 
 ## 工作空间结构
 
