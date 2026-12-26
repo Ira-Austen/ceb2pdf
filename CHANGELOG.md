@@ -27,4 +27,4 @@
 ### 📦 跨平台绿色便携版
 - **Windows（`x86_64`）**：静态链接 CRT（`+crt-static`），无需安装 VC++ 运行库，解压即用。
 - **macOS（`aarch64` / `x86_64`）**：ad-hoc 签名 `ceb2pdf.app` 便携包 + `ceb2pdf-cli`，无需 `.dmg` 安装。
-- **Linux（`x86_64` / `aarch64`）**：基于 `cargo-zigbuild` 锁定 `glibc <= 2.28`（兼容 UOS 20 / 银河麒麟 V10 SP1），附 `run.sh` 启动脚本与 `PORTABLE.txt`。
+- **Linux（`x86_64` / `aarch64`）**：基于 `cargo-zigbuild` 锁定依赖符号版本 `<= GLIBC_2.28`，支持 `glibc >= 2.28` 系统（UOS 20 / 银河麒麟 V10 SP1 及主流发行版），附 `run.sh` 启动脚本与 `PORTABLE.txt`。
