@@ -2,6 +2,16 @@
 
 本项目的所有重要变更都将记录在此文件中。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 
+## [v0.3.1] - 2026-12-26
+
+### 🖥️ 桌面主程序（`ceb2pdf`）
+- **窗口标题规范化**：原生窗口标题栏与 macOS `CFBundleDisplayName` 统一改为 `ceb2pdf`，消除与侧边栏顶部主标题的文字重复。
+
+### 📚 技术文档
+- 新增 [CEBX 文件逆向分析与解析实战指南](docs/cebx-format-and-parsing-guide.md)，完整整理 `XEKrnl.dll` 逆向分析、`@XDA` / ZIP 多级过滤器链、`.bsg` / `??SXC` 二进制 XML、`!IFC` / `!EFC` 资源簇、`<LocalSecurity>` 口令保护解密（v1.0/v1.1/v1.2+ 与分段密钥）、PDF 1.5 重建要点及踩坑经验，并在 `README.md` 与 CEB 指南中互链。
+
+---
+
 ## [v0.3.0] - 2026-12-26
 
 新增方正 CEBX（`.cebx`）全链路转换与 `<LocalSecurity>` 口令解密支持，并全面优化桌面端视觉细节与交互体验。
