@@ -15,7 +15,9 @@ use ceb2pdf_core::pdf::PdfOptions;
 use ceb2pdf_core::stamp::SealStamp;
 use ceb2pdf_core::toc::TocNode;
 use ceb2pdf_core::{CebInfo, ConvertOptions, OutputFormat, inspect_bytes};
-use slint::winit_030::{EventResult, WinitWindowAccessor, winit::event::WindowEvent};
+use slint::winit_030::{
+    EventResult, WinitWindowAccessor, winit::event::WindowEvent, winit::window::Theme as WinitTheme,
+};
 use slint::{ComponentHandle, Image, ModelRc, Rgba8Pixel, SharedPixelBuffer, SharedString, VecModel};
 
 use crate::worker::{BatchController, BatchJob, WorkerEvent};
@@ -44,6 +46,8 @@ struct AppState {
     active_filter: i32,
     selected_id: i32,
     custom_output_dir: Option<PathBuf>,
+    theme_mode: i32,   // 0=跟随系统, 1=亮色, 2=暗色
+    system_dark: bool,
     controller: BatchController,
 }
 
@@ -55,9 +59,26 @@ impl AppState {
             active_filter: 0,
             selected_id: -1,
             custom_output_dir: None,
+            theme_mode: 0,
+            system_dark: false,
             controller: BatchController::new(),
         }
     }
+}
+
+fn apply_theme(ui: &AppWindow, mode: i32, system_dark: bool) {
+    let mode = mode.clamp(0, 2);
+    let (is_dark, native_theme) = match mode {
+        1 => (false, Some(WinitTheme::Light)),
+        2 => (true, Some(WinitTheme::Dark)),
+        _ => (system_dark, None),
+    };
+    ui.set_theme_mode(mode);
+    ui.global::<Theme>().set_dark_mode(is_dark);
+    let _ = ui.window().with_winit_window(|win| {
+        win.set_theme(native_theme);
+        win.request_redraw();
+    });
 }
 
 fn platform_ui_font() -> &'static str {
@@ -161,12 +182,14 @@ fn main() -> Result<()> {
         }
     }
 
-    // On Windows, Slint's Software renderer produces significantly sharper CJK text
-    // at 100%/125% DPI than FemtoVG's unhinted OpenGL glyph atlas (and avoids GPU driver
-    // quirks on older systems). Users can still override via SLINT_BACKEND or --gpu-render.
+    // On Windows and Linux (especially domestic UOS 20 / Kylin V10 SP1 GPUs), Slint's
+    // Software renderer yields crisper CJK text and eliminates OpenGL driver quirks.
+    // Users can still override via SLINT_BACKEND or --gpu-render.
     let env_backend_set = std::env::var("SLINT_BACKEND").is_ok();
     let use_software = force_software
-        || (!force_gpu && !env_backend_set && cfg!(target_os = "windows"));
+        || (!force_gpu
+            && !env_backend_set
+            && cfg!(any(target_os = "windows", target_os = "linux")));
 
     if use_software {
         // SAFETY: called single-threaded before Slint initializes any threads/backends.
@@ -287,9 +310,10 @@ fn main() -> Result<()> {
         }
     };
 
-    // Native OS Drag-and-Drop (supports dropping .ceb files or folders onto the window)
+    // Native OS Drag-and-Drop + Live System Theme Sync
     {
         let enqueue = enqueue_paths.clone();
+        let state_ev = Arc::clone(&state);
         let ui_weak = ui.as_weak();
         ui.window().on_winit_window_event(move |_win, event| {
             match event {
@@ -309,6 +333,19 @@ fn main() -> Result<()> {
                         ui.set_active_tab(0);
                     }
                     enqueue(vec![path.clone()]);
+                }
+                WindowEvent::ThemeChanged(winit_theme) => {
+                    let is_dark = matches!(winit_theme, WinitTheme::Dark);
+                    let mode = {
+                        let mut st = state_ev.lock().unwrap();
+                        st.system_dark = is_dark;
+                        st.theme_mode
+                    };
+                    if mode == 0 {
+                        if let Some(ui) = ui_weak.upgrade() {
+                            ui.global::<Theme>().set_dark_mode(is_dark);
+                        }
+                    }
                 }
                 _ => {}
             }
@@ -478,13 +515,18 @@ fn main() -> Result<()> {
         });
     }
 
-    // Theme & worker threads
+    // Theme mode (0=跟随系统, 1=亮色, 2=暗色) & worker threads
     {
+        let state_theme = Arc::clone(&state);
         let ui_weak = ui.as_weak();
-        ui.on_toggle_theme(move || {
+        ui.on_set_theme_mode(move |mode| {
+            let system_dark = {
+                let mut st = state_theme.lock().unwrap();
+                st.theme_mode = mode.clamp(0, 2);
+                st.system_dark
+            };
             if let Some(ui) = ui_weak.upgrade() {
-                let theme = ui.global::<Theme>();
-                theme.set_dark_mode(!theme.get_dark_mode());
+                apply_theme(&ui, mode, system_dark);
             }
         });
     }
@@ -654,6 +696,26 @@ fn main() -> Result<()> {
                     }
                 });
             });
+        });
+    }
+
+    // Detect initial OS theme once the underlying winit window is created and sync title bar.
+    {
+        let state_init = Arc::clone(&state);
+        let ui_weak_init = ui.as_weak();
+        let _ = slint::spawn_local(async move {
+            let Some(ui) = ui_weak_init.upgrade() else {
+                return;
+            };
+            if let Ok(win) = ui.window().winit_window().await {
+                let is_dark = matches!(win.theme(), Some(WinitTheme::Dark));
+                let mode = {
+                    let mut st = state_init.lock().unwrap();
+                    st.system_dark = is_dark;
+                    st.theme_mode
+                };
+                apply_theme(&ui, mode, is_dark);
+            }
         });
     }
 

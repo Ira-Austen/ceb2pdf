@@ -1,5 +1,7 @@
 // Pure-vector SVG Path icon library (24x24 viewBox, zero system-font symbol glyphs).
 // Guarantees identical crisp rendering on Windows, macOS, UOS 20, and Kylin V10 SP1.
+// NOTE: Slint Path stroke-width is in logical pixels (NOT scaled by viewbox-width),
+// so strokes for 12-16px icons are calibrated around 1.15px-1.7px to avoid bloating.
 
 export component IconFile inherits Path {
     in property <color> color: #6E6E73;
@@ -8,11 +10,11 @@ export component IconFile inherits Path {
     viewbox-width: 24;
     viewbox-height: 24;
     stroke: color;
-    stroke-width: 1.8px;
+    stroke-width: 1.2px;
     stroke-line-cap: round;
     stroke-line-join: round;
     fill: transparent;
-    commands: "M 14 2 H 6 C 4.9 2 4 2.9 4 4 V 20 C 4 21.1 4.9 22 6 22 H 18 C 19.1 22 20 21.1 20 20 V 8 Z M 14 2 V 8 H 20 M 8 13 H 16 M 8 17 H 13";
+    commands: "M 14 2 H 6 C 4.9 2 4 2.9 4 4 V 20 C 4 21.1 4.9 22 6 22 H 18 C 19.1 22 20 21.1 20 20 V 8 Z M 14 2 V 8 H 20 M 8 13.5 H 16 M 8 17.5 H 13";
 }
 
 export component IconRefresh inherits Path {
@@ -22,7 +24,7 @@ export component IconRefresh inherits Path {
     viewbox-width: 24;
     viewbox-height: 24;
     stroke: color;
-    stroke-width: 1.9px;
+    stroke-width: 1.25px;
     stroke-line-cap: round;
     stroke-line-join: round;
     fill: transparent;
@@ -45,7 +47,7 @@ export component IconCheckCircle inherits Rectangle {
         viewbox-width: 24;
         viewbox-height: 24;
         stroke: root.check-color;
-        stroke-width: 3px;
+        stroke-width: 1.7px;
         stroke-line-cap: round;
         stroke-line-join: round;
         fill: transparent;
@@ -60,7 +62,7 @@ export component IconClock inherits Path {
     viewbox-width: 24;
     viewbox-height: 24;
     stroke: color;
-    stroke-width: 1.8px;
+    stroke-width: 1.2px;
     stroke-line-cap: round;
     stroke-line-join: round;
     fill: transparent;
@@ -74,7 +76,7 @@ export component IconCheck inherits Path {
     viewbox-width: 24;
     viewbox-height: 24;
     stroke: color;
-    stroke-width: 2.6px;
+    stroke-width: 1.7px;
     stroke-line-cap: round;
     stroke-line-join: round;
     fill: transparent;
@@ -88,7 +90,7 @@ export component IconClose inherits Path {
     viewbox-width: 24;
     viewbox-height: 24;
     stroke: color;
-    stroke-width: 2.4px;
+    stroke-width: 1.5px;
     stroke-line-cap: round;
     fill: transparent;
     commands: "M 6 6 L 18 18 M 18 6 L 6 18";
@@ -101,7 +103,7 @@ export component IconPlus inherits Path {
     viewbox-width: 24;
     viewbox-height: 24;
     stroke: color;
-    stroke-width: 2.2px;
+    stroke-width: 1.5px;
     stroke-line-cap: round;
     fill: transparent;
     commands: "M 12 5 V 19 M 5 12 H 19";
@@ -114,7 +116,7 @@ export component IconMinus inherits Path {
     viewbox-width: 24;
     viewbox-height: 24;
     stroke: color;
-    stroke-width: 2.2px;
+    stroke-width: 1.5px;
     stroke-line-cap: round;
     fill: transparent;
     commands: "M 5 12 H 19";
@@ -127,7 +129,7 @@ export component IconFolder inherits Path {
     viewbox-width: 24;
     viewbox-height: 24;
     stroke: color;
-    stroke-width: 1.8px;
+    stroke-width: 1.2px;
     stroke-line-cap: round;
     stroke-line-join: round;
     fill: transparent;
@@ -141,11 +143,11 @@ export component IconTrash inherits Path {
     viewbox-width: 24;
     viewbox-height: 24;
     stroke: color;
-    stroke-width: 1.8px;
+    stroke-width: 1.15px;
     stroke-line-cap: round;
     stroke-line-join: round;
     fill: transparent;
-    commands: "M 4 7 H 20 M 9 7 V 4 H 15 V 7 M 6 7 L 7 20 C 7 20.6 7.5 21 8 21 H 16 C 16.5 21 17 20.6 17 20 L 18 7 M 10 11 V 17 M 14 11 V 17";
+    commands: "M 3 6 H 21 M 8.5 6 V 4 C 8.5 3.4 9 3 9.5 3 H 14.5 C 15 3 15.5 3.4 15.5 4 V 6 M 5 6 L 6 19.5 C 6.1 20.4 6.8 21 7.7 21 H 16.3 C 17.2 21 17.9 20.4 18 19.5 L 19 6 M 9.5 10 V 17 M 14.5 10 V 17";
 }
 
 export component IconArrowRight inherits Path {
@@ -155,7 +157,7 @@ export component IconArrowRight inherits Path {
     viewbox-width: 24;
     viewbox-height: 24;
     stroke: color;
-    stroke-width: 2px;
+    stroke-width: 1.5px;
     stroke-line-cap: round;
     stroke-line-join: round;
     fill: transparent;
@@ -169,7 +171,7 @@ export component IconChevronUpDown inherits Path {
     viewbox-width: 24;
     viewbox-height: 24;
     stroke: color;
-    stroke-width: 2px;
+    stroke-width: 1.35px;
     stroke-line-cap: round;
     stroke-line-join: round;
     fill: transparent;
@@ -206,6 +208,48 @@ export component IconBolt inherits Path {
     commands: "M 13 2 L 4 14 H 11 L 10 22 L 20 10 H 13 Z";
 }
 
+export component IconMonitor inherits Path {
+    in property <color> color: #6E6E73;
+    width: 14px;
+    height: 14px;
+    viewbox-width: 24;
+    viewbox-height: 24;
+    stroke: color;
+    stroke-width: 1.2px;
+    stroke-line-cap: round;
+    stroke-line-join: round;
+    fill: transparent;
+    commands: "M 3 5 C 3 3.9 3.9 3 5 3 H 19 C 20.1 3 21 3.9 21 5 V 15 C 21 16.1 20.1 17 19 17 H 5 C 3.9 17 3 16.1 3 15 Z M 8 21 H 16 M 12 17 V 21";
+}
+
+export component IconSun inherits Path {
+    in property <color> color: #6E6E73;
+    width: 14px;
+    height: 14px;
+    viewbox-width: 24;
+    viewbox-height: 24;
+    stroke: color;
+    stroke-width: 1.2px;
+    stroke-line-cap: round;
+    stroke-line-join: round;
+    fill: transparent;
+    commands: "M 12 16 A 4 4 0 1 0 12 8 A 4 4 0 1 0 12 16 Z M 12 2 V 4.5 M 12 19.5 V 22 M 4.9 4.9 L 6.7 6.7 M 17.3 17.3 L 19.1 19.1 M 2 12 H 4.5 M 19.5 12 H 22 M 4.9 19.1 L 6.7 17.3 M 17.3 6.7 L 19.1 4.9";
+}
+
+export component IconMoon inherits Path {
+    in property <color> color: #6E6E73;
+    width: 14px;
+    height: 14px;
+    viewbox-width: 24;
+    viewbox-height: 24;
+    stroke: color;
+    stroke-width: 1.2px;
+    stroke-line-cap: round;
+    stroke-line-join: round;
+    fill: transparent;
+    commands: "M 20.5 14.5 A 8.5 8.5 0 1 1 9.5 3.5 A 6.8 6.8 0 0 0 20.5 14.5 Z";
+}
+
 // Folded-corner document badge used in Drop Zone and Task Cards
 export component DocTypeGlyph inherits Rectangle {
     in property <string> label: "CEB";
@@ -226,7 +270,7 @@ export component DocTypeGlyph inherits Rectangle {
         viewbox-height: 46;
         fill: root.fill-color;
         stroke: root.stroke-color;
-        stroke-width: 1.8px;
+        stroke-width: 1.5px;
         stroke-line-join: round;
         commands: "M 6 2 H 26 L 35 11 V 41 C 35 42.7 33.7 44 32 44 H 6 C 4.3 44 3 42.7 3 41 V 5 C 3 3.3 4.3 2 6 2 Z";
     }
@@ -239,7 +283,7 @@ export component DocTypeGlyph inherits Rectangle {
         viewbox-height: 46;
         fill: transparent;
         stroke: root.stroke-color;
-        stroke-width: 1.6px;
+        stroke-width: 1.3px;
         stroke-line-join: round;
         commands: "M 26 2 V 11 H 35";
     }
@@ -252,7 +296,7 @@ export component DocTypeGlyph inherits Rectangle {
         viewbox-height: 46;
         fill: transparent;
         stroke: root.stroke-color;
-        stroke-width: 1.5px;
+        stroke-width: 1.2px;
         stroke-line-cap: round;
         opacity: 0.45;
         commands: "M 9 16 H 23 M 9 21 H 29";

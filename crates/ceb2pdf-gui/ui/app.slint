@@ -15,6 +15,9 @@ import {
     IconPause,
     IconPlay,
     IconBolt,
+    IconMonitor,
+    IconSun,
+    IconMoon,
     DocTypeGlyph,
 } from "components/icons.slint";
 
@@ -66,6 +69,7 @@ export component AppWindow inherits Window {
     in-out property <bool> show-password: false;
 
     // Performance & Runtime
+    in-out property <int> theme-mode: 0;      // 0=跟随系统, 1=亮色, 2=暗色
     in-out property <int> worker-threads: 4;
     in property <int> max-threads: 16;
     in property <string> platform-info: "Rust + Slint Native";
@@ -110,7 +114,7 @@ export component AppWindow inherits Window {
     callback toggle-pause();
     callback cycle-format();
     callback set-format(int);
-    callback toggle-theme();
+    callback set-theme-mode(int);
     callback set-worker-threads(int);
 
     HorizontalLayout {
@@ -594,13 +598,11 @@ export component AppWindow inherits Window {
 
                 Rectangle { vertical-stretch: 1; }
 
-                // Sidebar Bottom Status Pill (click to toggle Light/Dark)
+                // Sidebar Bottom Status Pill (passive runtime info)
                 Rectangle {
                     height: 30px;
                     border-radius: 8px;
-                    background: theme-pill-ta.has-hover
-                        ? Theme.sidebar-item-active
-                        : (Theme.dark-mode ? #282B34 : #E4E8F0);
+                    background: Theme.dark-mode ? #282B34 : #E4E8F0;
                     HorizontalLayout {
                         padding-left: 10px;
                         padding-right: 10px;
@@ -622,10 +624,6 @@ export component AppWindow inherits Window {
                             vertical-alignment: center;
                         }
                     }
-                    theme-pill-ta := TouchArea {
-                        mouse-cursor: pointer;
-                        clicked => { root.toggle-theme(); }
-                    }
                 }
             }
         }
@@ -640,6 +638,7 @@ export component AppWindow inherits Window {
             // Top Unified Toolbar
             Rectangle {
                 height: 54px;
+                vertical-stretch: 0;
                 background: Theme.window-bg;
 
                 Rectangle {
@@ -655,8 +654,63 @@ export component AppWindow inherits Window {
                     padding-right: 20px;
                     alignment: space-between;
 
-                    // Left spacer for balanced centered segmented control
-                    Rectangle { width: 120px; }
+                    // Left: Discoverable 3-mode Theme Switcher (跟随系统 / 亮色 / 暗色)
+                    HorizontalLayout {
+                        width: 120px;
+                        alignment: start;
+
+                        VerticalLayout {
+                            alignment: center;
+                            Rectangle {
+                                height: 30px;
+                                border-radius: 7px;
+                                border-width: 1px;
+                                border-color: Theme.control-border;
+                                background: theme-btn-ta.has-hover ? Theme.sidebar-item-hover : Theme.control-bg;
+
+                                HorizontalLayout {
+                                    padding-left: 9px;
+                                    padding-right: 10px;
+                                    spacing: 5px;
+                                    alignment: center;
+
+                                    VerticalLayout {
+                                        alignment: center;
+                                        if root.theme-mode == 0 : IconMonitor {
+                                            width: 14px;
+                                            height: 14px;
+                                            color: Theme.text-secondary;
+                                        }
+                                        if root.theme-mode == 1 : IconSun {
+                                            width: 14px;
+                                            height: 14px;
+                                            color: Theme.warning-text;
+                                        }
+                                        if root.theme-mode == 2 : IconMoon {
+                                            width: 14px;
+                                            height: 14px;
+                                            color: Theme.accent;
+                                        }
+                                    }
+
+                                    Text {
+                                        text: root.theme-mode == 0 ? "跟随系统"
+                                            : (root.theme-mode == 1 ? "亮色" : "暗色");
+                                        font-size: 12px;
+                                        color: Theme.text-primary;
+                                        vertical-alignment: center;
+                                    }
+                                }
+
+                                theme-btn-ta := TouchArea {
+                                    mouse-cursor: pointer;
+                                    clicked => {
+                                        root.set-theme-mode(root.theme-mode == 0 ? 1 : (root.theme-mode == 1 ? 2 : 0));
+                                    }
+                                }
+                            }
+                        }
+                    }
 
                     // Center macOS Segmented Navigation
                     VerticalLayout {
@@ -717,8 +771,8 @@ export component AppWindow inherits Window {
                                 VerticalLayout {
                                     alignment: center;
                                     IconPlus {
-                                        width: 13px;
-                                        height: 13px;
+                                        width: 14px;
+                                        height: 14px;
                                         color: Theme.accent-soft-text;
                                     }
                                 }
@@ -734,8 +788,8 @@ export component AppWindow inherits Window {
                                 VerticalLayout {
                                     alignment: center;
                                     IconFolder {
-                                        width: 13px;
-                                        height: 13px;
+                                        width: 14px;
+                                        height: 14px;
                                         color: Theme.text-secondary;
                                     }
                                 }
@@ -752,8 +806,8 @@ export component AppWindow inherits Window {
                                 VerticalLayout {
                                     alignment: center;
                                     IconTrash {
-                                        width: 13px;
-                                        height: 13px;
+                                        width: 14px;
+                                        height: 14px;
                                         color: Theme.text-secondary;
                                     }
                                 }
@@ -763,16 +817,25 @@ export component AppWindow inherits Window {
                 }
             }
 
+            // Unconditional middle viewport keeps the bottom action bar pinned to the bottom edge.
+            Rectangle {
+                vertical-stretch: 1;
+                clip: true;
+
             // ========================================================
             // TAB 0: 转换任务 (Drop Zone + Task Cards)
             // ========================================================
             if root.active-tab == 0 : VerticalLayout {
-                vertical-stretch: 1;
+                x: 0px;
+                y: 0px;
+                width: 100%;
+                height: 100%;
                 padding: 20px;
                 spacing: 16px;
 
                 // Drop / Quick-Add Zone with live OS drag-over highlight
                 Rectangle {
+                    vertical-stretch: 0;
                     height: root.visible-tasks.length == 0 ? 220px : 132px;
                     border-radius: 12px;
                     background: root.is-dragging-file
@@ -857,37 +920,50 @@ export component AppWindow inherits Window {
                     }
                 }
 
-                // Task Cards List
-                if root.visible-tasks.length > 0 : Flickable {
+                // Task Cards List / Empty Hint inside unconditional flex container
+                Rectangle {
                     vertical-stretch: 1;
-                    content-height: task-list.preferred-height;
+                    clip: true;
 
-                    task-list := VerticalLayout {
-                        spacing: 10px;
-                        padding-bottom: 8px;
+                    if root.visible-tasks.length > 0 : Flickable {
+                        x: 0px;
+                        y: 0px;
+                        width: 100%;
+                        height: 100%;
+                        content-width: self.width;
+                        content-height: task-list.preferred-height;
 
-                        for task in root.visible-tasks : TaskCard {
-                            item: task;
-                            selected: task.id == root.selected-task-id;
-                            select-item(id) => { root.select-task(id); }
-                            remove-item(id) => { root.remove-task(id); }
-                            cancel-item(id) => { root.cancel-task(id); }
-                            open-output(id) => { root.open-task-output(id); }
-                            reveal-output(id) => { root.reveal-task-output(id); }
+                        task-list := VerticalLayout {
+                            width: parent.width;
+                            spacing: 10px;
+                            padding-bottom: 8px;
+
+                            for task in root.visible-tasks : TaskCard {
+                                item: task;
+                                selected: task.id == root.selected-task-id;
+                                select-item(id) => { root.select-task(id); }
+                                remove-item(id) => { root.remove-task(id); }
+                                cancel-item(id) => { root.cancel-task(id); }
+                                open-output(id) => { root.open-task-output(id); }
+                                reveal-output(id) => { root.reveal-task-output(id); }
+                            }
                         }
                     }
-                }
 
-                if root.visible-tasks.length == 0 : Rectangle {
-                    vertical-stretch: 1;
-                    Text {
-                        text: root.count-all == 0
-                            ? "提示：支持直接拖入多个 .ceb 文件或整个文件夹，命令行批量工具请使用 ceb2pdf-cli"
-                            : "当前筛选条件下没有任务";
-                        font-size: 12px;
-                        color: Theme.text-muted;
-                        horizontal-alignment: center;
-                        vertical-alignment: center;
+                    if root.visible-tasks.length == 0 : Rectangle {
+                        x: 0px;
+                        y: 0px;
+                        width: 100%;
+                        height: 100%;
+                        Text {
+                            text: root.count-all == 0
+                                ? "提示：支持直接拖入多个 .ceb 文件或整个文件夹，命令行批量工具请使用 ceb2pdf-cli"
+                                : "当前筛选条件下没有任务";
+                            font-size: 12px;
+                            color: Theme.text-muted;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
                     }
                 }
             }
@@ -896,10 +972,15 @@ export component AppWindow inherits Window {
             // TAB 1: 文档详情 (Document Passport & Electronic Seal Preview)
             // ========================================================
             if root.active-tab == 1 : Flickable {
-                vertical-stretch: 1;
+                x: 0px;
+                y: 0px;
+                width: 100%;
+                height: 100%;
+                content-width: self.width;
                 content-height: detail-body.preferred-height + 40px;
 
                 detail-body := VerticalLayout {
+                    width: parent.width;
                     padding: 24px;
                     spacing: 16px;
 
@@ -1125,7 +1206,7 @@ export component AppWindow inherits Window {
                                 padding: 14px;
                                 spacing: 4px;
                                 Text {
-                                    text: "转换结果提示";
+                                    text: "转换结果说明";
                                     font-size: 12px;
                                     font-weight: 500;
                                     color: Theme.warning-text;
@@ -1169,10 +1250,15 @@ export component AppWindow inherits Window {
             // TAB 2: 性能设置 (Concurrency, Verification, Theme, 信创兼容)
             // ========================================================
             if root.active-tab == 2 : Flickable {
-                vertical-stretch: 1;
+                x: 0px;
+                y: 0px;
+                width: 100%;
+                height: 100%;
+                content-width: self.width;
                 content-height: settings-body.preferred-height + 40px;
 
                 settings-body := VerticalLayout {
+                    width: parent.width;
                     padding: 24px;
                     spacing: 16px;
 
@@ -1301,19 +1387,81 @@ export component AppWindow inherits Window {
                                 VerticalLayout {
                                     spacing: 2px;
                                     Text {
-                                        text: "界面深色外观";
+                                        text: "外观主题";
                                         font-size: 13px;
                                         font-weight: 400;
                                         color: Theme.text-primary;
                                     }
                                     Text {
-                                        text: "在浅色 Studio 与深色 macOS 外观之间切换";
+                                        text: "支持跟随系统或手动固定为亮色 / 暗色（标题栏同步切换）";
                                         font-size: 11px;
                                         color: Theme.text-muted;
                                     }
                                 }
-                                AppleSwitch {
-                                    checked <=> Theme.dark-mode;
+                                VerticalLayout {
+                                    alignment: center;
+                                    Rectangle {
+                                        height: 32px;
+                                        border-radius: 8px;
+                                        background: Theme.segment-bg;
+                                        border-width: 1px;
+                                        border-color: Theme.card-border;
+
+                                        HorizontalLayout {
+                                            padding: 3px;
+                                            spacing: 2px;
+
+                                            for opt in [
+                                                { mode: 0, label: "跟随系统" },
+                                                { mode: 1, label: "亮色" },
+                                                { mode: 2, label: "暗色" },
+                                            ] : Rectangle {
+                                                width: opt.mode == 0 ? 84px : 62px;
+                                                border-radius: 6px;
+                                                background: root.theme-mode == opt.mode ? Theme.segment-active-bg : transparent;
+                                                drop-shadow-blur: root.theme-mode == opt.mode ? 3px : 0px;
+                                                drop-shadow-offset-y: root.theme-mode == opt.mode ? 1px : 0px;
+                                                drop-shadow-color: #00000018;
+
+                                                HorizontalLayout {
+                                                    spacing: 4px;
+                                                    alignment: center;
+
+                                                    VerticalLayout {
+                                                        alignment: center;
+                                                        if opt.mode == 0 : IconMonitor {
+                                                            width: 13px;
+                                                            height: 13px;
+                                                            color: root.theme-mode == opt.mode ? Theme.text-primary : Theme.text-secondary;
+                                                        }
+                                                        if opt.mode == 1 : IconSun {
+                                                            width: 13px;
+                                                            height: 13px;
+                                                            color: root.theme-mode == opt.mode ? Theme.warning-text : Theme.text-secondary;
+                                                        }
+                                                        if opt.mode == 2 : IconMoon {
+                                                            width: 13px;
+                                                            height: 13px;
+                                                            color: root.theme-mode == opt.mode ? Theme.accent : Theme.text-secondary;
+                                                        }
+                                                    }
+
+                                                    Text {
+                                                        text: opt.label;
+                                                        font-size: 12px;
+                                                        font-weight: root.theme-mode == opt.mode ? 500 : 400;
+                                                        color: root.theme-mode == opt.mode ? Theme.text-primary : Theme.text-secondary;
+                                                        vertical-alignment: center;
+                                                    }
+                                                }
+
+                                                TouchArea {
+                                                    mouse-cursor: pointer;
+                                                    clicked => { root.set-theme-mode(opt.mode); }
+                                                }
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -1345,7 +1493,7 @@ export component AppWindow inherits Window {
                                 color: Theme.text-secondary;
                             }
                             Text {
-                                text: "在 UOS 20 / 银河麒麟 V10 SP1 或老旧显卡驱动环境下，如遇 OpenGL 异常可使用 --software-render 启动参数强制纯 CPU 软件渲染（零 GPU 依赖）。";
+                                text: "Linux（含 UOS 20 / 银河麒麟 V10 SP1 及各类国产显卡）与 Windows 默认均直接使用纯 CPU 软件渲染（零 OpenGL/GPU 驱动依赖）；如需尝鲜 GPU 渲染可传 --gpu-render。";
                                 font-size: 11px;
                                 color: Theme.text-muted;
                                 wrap: word-wrap;
@@ -1354,12 +1502,14 @@ export component AppWindow inherits Window {
                     }
                 }
             }
+            }
 
             // ========================================================
             // BOTTOM BATCH ACTION BAR
             // ========================================================
             Rectangle {
                 height: 56px;
+                vertical-stretch: 0;
                 background: Theme.window-bg;
 
                 Rectangle {

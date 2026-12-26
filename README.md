@@ -15,7 +15,7 @@
   - **用户授权口令解密**：支持提供打开口令或权限口令解锁 `/Filter /SECURITY_CEB`（方正 `Base64(MD5(password))` 校验）与 `/Filter /Standard`（ISO 32000-1/2 `R=2..6`，RC4-40/128、AES-128/256）；商业 Section 10（Apabi Rights DRM）继续拒绝。
 - **现代 Slint 桌面主程序（`ceb2pdf`）**：
   - 浅色 / 深色双主题 macOS Studio 风格界面，纯矢量 SVG Path 图标，支持**直接拖拽 `.ceb` 文件或文件夹到窗口导入**、文件筛选、批量并发转换、暂停/取消、输出目录自定义、实时电子签章预览、目录书签树预览与快捷打开文件/显示目录。
-  - **信创系统深度适配**：Slint 采用纯 Rust `Winit + FemtoVG GPU + Software CPU` 栈（支持 `--software-render` / `--gpu-render` 切换），Linux 下 `rfd` 使用纯 Rust `xdg-portal` 并自动降级 `kdialog` / `zenity`，文件管理器定位兼容 `dde-file-manager`（UOS 20）、`peony`（麒麟 V10 SP1）与 `xdg-open`。
+  - **信创系统深度适配**：Slint 采用纯 Rust `Winit + Software CPU / FemtoVG GPU` 栈（Windows 与 Linux 默认直接使用纯 CPU 软件渲染，零 OpenGL/GPU 驱动依赖；支持 `--gpu-render` 显式启用 GPU），Linux 下 `rfd` 使用纯 Rust `xdg-portal` 并自动降级 `kdialog` / `zenity`，文件管理器定位兼容 `dde-file-manager`（UOS 20）、`peony`（麒麟 V10 SP1）与 `xdg-open`。
 - **编译时间优化**：
   - Workspace 三 crate 隔离（`ceb2pdf-core` / `ceb2pdf-cli` / `ceb2pdf-gui`），彻底剔除 Skia C++ 与 Qt。
   - Dev Profile 使用 `debug = "line-tables-only"` 并预优化第三方依赖（`opt-level = 2`），Release 使用 `lto = "thin"` 与 `codegen-units = 16`。
@@ -51,13 +51,13 @@ cargo build --release -p ceb2pdf-cli
 ## 桌面 GUI (`ceb2pdf`) 启动参数
 
 ```bash
-# 直接启动图形界面（支持拖拽 .ceb 文件或文件夹到窗口）
+# 直接启动图形界面（Linux 与 Windows 默认纯 CPU 软件渲染，支持拖拽 .ceb 文件或文件夹）
 ceb2pdf
 
-# 强制纯 CPU 软件渲染（适合 UOS 20 / 银河麒麟 V10 SP1 老旧显卡或虚拟机）
+# 强制纯 CPU 软件渲染
 ceb2pdf --software-render
 
-# 强制 GPU (FemtoVG) 渲染
+# 显式启用 GPU (FemtoVG) 渲染
 ceb2pdf --gpu-render
 
 # 启动时直接加载指定 CEB 文件
@@ -95,5 +95,5 @@ ceb2pdf-cli -r -f pdf-docx ./ceb_dir -o ./out_dir
 - **Test Matrix**：`ubuntu-latest`、`windows-latest`、`macos-15-intel`（执行 `cargo test -p ceb2pdf-core`）
 - **Windows（`x86_64`）**：`ceb2pdf-windows-x86_64.zip`（静态链接 CRT `+crt-static`，无需安装 VC++ 运行库，含 `ceb2pdf.exe`、`ceb2pdf-cli.exe`、`PORTABLE.txt`、`README.md`）
 - **macOS（`aarch64` / `x86_64`）**：`ceb2pdf-macos-aarch64.zip` / `ceb2pdf-macos-x86_64.zip`（含 ad-hoc 签名 `ceb2pdf.app` 便携包、`ceb2pdf-cli`、`PORTABLE.txt`、`README.md`，无需 `.dmg` 安装）
-- **Linux（UOS 20 / 银河麒麟 V10 SP1，`glibc 2.28`）**：`ceb2pdf-linux-x86_64.tar.gz` / `ceb2pdf-linux-aarch64.tar.gz`（含 `ceb2pdf`、`ceb2pdf-cli`、便携启动脚本 `run.sh`（默认 `--software-render`，支持 `--gpu-render`）、`PORTABLE.txt`、`README.md`，并通过 `readelf --dyn-syms -W` 校验所有符号 `<= GLIBC_2.28`）
+- **Linux（UOS 20 / 银河麒麟 V10 SP1，`glibc 2.28`）**：`ceb2pdf-linux-x86_64.tar.gz` / `ceb2pdf-linux-aarch64.tar.gz`（含 `ceb2pdf`、`ceb2pdf-cli`、便携启动脚本 `run.sh`（程序本身默认纯 CPU 软件渲染，支持 `--gpu-render`）、`PORTABLE.txt`、`README.md`，并通过 `readelf --dyn-syms -W` 校验所有符号 `<= GLIBC_2.28`）
 - Actions Artifacts 直接上传未二次压缩的便携目录，下载后只需解压一次；推送 `v*` 标签时自动打包为单层 `.zip` / `.tar.gz` 并发布 GitHub Release（附 `SHA256SUMS.txt`）。
