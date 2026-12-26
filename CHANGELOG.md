@@ -1,0 +1,30 @@
+# 更新日志
+
+本项目的所有重要变更都将记录在此文件中。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
+
+## [v0.2.0] - 2026-12-26
+
+首个跨平台纯 Rust 公开版本，支持将非 DRM 方正 CEB（`.ceb`）文件转换为标准 PDF、可编辑 Word（`.docx`）与 Markdown（`.md`），零 C / Qt / Skia 原生依赖。
+
+### ✨ 核心引擎（`ceb2pdf-core`）
+- **CEB 容器解析**：完整支持 2.x / 3.x 容器头、17 字节段表与 Section 7 / 16 元数据解析。
+- **双层解密还原**：实现 Section 1 变体 RC4（64 KiB 分块）、Section 4 / 5 密钥解包及全部 9 种 Crypto++ 流算法（3DES / IDEA / RC5-32/12 × OFB / CFB / CBC-CTS），按 256 字节分块还原内嵌 PDF。
+- **电子签章合成（Section 255）**：解析 TLV 与 1/4/8/24/32-bpp BMP 印章图像，自动白底转透明通道，以 `/SMask` 蒙版精准叠加至 PDF 原页坐标，并在 Word 中作为浮动图层保留。
+- **目录书签保留（Section 8）**：支持 v1 / v1+v2 / v2 / v3 多代目录结构，写入标准 PDF `/Outlines` 书签树。
+- **通用几何驱动 Word（`.docx`）与 Markdown 导出**：基于坐标几何还原四周边距、行高、对齐、悬挂缩进、制表位分列、表格（含合并单元格）、页脚页码及多栏阅读顺序；对无文本层的扫描/转曲文档输出友好提示。
+- **字体与编码修复**：自动规范化 GBK 十六进制字体名为标准 CJK PostScript 名称，修复方正 `EU-*` 字体数字偏移与 `/ToUnicode` CMap。
+- **用户授权口令解锁**：支持打开口令 / 权限口令解锁 `/Filter /SECURITY_CEB` 与 `/Filter /Standard`（ISO 32000-1/2 `R=2..6`，RC4-40/128、AES-128/256）；继续拒绝商业 Section 10（Apabi Rights DRM）。
+
+### 🖥️ 桌面主程序（`ceb2pdf`）
+- **现代 Slint macOS Studio 界面**：支持 **跟随系统 / 亮色 / 暗色** 三模式切换（Windows / macOS 原生窗口标题栏同步切换），全套纯矢量 SVG 图标，任务列表四列像素级对齐。
+- **便携配置持久化**：自动在程序所在目录保存 `ceb2pdf.ini`（macOS 保存于 `ceb2pdf.app` 同级目录），记忆外观、格式、导出目录、开关与并发线程数，**绝不保存打开口令**。
+- **高效交互体验**：支持拖拽 `.ceb` 文件或文件夹（含全窗拖拽遮罩）、超长文件名优雅省略且标签完整可见、口令输入框眼睛图标与回车即转、双格式一键分别打开 PDF / Word、单任务失败重试与渐进式「已失败」筛选。
+- **信创与 Windows 深度适配**：Windows 与 Linux（UOS 20 / 银河麒麟 V10 SP1）默认使用纯 CPU 软件渲染（零 OpenGL/GPU 驱动依赖，可通过 `--gpu-render` 显式启用 GPU）；Windows `ceb2pdf.exe` 内嵌多尺寸应用图标，无黑框直接打开文件并精准定位含空格/中文路径；Linux 文件对话框取消不再二次弹窗。
+
+### ⌨️ 命令行工具（`ceb2pdf-cli`）
+- 支持 `--info`（结构、加密算法、口令保护状态、红章、目录与字体检查）、`--verify`（Flate / JPEG 流完整性校验）、`-f pdf|docx|md|pdf-docx|all`、`-p/--password` 与 `-r` 递归批量转换。
+
+### 📦 跨平台绿色便携版
+- **Windows（`x86_64`）**：静态链接 CRT（`+crt-static`），无需安装 VC++ 运行库，解压即用。
+- **macOS（`aarch64` / `x86_64`）**：ad-hoc 签名 `ceb2pdf.app` 便携包 + `ceb2pdf-cli`，无需 `.dmg` 安装。
+- **Linux（`x86_64` / `aarch64`）**：基于 `cargo-zigbuild` 锁定 `glibc <= 2.28`（兼容 UOS 20 / 银河麒麟 V10 SP1），附 `run.sh` 启动脚本与 `PORTABLE.txt`。

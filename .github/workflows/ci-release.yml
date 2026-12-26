@@ -218,6 +218,9 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: actions/download-artifact@v4
         with:
           path: staging
@@ -236,7 +239,77 @@ jobs:
             (cd staging && zip -r -y -q "../release/ceb2pdf-macos-${arch}.zip" "ceb2pdf-macos-${arch}")
           done
           (cd release && sha256sum *.zip *.tar.gz > SHA256SUMS.txt)
+      - name: Generate release notes
+        env:
+          TAG: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
+        run: |
+          python3 - <<'PY'
+          import os, re, subprocess
+          from pathlib import Path
+
+          tag = os.environ["TAG"]
+          repo = os.environ["REPO"]
+
+          def run(cmd):
+              return subprocess.run(cmd, capture_output=True, text=True)
+
+          prev = run(["git", "describe", "--tags", "--abbrev=0", f"{tag}^"])
+          prev_tag = prev.stdout.strip() if prev.returncode == 0 else ""
+
+          body = ""
+          changelog = Path("CHANGELOG.md")
+          if changelog.exists():
+              text = changelog.read_text(encoding="utf-8")
+              pattern = rf"(?ms)^##\s+\[?{re.escape(tag)}\]?(?:\s*-\s*[^\n]+)?\s*\n(.*?)(?=^##\s+|\Z)"
+              m = re.search(pattern, text)
+              if m and m.group(1).strip():
+                  body = m.group(1).strip()
+
+          if not body:
+              rev_range = f"{prev_tag}..{tag}" if prev_tag else tag
+              log = run(["git", "log", rev_range, "--no-merges", "--pretty=format:%h%x09%s"])
+              feats, fixes, others = [], [], []
+              for line in log.stdout.splitlines():
+                  if "\t" not in line:
+                      continue
+                  sha, subj = line.split("\t", 1)
+                  item = f"- {subj} (`{sha}`)"
+                  if re.match(r"^feat(\(.*?\))?!?: ", subj):
+                      feats.append(item)
+                  elif re.match(r"^fix(\(.*?\))?!?: ", subj):
+                      fixes.append(item)
+                  else:
+                      others.append(item)
+              parts = []
+              if feats:
+                  parts.append("### ✨ 新增功能\n" + "\n".join(feats))
+              if fixes:
+                  parts.append("### 🐛 问题修复\n" + "\n".join(fixes))
+              if others:
+                  parts.append("### ⚡ 优化与维护\n" + "\n".join(others))
+              body = "\n\n".join(parts) if parts else "常规维护更新。"
+
+          downloads = """### 📦 下载说明（全平台绿色便携版）
+
+          | 平台与架构 | 压缩包 | 说明 |
+          | --- | --- | --- |
+          | Windows `x86_64` | `ceb2pdf-windows-x86_64.zip` | 静态链接 CRT，无需 VC++ 运行库，解压双击 `ceb2pdf.exe` 即用 |
+          | macOS Apple Silicon (`arm64`) | `ceb2pdf-macos-aarch64.zip` | ad-hoc 签名 `ceb2pdf.app` + `ceb2pdf-cli`，免 `.dmg` 安装 |
+          | macOS Intel (`x86_64`) | `ceb2pdf-macos-x86_64.zip` | ad-hoc 签名 `ceb2pdf.app` + `ceb2pdf-cli`，免 `.dmg` 安装 |
+          | Linux `x86_64` (UOS 20 / 麒麟 V10 SP1) | `ceb2pdf-linux-x86_64.tar.gz` | `glibc <= 2.28`，默认纯 CPU 渲染，解压运行 `./run.sh` |
+          | Linux `aarch64` (UOS 20 / 麒麟 V10 SP1) | `ceb2pdf-linux-aarch64.tar.gz` | `glibc <= 2.28`，默认纯 CPU 渲染，解压运行 `./run.sh` |
+
+          > 校验文件：`SHA256SUMS.txt` · macOS 首次打开若提示未验证，可执行 `xattr -dr com.apple.quarantine ceb2pdf.app`。"""
+
+          if prev_tag:
+              compare_line = f"**Full Changelog**: https://github.com/{repo}/compare/{prev_tag}...{tag}"
+          else:
+              compare_line = f"**Full Changelog**: https://github.com/{repo}/commits/{tag}"
+
+          Path("release_notes.md").write_text(f"{body}\n\n{downloads}\n\n{compare_line}\n", encoding="utf-8")
+          PY
       - uses: softprops/action-gh-release@v2
         with:
           files: release/*
-          generate_release_notes: true
+          body_path: release_notes.md
