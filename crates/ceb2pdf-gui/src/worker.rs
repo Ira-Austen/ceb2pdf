@@ -126,7 +126,7 @@ impl BatchController {
                         cb(WorkerEvent::Progress {
                             id: job.id,
                             progress: 0.35,
-                            detail: "正在解码 CEB 流...".to_string(),
+                            detail: "正在解析文档流...".to_string(),
                         });
 
                         let start = Instant::now();

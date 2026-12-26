@@ -171,8 +171,24 @@ fn parse_founder_stamp_section(data: &[u8]) -> Result<Vec<SealStamp>> {
 }
 
 /// Pure-Rust BMP decoder supporting uncompressed 1-bpp, 4-bpp, 8-bpp, 24-bpp, and 32-bpp BMPs.
-/// For monochrome / seal BMPs, near-white background pixels (`R>=250, G>=250, B>=250`) become transparent (`A=0`).
+/// For monochrome / seal BMPs, near-white background pixels (`R>=248, G>=248, B>=248`) become transparent (`A=0`).
 pub fn decode_bmp_to_rgba(bmp: &[u8]) -> Result<(u32, u32, Vec<u8>)> {
+    decode_bmp_inner(bmp, true)
+}
+
+/// Pure-Rust BMP decoder preserving opaque white pixels (for regular embedded CEBX BMP images).
+/// Returns `(width, height, rgb8_top_down)`.
+pub fn decode_bmp_to_rgb(bmp: &[u8]) -> Result<(u32, u32, Vec<u8>)> {
+    let (w, h, rgba) = decode_bmp_inner(bmp, false)?;
+    let px_count = (w as usize) * (h as usize);
+    let mut rgb = Vec::with_capacity(px_count * 3);
+    for chunk in rgba.chunks_exact(4) {
+        rgb.extend_from_slice(&chunk[0..3]);
+    }
+    Ok((w, h, rgb))
+}
+
+fn decode_bmp_inner(bmp: &[u8], transparent_white: bool) -> Result<(u32, u32, Vec<u8>)> {
     if bmp.len() < 54 || &bmp[0..2] != b"BM" {
         bail!("Unsupported stamp image format (expected BMP 'BM' header)");
     }
@@ -187,7 +203,7 @@ pub fn decode_bmp_to_rgba(bmp: &[u8]) -> Result<(u32, u32, Vec<u8>)> {
     let compression = u32::from_le_bytes(bmp[30..34].try_into().unwrap());
     let colors_used = u32::from_le_bytes(bmp[46..50].try_into().unwrap()) as usize;
 
-    if width <= 0 || height_signed == 0 || width > 4096 || height_signed.abs() > 4096 {
+    if width <= 0 || height_signed == 0 || width > 16384 || height_signed.abs() > 16384 {
         bail!("Invalid BMP dimensions {}x{}", width, height_signed);
     }
     if compression != 0 {
@@ -266,7 +282,7 @@ pub fn decode_bmp_to_rgba(bmp: &[u8]) -> Result<(u32, u32, Vec<u8>)> {
             };
 
             // Electronic seals use white as transparent background.
-            if r >= 248 && g >= 248 && b >= 248 {
+            if transparent_white && r >= 248 && g >= 248 && b >= 248 {
                 a = 0;
             }
             let out_idx = (dst_y * w + x) * 4;

@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-/// Open native file picker to select one or more `.ceb` files.
+/// Open native file picker to select one or more `.ceb` or `.cebx` files.
 /// On Linux (UOS 20 / Kylin V10 SP1), tries XDG Desktop Portal first and only falls back
 /// to `kdialog` / `zenity` if the portal returns immediately (unavailable), not on user cancel.
 pub fn pick_ceb_files() -> Vec<PathBuf> {
@@ -9,8 +9,8 @@ pub fn pick_ceb_files() -> Vec<PathBuf> {
     let started = std::time::Instant::now();
 
     if let Some(files) = rfd::FileDialog::new()
-        .set_title("选择 CEB 文件")
-        .add_filter("方正 CEB 文档", &["ceb", "CEB"])
+        .set_title("选择 CEB / CEBX 文件")
+        .add_filter("方正 CEB / CEBX 文档", &["ceb", "CEB", "cebx", "CEBX"])
         .pick_files()
     {
         if !files.is_empty() {
@@ -121,7 +121,7 @@ fn linux_fallback_pick_files() -> Option<Vec<PathBuf>> {
             "--multiple",
             "--separate-output",
             ".",
-            "*.ceb *.CEB|方正 CEB 文档",
+            "*.ceb *.CEB *.cebx *.CEBX|方正 CEB / CEBX 文档",
         ])
         .output()
     {
@@ -144,8 +144,8 @@ fn linux_fallback_pick_files() -> Option<Vec<PathBuf>> {
             "--file-selection",
             "--multiple",
             "--separator=\n",
-            "--title=选择 CEB 文件",
-            "--file-filter=方正 CEB 文档 (*.ceb) | *.ceb *.CEB",
+            "--title=选择 CEB / CEBX 文件",
+            "--file-filter=方正 CEB / CEBX 文档 (*.ceb, *.cebx) | *.ceb *.CEB *.cebx *.CEBX",
         ])
         .output()
     {

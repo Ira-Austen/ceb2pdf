@@ -1,6 +1,6 @@
 //! Pure-Rust, zero-dependency cryptographic primitives and PDF Standard / SECURITY_CEB
-//! password handlers (RFC 1321 MD5, FIPS 180-4 SHA-256/384/512, RFC 4648 Base64,
-//! RC4, FIPS-197 AES-128/256 CBC, ISO 32000-1/2 R=2..6).
+//! password handlers (RFC 1321 MD5, FIPS 180-4 SHA-1/SHA-256/384/512, RFC 4648 Base64,
+//! RC4, FIPS-197 AES-128/256 CBC/CTR, ISO 32000-1/2 R=2..6).
 
 use anyhow::{Result, bail};
 use encoding_rs::GBK;
@@ -83,6 +83,70 @@ pub fn md5(data: &[u8]) -> [u8; 16] {
     out[4..8].copy_from_slice(&b0.to_le_bytes());
     out[8..12].copy_from_slice(&c0.to_le_bytes());
     out[12..16].copy_from_slice(&d0.to_le_bytes());
+    out
+}
+
+// ============================================================================
+// SHA-1 (FIPS 180-4)
+// ============================================================================
+
+pub fn sha1(data: &[u8]) -> [u8; 20] {
+    let mut h0: u32 = 0x6745_2301;
+    let mut h1: u32 = 0xefcd_ab89;
+    let mut h2: u32 = 0x98ba_dcfe;
+    let mut h3: u32 = 0x1032_5476;
+    let mut h4: u32 = 0xc3d2_e1f0;
+
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut msg = Vec::with_capacity(data.len() + 72);
+    msg.extend_from_slice(data);
+    msg.push(0x80);
+    while (msg.len() % 64) != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_be_bytes());
+
+    for chunk in msg.chunks_exact(64) {
+        let mut w = [0u32; 80];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes(chunk[i * 4..i * 4 + 4].try_into().unwrap());
+        }
+        for i in 16..80 {
+            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+        }
+        let (mut a, mut b, mut c, mut d, mut e) = (h0, h1, h2, h3, h4);
+        for i in 0..80 {
+            let (f, k) = match i {
+                0..=19 => ((b & c) | (!b & d), 0x5a82_7999u32),
+                20..=39 => (b ^ c ^ d, 0x6ed9_eba1u32),
+                40..=59 => ((b & c) | (b & d) | (c & d), 0x8f1b_bcdcu32),
+                _ => (b ^ c ^ d, 0xca62_c1d6u32),
+            };
+            let temp = a
+                .rotate_left(5)
+                .wrapping_add(f)
+                .wrapping_add(e)
+                .wrapping_add(k)
+                .wrapping_add(w[i]);
+            e = d;
+            d = c;
+            c = b.rotate_left(30);
+            b = a;
+            a = temp;
+        }
+        h0 = h0.wrapping_add(a);
+        h1 = h1.wrapping_add(b);
+        h2 = h2.wrapping_add(c);
+        h3 = h3.wrapping_add(d);
+        h4 = h4.wrapping_add(e);
+    }
+
+    let mut out = [0u8; 20];
+    out[0..4].copy_from_slice(&h0.to_be_bytes());
+    out[4..8].copy_from_slice(&h1.to_be_bytes());
+    out[8..12].copy_from_slice(&h2.to_be_bytes());
+    out[12..16].copy_from_slice(&h3.to_be_bytes());
+    out[16..20].copy_from_slice(&h4.to_be_bytes());
     out
 }
 
@@ -313,6 +377,68 @@ pub fn base64_encode(data: &[u8]) -> String {
         });
     }
     out
+}
+
+pub fn base64_decode(s: &str) -> Result<Vec<u8>> {
+    fn decode_val(b: u8) -> Option<u8> {
+        match b {
+            b'A'..=b'Z' => Some(b - b'A'),
+            b'a'..=b'z' => Some(b - b'a' + 26),
+            b'0'..=b'9' => Some(b - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    }
+
+    let clean: Vec<u8> = s
+        .bytes()
+        .filter(|b| !matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
+        .collect();
+    if clean.is_empty() {
+        return Ok(Vec::new());
+    }
+    if clean.len() % 4 != 0 {
+        bail!("Invalid Base64 length: {}", clean.len());
+    }
+
+    let mut out = Vec::with_capacity((clean.len() / 4) * 3);
+    let num_chunks = clean.len() / 4;
+    for (ci, chunk) in clean.chunks_exact(4).enumerate() {
+        let p2 = chunk[2] == b'=';
+        let p3 = chunk[3] == b'=';
+        if (p2 || p3) && ci + 1 != num_chunks {
+            bail!("Invalid Base64 padding position");
+        }
+        if p2 && !p3 {
+            bail!("Invalid Base64 padding sequence");
+        }
+        let v0 = decode_val(chunk[0])
+            .ok_or_else(|| anyhow::anyhow!("Invalid Base64 byte 0x{:02x}", chunk[0]))?;
+        let v1 = decode_val(chunk[1])
+            .ok_or_else(|| anyhow::anyhow!("Invalid Base64 byte 0x{:02x}", chunk[1]))?;
+        let v2 = if p2 {
+            0
+        } else {
+            decode_val(chunk[2])
+                .ok_or_else(|| anyhow::anyhow!("Invalid Base64 byte 0x{:02x}", chunk[2]))?
+        };
+        let v3 = if p3 {
+            0
+        } else {
+            decode_val(chunk[3])
+                .ok_or_else(|| anyhow::anyhow!("Invalid Base64 byte 0x{:02x}", chunk[3]))?
+        };
+
+        out.push((v0 << 2) | (v1 >> 4));
+        if !p2 {
+            out.push((v1 << 4) | (v2 >> 2));
+        }
+        if !p3 {
+            out.push((v2 << 6) | v3);
+        }
+    }
+    Ok(out)
 }
 
 /// Exact match to `CEBWrapper.dll` `sub_1010F740`:
@@ -619,6 +745,20 @@ pub fn aes_cbc_decrypt_pkcs7(key: &[u8], iv: [u8; 16], data: &[u8]) -> Result<Ve
         }
     }
     Ok(plain)
+}
+
+pub fn aes_128_ctr_crypt(key: &[u8], iv: [u8; 16], data: &[u8]) -> Result<Vec<u8>> {
+    let aes = Aes::new(key)?;
+    let mut out = Vec::with_capacity(data.len());
+    let mut ctr = u128::from_be_bytes(iv);
+    for chunk in data.chunks(16) {
+        let keystream = aes.encrypt_block(ctr.to_be_bytes());
+        for (i, &b) in chunk.iter().enumerate() {
+            out.push(b ^ keystream[i]);
+        }
+        ctr = ctr.wrapping_add(1);
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -976,6 +1116,91 @@ mod tests {
 
     fn to_hex(bytes: &[u8]) -> String {
         bytes.iter().map(|b| format!("{:02x}", b)).collect()
+    }
+
+    #[test]
+    fn sha1_kat() {
+        assert_eq!(
+            to_hex(&sha1(b"")),
+            "da39a3ee5e6b4b0d3255bfef95601890afd80709"
+        );
+        assert_eq!(
+            to_hex(&sha1(b"abc")),
+            "a9993e364706816aba3e25717850c26c9cd0d89d"
+        );
+        assert_eq!(
+            to_hex(&sha1(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq")),
+            "84983e441c3bd26ebaae4aa1f95129e5e54670f1"
+        );
+    }
+
+    #[test]
+    fn base64_decode_roundtrip_and_errors() {
+        for sample in [
+            b"".as_slice(),
+            b"f",
+            b"fo",
+            b"foo",
+            b"foob",
+            b"fooba",
+            b"foobar",
+            b"\x00\xff\x80\x7f\x01\x02",
+        ] {
+            let enc = base64_encode(sample);
+            let dec = base64_decode(&enc).unwrap();
+            assert_eq!(dec, sample);
+        }
+        assert_eq!(base64_decode("Zm9v\r\n  YmFy\t").unwrap(), b"foobar");
+        assert!(base64_decode("abc").is_err());
+        assert!(base64_decode("ab!d").is_err());
+        assert!(base64_decode("AA=A").is_err());
+        assert!(base64_decode("AA==AAAA").is_err());
+    }
+
+    #[test]
+    fn aes_128_ctr_nist_kat_and_partial_block() {
+        // NIST SP 800-38A F.5.1 CTR-AES128.Encrypt
+        let key = [
+            0x2b, 0x7e, 0x15, 0x16, 0x28, 0xae, 0xd2, 0xa6, 0xab, 0xf7, 0x15, 0x88, 0x09, 0xcf,
+            0x4f, 0x3c,
+        ];
+        let iv = [
+            0xf0, 0xf1, 0xf2, 0xf3, 0xf4, 0xf5, 0xf6, 0xf7, 0xf8, 0xf9, 0xfa, 0xfb, 0xfc, 0xfd,
+            0xfe, 0xff,
+        ];
+        let pt: [u8; 64] = [
+            0x6b, 0xc1, 0xbe, 0xe2, 0x2e, 0x40, 0x9f, 0x96, 0xe9, 0x3d, 0x7e, 0x11, 0x73, 0x93,
+            0x17, 0x2a, 0xae, 0x2d, 0x8a, 0x57, 0x1e, 0x03, 0xac, 0x9c, 0x9e, 0xb7, 0x6f, 0xac,
+            0x45, 0xaf, 0x8e, 0x51, 0x30, 0xc8, 0x1c, 0x46, 0xa3, 0x5c, 0xe4, 0x11, 0xe5, 0xfb,
+            0xc1, 0x19, 0x1a, 0x0a, 0x52, 0xef, 0xf6, 0x9f, 0x24, 0x45, 0xdf, 0x4f, 0x9b, 0x17,
+            0xad, 0x2b, 0x41, 0x7b, 0xe6, 0x6c, 0x37, 0x10,
+        ];
+        let expected: [u8; 64] = [
+            0x87, 0x4d, 0x61, 0x91, 0xb6, 0x20, 0xe3, 0x26, 0x1b, 0xef, 0x68, 0x64, 0x99, 0x0d,
+            0xb6, 0xce, 0x98, 0x06, 0xf6, 0x6b, 0x79, 0x70, 0xfd, 0xff, 0x86, 0x17, 0x18, 0x7b,
+            0xb9, 0xff, 0xfd, 0xff, 0x5a, 0xe4, 0xdf, 0x3e, 0xdb, 0xd5, 0xd3, 0x5e, 0x5b, 0x4f,
+            0x09, 0x02, 0x0d, 0xb0, 0x3e, 0xab, 0x1e, 0x03, 0x1d, 0xda, 0x2f, 0xbe, 0x03, 0xd1,
+            0x79, 0x21, 0x70, 0xa0, 0xf3, 0x00, 0x9c, 0xee,
+        ];
+        let ct = aes_128_ctr_crypt(&key, iv, &pt).unwrap();
+        assert_eq!(ct, expected);
+        assert_eq!(aes_128_ctr_crypt(&key, iv, &ct).unwrap(), pt);
+
+        // Partial block
+        let ct_part = aes_128_ctr_crypt(&key, iv, &pt[..23]).unwrap();
+        assert_eq!(ct_part, &expected[..23]);
+        assert_eq!(aes_128_ctr_crypt(&key, iv, &ct_part).unwrap(), &pt[..23]);
+
+        // Counter wraparound from all-0xFF to 0x00
+        let wrap_iv = [0xffu8; 16];
+        let wrap_pt = [0x42u8; 32];
+        let wrap_ct = aes_128_ctr_crypt(&key, wrap_iv, &wrap_pt).unwrap();
+        assert_eq!(aes_128_ctr_crypt(&key, wrap_iv, &wrap_ct).unwrap(), wrap_pt);
+        let aes = Aes::new(&key).unwrap();
+        let ks1 = aes.encrypt_block([0u8; 16]);
+        for i in 0..16 {
+            assert_eq!(wrap_ct[16 + i], wrap_pt[16 + i] ^ ks1[i]);
+        }
     }
 
     #[test]

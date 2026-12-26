@@ -33,7 +33,7 @@ export struct TocPreviewItem {
 }
 
 export component AppWindow inherits Window {
-    title: "CEB 转 PDF & Word";
+    title: "CEB / CEBX 转 PDF & Word";
     icon: root.window-icon;
     default-font-family: root.ui-font-family;
     preferred-width: 1020px;
@@ -82,7 +82,7 @@ export component AppWindow inherits Window {
 
     // Queue State
     in property <[TaskItem]> visible-tasks: [];
-    in property <string> bottom-summary: "请拖放或添加 .ceb 文件开始转换";
+    in property <string> bottom-summary: "请拖放或添加 .ceb / .cebx 文件开始转换";
     in property <bool> is-converting: false;
     in property <bool> is-paused: false;
 
@@ -152,7 +152,7 @@ export component AppWindow inherits Window {
                 VerticalLayout {
                     spacing: 6px;
                     Text {
-                        text: "CEB 转 PDF & Word";
+                        text: "CEB / CEBX 转 PDF & Word";
                         font-size: 16px;
                         font-weight: 600;
                         color: Theme.text-primary;
@@ -831,7 +831,7 @@ export component AppWindow inherits Window {
                         VerticalLayout {
                             alignment: center;
                             SoftButton {
-                                label: "添加 CEB 文件";
+                                label: "添加文件";
                                 soft-accent: true;
                                 height: 30px;
                                 clicked => { root.add-files(); }
@@ -970,8 +970,8 @@ export component AppWindow inherits Window {
 
                         Text {
                             text: root.is-dragging-file
-                                ? "松开鼠标即可导入 CEB 文件或文件夹"
-                                : "拖拽 CEB 文件至此，或点击右上角添加";
+                                ? "松开鼠标即可导入 CEB / CEBX 文件或文件夹"
+                                : "拖拽 CEB / CEBX 文件至此，或点击右上角添加";
                             font-size: 14px;
                             font-weight: 500;
                             color: root.is-dragging-file ? Theme.accent : Theme.text-primary;
@@ -1045,7 +1045,7 @@ export component AppWindow inherits Window {
                         height: 100%;
                         Text {
                             text: root.count-all == 0
-                                ? "提示：支持直接拖入多个 .ceb 文件或整个文件夹，命令行批量工具请使用 ceb2pdf-cli"
+                                ? "提示：支持直接拖入多个 .ceb / .cebx 文件或整个文件夹，命令行批量工具请使用 ceb2pdf-cli"
                                 : "当前筛选条件下没有任务";
                             font-size: 12px;
                             color: Theme.text-muted;
@@ -1082,14 +1082,14 @@ export component AppWindow inherits Window {
                             alignment: center;
                             spacing: 8px;
                             Text {
-                                text: "尚未选中 CEB 文档";
+                                text: "尚未选中文档";
                                 font-size: 15px;
                                 font-weight: 500;
                                 color: Theme.text-primary;
                                 horizontal-alignment: center;
                             }
                             Text {
-                                text: "请先添加 CEB 文件并在「转换任务」中点击任意卡片查看文档结构与电子签章预览";
+                                text: "请先添加 CEB / CEBX 文件并在「转换任务」中点击任意卡片查看文档结构与电子签章预览";
                                 font-size: 12px;
                                 color: Theme.text-secondary;
                                 horizontal-alignment: center;
@@ -1745,14 +1745,14 @@ export component AppWindow inherits Window {
                     }
                 }
                 Text {
-                    text: "松开鼠标即可导入 CEB 文件或文件夹";
+                    text: "松开鼠标即可导入 CEB / CEBX 文件或文件夹";
                     font-size: 15px;
                     font-weight: 600;
                     color: Theme.text-primary;
                     horizontal-alignment: center;
                 }
                 Text {
-                    text: "支持单个或多个 .ceb 文档及目录递归导入";
+                    text: "支持单个或多个 .ceb / .cebx 文档及目录递归导入";
                     font-size: 12px;
                     color: Theme.text-secondary;
                     horizontal-alignment: center;

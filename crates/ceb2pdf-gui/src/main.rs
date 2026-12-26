@@ -15,7 +15,9 @@ use ceb2pdf_core::docx::DocxOptions;
 use ceb2pdf_core::pdf::PdfOptions;
 use ceb2pdf_core::stamp::SealStamp;
 use ceb2pdf_core::toc::TocNode;
-use ceb2pdf_core::{CebInfo, ConvertOptions, OutputFormat, inspect_bytes};
+use ceb2pdf_core::{
+    CebInfo, ConvertOptions, DocumentFormat, OutputFormat, inspect_bytes,
+};
 use slint::winit_030::{
     EventResult, WinitWindowAccessor, winit::event::WindowEvent, winit::window::Theme as WinitTheme,
 };
@@ -280,7 +282,9 @@ fn main() -> Result<()> {
                     if !path
                         .extension()
                         .and_then(|e| e.to_str())
-                        .is_some_and(|e| e.eq_ignore_ascii_case("ceb"))
+                        .is_some_and(|e| {
+                            e.eq_ignore_ascii_case("ceb") || e.eq_ignore_ascii_case("cebx")
+                        })
                     {
                         continue;
                     }
@@ -397,7 +401,7 @@ fn main() -> Result<()> {
     {
         let enqueue = enqueue_paths.clone();
         ui.on_add_folder(move || {
-            if let Some(dir) = dialog::pick_folder("选择包含 CEB 文件的文件夹") {
+            if let Some(dir) = dialog::pick_folder("选择包含 CEB / CEBX 文件的文件夹") {
                 enqueue(vec![dir]);
             }
         });
@@ -868,7 +872,7 @@ fn sync_ui(ui: &AppWindow, st: &AppState) {
 
     let total_bytes: u64 = st.tasks.iter().map(|t| t.file_size).sum();
     let summary = if total == 0 {
-        "请拖放或添加 .ceb 文件开始转换".to_string()
+        "请拖放或添加 .ceb / .cebx 文件开始转换".to_string()
     } else if running > 0 {
         format!(
             "正在转换 {}/{} 个文件 · 总大小 {}",
@@ -949,22 +953,49 @@ fn sync_ui(ui: &AppWindow, st: &AppState) {
         ui.set_detail_file_name(sel.file_name.clone().into());
         ui.set_detail_file_path(sel.path.display().to_string().into());
         if let Some(ref info) = sel.info {
-            ui.set_detail_ceb_version(
-                format!("CEB {}.{:02}", info.version_major, info.version_minor).into(),
-            );
-            ui.set_detail_cipher(
-                info.stream_algorithm
+            let ver_text = match info.format {
+                DocumentFormat::Ceb => {
+                    format!("CEB {}.{:02}", info.version_major, info.version_minor)
+                }
+                DocumentFormat::Cebx => match info.cebx_subset.as_deref() {
+                    Some(s) => format!("CEBX {}.{} ({})", info.version_major, info.version_minor, s),
+                    None => format!("CEBX {}.{}", info.version_major, info.version_minor),
+                },
+            };
+            ui.set_detail_ceb_version(ver_text.into());
+            let cipher_label = match info.format {
+                DocumentFormat::Cebx => "XDA / XML 原生版式".to_string(),
+                DocumentFormat::Ceb => info
+                    .stream_algorithm
                     .map(|a| a.name().to_string())
-                    .unwrap_or_else(|| "无流加密".to_string())
-                    .into(),
-            );
-            let protection_label = if info.is_drm {
-                "DRM 加密（不支持）"
-            } else {
-                match info.pdf.as_ref().and_then(|p| p.encrypt_filter.as_deref()) {
-                    Some("SECURITY_CEB") => "口令保护 (SECURITY_CEB)",
-                    Some("Standard") => "口令保护 (Standard)",
-                    _ => "非 DRM 公开文档",
+                    .unwrap_or_else(|| "无流加密".to_string()),
+            };
+            ui.set_detail_cipher(cipher_label.into());
+            let protection_label = match info.format {
+                DocumentFormat::Cebx => {
+                    if info.is_drm {
+                        "DRM 加密（不支持）"
+                    } else if info
+                        .pdf
+                        .as_ref()
+                        .and_then(|p| p.encrypt_filter.as_deref())
+                        == Some("CEBX_LOCAL_SECURITY")
+                    {
+                        "口令保护 (CEBX LocalSecurity)"
+                    } else {
+                        "非 DRM 公开 CEBX"
+                    }
+                }
+                DocumentFormat::Ceb => {
+                    if info.is_drm {
+                        "DRM 加密（不支持）"
+                    } else {
+                        match info.pdf.as_ref().and_then(|p| p.encrypt_filter.as_deref()) {
+                            Some("SECURITY_CEB") => "口令保护 (SECURITY_CEB)",
+                            Some("Standard") => "口令保护 (Standard)",
+                            _ => "非 DRM 公开文档",
+                        }
+                    }
                 }
             };
             ui.set_detail_protection(protection_label.into());
@@ -1041,15 +1072,28 @@ fn record_to_ui_item(t: &TaskRecord) -> TaskItem {
     let (pages, ver, cipher, is_drm, is_password_protected, stamp_cnt, signer, toc_cnt) = match &t.info {
         Some(info) => (
             info.pdf.as_ref().map(|p| p.page_count as i32).unwrap_or(0),
-            format!("CEB {}.{:02}", info.version_major, info.version_minor),
-            info.stream_algorithm
-                .map(|a| a.name().to_string())
-                .unwrap_or_default(),
+            match info.format {
+                DocumentFormat::Ceb => {
+                    format!("CEB {}.{:02}", info.version_major, info.version_minor)
+                }
+                DocumentFormat::Cebx => {
+                    format!("CEBX {}.{}", info.version_major, info.version_minor)
+                }
+            },
+            match info.format {
+                DocumentFormat::Cebx => "XML/XDA".to_string(),
+                DocumentFormat::Ceb => info
+                    .stream_algorithm
+                    .map(|a| a.name().to_string())
+                    .unwrap_or_default(),
+            },
             info.is_drm,
             info.pdf
                 .as_ref()
                 .and_then(|p| p.encrypt_filter.as_deref())
-                .is_some_and(|f| f == "SECURITY_CEB" || f == "Standard"),
+                .is_some_and(|f| {
+                    f == "SECURITY_CEB" || f == "Standard" || f == "CEBX_LOCAL_SECURITY"
+                }),
             info.stamps.len() as i32,
             info.stamps
                 .first()
@@ -1147,7 +1191,7 @@ fn collect_ceb_dir(dir: &Path, out: &mut Vec<PathBuf>) {
             } else if p
                 .extension()
                 .and_then(|e| e.to_str())
-                .is_some_and(|e| e.eq_ignore_ascii_case("ceb"))
+                .is_some_and(|e| e.eq_ignore_ascii_case("ceb") || e.eq_ignore_ascii_case("cebx"))
             {
                 out.push(p);
             }

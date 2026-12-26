@@ -1,18 +1,19 @@
 # ceb2pdf
 
-跨平台（Windows / macOS / Linux，含 **UOS 20** 与 **银河麒麟 V10 SP1**）的纯 Rust 工具集，用于将非 DRM 的方正 CEB（`.ceb`）公文/文档转换为**标准 PDF**、**可编辑 Word（`.docx`）** 与 **Markdown（`.md`）**，主程序 `ceb2pdf` 为现代 Slint 桌面 GUI，配套轻量命令行工具 `ceb2pdf-cli`。
+跨平台（Windows / macOS / Linux，含 **UOS 20** 与 **银河麒麟 V10 SP1**）的纯 Rust 工具集，用于将非 DRM 的方正 CEB（`.ceb`）与 CEBX（`.cebx`）公文/文档转换为**标准 PDF**、**可编辑 Word（`.docx`）** 与 **Markdown（`.md`）**，主程序 `ceb2pdf` 为现代 Slint 桌面 GUI，配套轻量命令行工具 `ceb2pdf-cli`。
 
 ## 特性
 
 - **纯 Rust 跨平台引擎（零 C / Qt / Skia 原生依赖）**：
   - 核心库 `ceb2pdf-core` 完全独立，支持 Windows / macOS / Linux (`x86_64` & `aarch64`)。
   - **完整支持非 DRM CEB 容器（2.x / 3.x）**：解析 `Founder CEB` 头、17 字节段表、元数据（Section 7 / 16）。
+  - **完整支持非 DRM CEBX 文档（`@XDA` / ZIP）**：纯 Rust 解析 `@XDA` 容器（`C.En` / `C.BS`，支持多级过滤器链）与 ZIP 包、明文 XML 及 `??SXC` 二进制 XML（基于内嵌 `@CEBX` `.bsg` Schema）、`!IFC` 图像簇（1/8/24/32-bpp）、`!EFC` 内嵌子集字体簇、JPEG/BMP/PNG 图片、矢量路径与 `CompositeGraphicUnit`、页面模板及 `<Outlines>` 目录书签，重建为标准 PDF 1.5 并支持继续导出 DOCX/Markdown（支持 `<LocalSecurity>` 口令保护文档解密；拒绝 `<DRMSecurity>` 商业加密文档）。
   - **解密还原**：Section 1 变体 RC4（64 KiB 分块）、Section 4 / 5 密钥解包及全部 9 种 Crypto++ 流算法（3DES / IDEA / RC5-32/12 × OFB / CFB / CBC-CTS），按 256 字节独立分块还原内嵌 PDF。
   - **电子签章合成（Section 255）**：解析 TLV 与 1/4/8/24/32-bpp BMP 印章图像，自动将白底转化为透明通道（Alpha），以 `/SMask` 蒙版精准叠加到 PDF 原页坐标，并在 Word 中以浮动图层（浮于文字上方）精准定位，同时支持 GUI 实时预览。
   - **目录书签保留（Section 8）**：支持 v1 / v1+v2 / v2 / v3 三代目录结构，写入标准 PDF `/Outlines` 书签树并挂接 `/Catalog`。
   - **高还原可编辑 Word（`.docx`）与 Markdown 导出**：纯 Rust 解析 PDF 内容流与坐标几何，精确还原原页四周边距、段前垂直间距与行高、居中/右对齐/左对齐、悬挂缩进（如主送/抄送）、右对齐制表位（如发文机关与印发日期同行分列）、全角空格、水平分隔线、动态 Word 页脚页码、嵌入红头图与按原页坐标悬浮的透明红章，可在 Word / WPS（含 UOS/麒麟版）/ LibreOffice 中直接编辑。
   - **跨平台中文字体名规范化**：将 GBK 十六进制字体名（如 `/#cb#ce#cc#e5`、`/#b7#c2#cb#ce_GB2312`）规范化为标准 PostScript CJK 名称（`SimSun`、`FangSong`、`SimHei`、`KaiTi`、`FZXiaoBiaoSong-B05S` 等）。
-  - **用户授权口令解密**：支持提供打开口令或权限口令解锁 `/Filter /SECURITY_CEB`（方正 `Base64(MD5(password))` 校验）与 `/Filter /Standard`（ISO 32000-1/2 `R=2..6`，RC4-40/128、AES-128/256）；商业 Section 10（Apabi Rights DRM）继续拒绝。
+  - **用户授权口令解密**：支持提供打开口令或权限口令解锁 `/Filter /SECURITY_CEB`（方正 `Base64(MD5(password))` 校验）、`/Filter /Standard`（ISO 32000-1/2 `R=2..6`，RC4-40/128、AES-128/256）以及 CEBX `<LocalSecurity>`（v1.0/v1.1/v1.2+，AES-128-CTR/CBC、分段密钥 `MD5`/`SHA-1`/`SHA-256`）；商业 Section 10 / `<DRMSecurity>`（Apabi Rights DRM）继续拒绝。
 - **现代 Slint 桌面主程序（`ceb2pdf`）**：
   - **跟随系统 / 亮色 / 暗色**三模式 macOS Studio 外观（原生窗口标题栏同步切换），纯矢量 SVG Path 图标，支持**直接拖拽 `.ceb` 文件或文件夹到窗口导入**（含全窗拖拽遮罩）、文件筛选（含渐进显示的「已失败」筛选）、批量并发转换、单任务失败重试、暂停/取消、双格式快捷分别打开 PDF/Word、实时电子签章预览与目录书签树预览。
   - **便携配置记忆**：自动在程序所在目录保存 `ceb2pdf.ini`（macOS 保存于 `ceb2pdf.app` 同级目录），记忆主题、输出格式、导出目录、开关与并发线程数，**绝不保存打开口令**。
@@ -80,7 +81,7 @@ ceb2pdf-cli -f docx input.ceb -o output.docx
 # 同时导出 PDF + DOCX + Markdown
 ceb2pdf-cli -f all input.ceb -o ./out_dir
 
-# 使用口令转换受保护的 CEB/PDF 文档（支持 SECURITY_CEB 与 Standard）
+# 使用口令转换受保护的 CEB/CEBX/PDF 文档（支持 SECURITY_CEB、Standard 与 CEBX LocalSecurity）
 ceb2pdf-cli -p "your_password" input.ceb -o output.pdf
 
 # 禁用签章合成或目录书签

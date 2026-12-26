@@ -8,7 +8,9 @@ use ceb2pdf_core::ceb::section_type_name;
 use ceb2pdf_core::docx::DocxOptions;
 use ceb2pdf_core::pdf::PdfOptions;
 use ceb2pdf_core::toc::TocNode;
-use ceb2pdf_core::{ConvertOptions, OutputFormat, convert_file_with_options, inspect_bytes};
+use ceb2pdf_core::{
+    ConvertOptions, DocumentFormat, OutputFormat, convert_file_with_options, inspect_bytes,
+};
 
 #[derive(Copy, Clone, Debug, ValueEnum)]
 enum CliFormat {
@@ -35,10 +37,10 @@ impl From<CliFormat> for OutputFormat {
 #[command(
     name = "ceb2pdf-cli",
     version,
-    about = "Cross-platform CLI converter from non-DRM Founder CEB documents to standard PDF, editable DOCX, and Markdown"
+    about = "Cross-platform CLI converter from non-DRM Founder CEB/CEBX documents to standard PDF, editable DOCX, and Markdown"
 )]
 struct Cli {
-    /// Input .ceb file(s) or directory
+    /// Input .ceb/.cebx file(s) or directory
     #[arg(required = true)]
     inputs: Vec<PathBuf>,
 
@@ -50,7 +52,7 @@ struct Cli {
     #[arg(short, long, value_enum, default_value_t = CliFormat::Pdf)]
     format: CliFormat,
 
-    /// Inspect CEB container metadata, electronic seals, TOC bookmarks, and fonts without converting
+    /// Inspect CEB/CEBX container metadata, electronic seals, TOC bookmarks, and fonts without converting
     #[arg(long)]
     info: bool,
 
@@ -70,7 +72,7 @@ struct Cli {
     #[arg(long)]
     verify: bool,
 
-    /// Password for password-protected CEB/PDF files (/Filter /SECURITY_CEB or /Standard)
+    /// Password for password-protected CEB/CEBX/PDF files (/Filter /SECURITY_CEB, /Standard, or CEBX <LocalSecurity>)
     #[arg(short = 'p', long)]
     password: Option<String>,
 
@@ -84,7 +86,7 @@ fn main() -> Result<()> {
 
     let files = collect_inputs(&cli.inputs, cli.recursive)?;
     if files.is_empty() {
-        bail!("No .ceb files found in the specified input(s)");
+        bail!("No .ceb or .cebx files found in the specified input(s)");
     }
 
     if cli.info {
@@ -174,24 +176,59 @@ fn print_info(path: &Path) -> Result<()> {
     let raw = fs::read(path).with_context(|| format!("Failed to read {}", path.display()))?;
     let info = inspect_bytes(&raw)?;
     println!("File: {}", path.display());
-    println!(
-        "CEB Version: {}.{:02}",
-        info.version_major, info.version_minor
-    );
-    let protection = if info.is_drm {
-        "DRM-protected (Section 10 / Apabi Rights - NOT supported)"
-    } else {
-        match info.pdf.as_ref().and_then(|p| p.encrypt_filter.as_deref()) {
-            Some("SECURITY_CEB") => "Password-protected CEB (/Filter /SECURITY_CEB)",
-            Some("Standard") => "Password-protected PDF (/Filter /Standard)",
-            _ => "Non-DRM public CEB",
+    match info.format {
+        DocumentFormat::Ceb => {
+            println!(
+                "CEB Version: {}.{:02}",
+                info.version_major, info.version_minor
+            );
+        }
+        DocumentFormat::Cebx => {
+            let subset = info
+                .cebx_subset
+                .as_deref()
+                .map(|s| format!(" ({})", s))
+                .unwrap_or_default();
+            println!(
+                "CEBX Version: {}.{}{}",
+                info.version_major, info.version_minor, subset
+            );
+        }
+    }
+    let protection = match info.format {
+        DocumentFormat::Cebx => {
+            if info.is_drm {
+                "DRM-protected CEBX (DRMSecurity - NOT supported)"
+            } else if info
+                .pdf
+                .as_ref()
+                .and_then(|p| p.encrypt_filter.as_deref())
+                == Some("CEBX_LOCAL_SECURITY")
+            {
+                "Password-protected CEBX (<LocalSecurity>)"
+            } else {
+                "Non-DRM public CEBX"
+            }
+        }
+        DocumentFormat::Ceb => {
+            if info.is_drm {
+                "DRM-protected (Section 10 / Apabi Rights - NOT supported)"
+            } else {
+                match info.pdf.as_ref().and_then(|p| p.encrypt_filter.as_deref()) {
+                    Some("SECURITY_CEB") => "Password-protected CEB (/Filter /SECURITY_CEB)",
+                    Some("Standard") => "Password-protected PDF (/Filter /Standard)",
+                    _ => "Non-DRM public CEB",
+                }
+            }
         }
     };
     println!("Protection: {}", protection);
     if let Some(alg) = info.stream_algorithm {
         println!("Stream Cipher: {}", alg.name());
     }
-    println!("Sections ({}):", info.sections.len());
+    if !info.sections.is_empty() {
+        println!("Sections ({}):", info.sections.len());
+    }
     for s in &info.sections {
         if s.section_type == 255 {
             let sub: String = s.sub_id.iter().map(|b| format!("{:02x}", b)).collect();
@@ -295,7 +332,7 @@ fn collect_dir(dir: &Path, recursive: bool, out: &mut Vec<PathBuf>) -> Result<()
         } else if path
             .extension()
             .and_then(|e| e.to_str())
-            .is_some_and(|e| e.eq_ignore_ascii_case("ceb"))
+            .is_some_and(|e| e.eq_ignore_ascii_case("ceb") || e.eq_ignore_ascii_case("cebx"))
         {
             out.push(path);
         }

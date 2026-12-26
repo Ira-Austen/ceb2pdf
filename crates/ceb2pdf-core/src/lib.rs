@@ -1,4 +1,5 @@
 pub mod ceb;
+pub mod cebx;
 pub mod crypto;
 pub mod docx;
 pub mod fonts;
@@ -57,8 +58,16 @@ pub struct ConvertResult {
     pub warnings: Vec<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DocumentFormat {
+    Ceb,
+    Cebx,
+}
+
 #[derive(Debug, Clone)]
 pub struct CebInfo {
+    pub format: DocumentFormat,
+    pub cebx_subset: Option<String>,
     pub version_major: u8,
     pub version_minor: u8,
     pub is_drm: bool,
@@ -71,8 +80,11 @@ pub struct CebInfo {
     pub toc_tree: Vec<TocNode>,
 }
 
-/// Inspect a CEB file's container header, sections, cipher mode, stamps, TOC bookmarks, and embedded PDF metadata.
+/// Inspect a CEB or CEBX file's container header, sections, cipher mode, stamps, TOC bookmarks, and PDF metadata.
 pub fn inspect_bytes(raw: &[u8]) -> Result<CebInfo> {
+    if cebx::is_cebx_bytes(raw) {
+        return cebx::inspect_cebx(raw);
+    }
     let ceb = CebFile::parse(raw)?;
     let is_drm = ceb.has_drm_rights();
     let metadata = ceb.parse_metadata();
@@ -107,6 +119,8 @@ pub fn inspect_bytes(raw: &[u8]) -> Result<CebInfo> {
     };
 
     Ok(CebInfo {
+        format: DocumentFormat::Ceb,
+        cebx_subset: None,
         version_major: ceb.version_major,
         version_minor: ceb.version_minor,
         is_drm,
@@ -120,8 +134,12 @@ pub fn inspect_bytes(raw: &[u8]) -> Result<CebInfo> {
     })
 }
 
-/// Convert a non-DRM CEB byte buffer into standard PDF bytes (with optional stamps & TOC outlines).
+/// Convert a non-DRM CEB or CEBX byte buffer into standard PDF bytes (with optional stamps & TOC outlines).
 pub fn convert_to_pdf_bytes(raw: &[u8], opts: &PdfOptions) -> Result<(Vec<u8>, PdfStats, Vec<SealStamp>)> {
+    if cebx::is_cebx_bytes(raw) {
+        let (pdf_bytes, stats) = cebx::convert_cebx_to_pdf_bytes(raw, opts)?;
+        return Ok((pdf_bytes, stats, Vec::new()));
+    }
     let ceb = CebFile::parse(raw)?;
     if ceb.has_drm_rights() {
         bail!(
@@ -644,6 +662,163 @@ mod integration_tests {
             let title_hex = to_hex(plain_title);
             assert!(String::from_utf8_lossy(&out).contains(&title_hex));
             assert!(!String::from_utf8_lossy(&out).contains("/Encrypt"));
+        }
+    }
+
+    #[test]
+    fn synthetic_cebx_full_pipeline_pdf_docx_md_and_toc() {
+        let main_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<__main Version="1.1" PhysicalModel="XDA" SubsetType="CEBX_Full">
+  <DocBody>
+    <DocInfo>
+      <Title>测试 CEBX 文档</Title>
+      <Author>Test Author</Author>
+    </DocInfo>
+    <DocRoot>Doc_1/Document.xml</DocRoot>
+  </DocBody>
+</__main>"#;
+        let doc_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<Document>
+  <CommonData>
+    <MaxUnitID>100</MaxUnitID>
+    <PageArea>
+      <PhysicalBox>0 0 2100 2970</PhysicalBox>
+      <ApplicationBox>0 0 2100 2970</ApplicationBox>
+      <ContentBox>0 0 2100 2970</ContentBox>
+    </PageArea>
+    <PublicRes>PublicRes.xml</PublicRes>
+  </CommonData>
+  <Pages>
+    <PageSet Count="1">
+      <Page ID="1" BaseLoc="Page_1/Content.xml"/>
+    </PageSet>
+  </Pages>
+  <Outlines>
+    <OutlineElem Title="第一章 概述">
+      <Actions><Action Event="LMD"><Goto><Dest Type="XYZ" PageNum="1" Left="300" Top="250"/></Goto></Action></Actions>
+    </OutlineElem>
+  </Outlines>
+</Document>"#;
+        let pub_res = r#"<?xml version="1.0" encoding="UTF-8"?>
+<Res BaseLoc="Res">
+  <Fonts>
+    <Font ID="1" FontName="宋体"/>
+    <Font ID="2" FontName="Times New Roman Bold"/>
+  </Fonts>
+</Res>"#;
+        let page1_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<Page>
+  <PageRes>PageRes_1.xml</PageRes>
+  <Content>
+    <Layer>
+      <PageBlock ID="10">
+        <PageObject ID="11" BaseRef="20" DrawParam="30"/>
+        <PageObject ID="12" BaseRef="21" DrawParam="30"/>
+        <PageObject ID="13" BaseRef="22" DrawParam="31"/>
+      </PageBlock>
+    </Layer>
+  </Content>
+</Page>"#;
+        let page1_res = r#"<?xml version="1.0" encoding="UTF-8"?>
+<Res BaseLoc="Res">
+  <DrawParams>
+    <DrawParam ID="30"><FillColor Value="[R #0 #0 #0]"/></DrawParam>
+    <DrawParam ID="31"><FillColor Value="[AR #0 #FF #FF #FF]"/></DrawParam>
+  </DrawParams>
+  <Paths>
+    <Path ID="22" Stroke="false" Fill="true">
+      <AbbreviatedData>S 0 0 L 2100 0 L 2100 2970 L 0 2970 C</AbbreviatedData>
+    </Path>
+  </Paths>
+  <Texts>
+    <Text ID="20" Font="1" Size="14">
+      <TextCode x="300" y="300">第一章</TextCode>
+      <TextCode x="480"> </TextCode>
+      <TextCode x="520">概述</TextCode>
+    </Text>
+    <Text ID="21" Font="2" Size="11">
+      <TextCode x="300" y="420">Hello</TextCode>
+      <TextCode x="420"> </TextCode>
+      <TextCode x="450">CEBX</TextCode>
+    </Text>
+  </Texts>
+</Res>"#;
+        let raw = cebx::xda::build_test_xda(&[
+            ("/__main.xml", main_xml.as_bytes()),
+            ("/Doc_1/Document.xml", doc_xml.as_bytes()),
+            ("/Doc_1/PublicRes.xml", pub_res.as_bytes()),
+            ("/Doc_1/Page_1/Content.xml", page1_xml.as_bytes()),
+            ("/Doc_1/Page_1/PageRes_1.xml", page1_res.as_bytes()),
+        ]);
+
+        let info = inspect_bytes(&raw).unwrap();
+        assert_eq!(info.format, DocumentFormat::Cebx);
+        assert_eq!((info.version_major, info.version_minor), (1, 1));
+        assert!(!info.is_drm);
+        assert_eq!(info.toc_entries.len(), 1);
+        assert_eq!(info.pdf.as_ref().unwrap().page_count, 1);
+
+        let opts = PdfOptions {
+            verify_streams: true,
+            embed_toc: true,
+            ..PdfOptions::default()
+        };
+        let (pdf_bytes, stats, _) = convert_to_pdf_bytes(&raw, &opts).unwrap();
+        assert_eq!(stats.page_count, 1);
+        assert_eq!(stats.toc_entries_embedded, 1);
+        assert!(stats.flate_verified >= 1);
+        assert!(pdf_bytes.starts_with(b"%PDF-1.5\n"));
+        assert!(pdf_bytes.windows(b"/Outlines".len()).any(|w| w == b"/Outlines"));
+
+        let (md, _) = convert_to_markdown(&raw, &opts).unwrap();
+        assert!(md.contains("第一章") && md.contains("概述"), "md={md}");
+        assert!(md.contains("Hello") && md.contains("CEBX"), "md={md}");
+
+        let (docx, _) = convert_to_docx_bytes(&raw, &opts, &DocxOptions::default()).unwrap();
+        assert!(docx.starts_with(b"PK\x03\x04"));
+    }
+
+    #[test]
+    fn real_apabi_help_and_empty_cebx_conversion() {
+        let empty_path = PathBuf::from(r"C:\Program Files (x86)\Founder\Apabi Reader 4.0\Resource\empty.cebx");
+        if empty_path.exists() {
+            let raw = fs::read(&empty_path).unwrap();
+            let info = inspect_bytes(&raw).unwrap();
+            assert_eq!(info.format, DocumentFormat::Cebx);
+            assert!(!info.is_drm);
+            let (pdf, stats, _) = convert_to_pdf_bytes(&raw, &PdfOptions::default()).unwrap();
+            assert!(pdf.starts_with(b"%PDF-1.5\n"));
+            assert_eq!(stats.page_count, 0);
+        }
+
+        let help_path = PathBuf::from(r"C:\Program Files (x86)\Founder\Apabi Reader 4.0\ApaReaderHelp.cebx");
+        if help_path.exists() {
+            let raw = fs::read(&help_path).unwrap();
+            let info = inspect_bytes(&raw).unwrap();
+            assert_eq!(info.format, DocumentFormat::Cebx);
+            assert_eq!((info.version_major, info.version_minor), (1, 1));
+            assert!(!info.is_drm);
+            assert_eq!(info.pdf.as_ref().unwrap().page_count, 53);
+            assert!(!info.toc_entries.is_empty());
+
+            let opts = PdfOptions {
+                verify_streams: true,
+                embed_toc: true,
+                ..PdfOptions::default()
+            };
+            let (pdf, stats, _) = convert_to_pdf_bytes(&raw, &opts).unwrap();
+            assert_eq!(stats.page_count, 53);
+            assert!(stats.flate_verified > 0);
+            assert!(stats.jpeg_verified > 0);
+            assert!(stats.toc_entries_embedded > 0);
+            assert!(pdf.starts_with(b"%PDF-1.5\n"));
+
+            let (md, _) = convert_to_markdown(&raw, &opts).unwrap();
+            assert!(md.contains("Apabi Reader"), "md missing title");
+            assert!(md.contains("用户手册") || md.contains("目录导航"), "md missing Chinese text");
+
+            let (docx, _) = convert_to_docx_bytes(&raw, &opts, &DocxOptions::default()).unwrap();
+            assert!(docx.starts_with(b"PK\x03\x04"));
         }
     }
 }
