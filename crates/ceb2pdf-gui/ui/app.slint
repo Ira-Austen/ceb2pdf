@@ -15,7 +15,8 @@ import {
     IconChevronUpDown,
     IconPause,
     IconPlay,
-    IconBolt,
+    IconRust,
+    IconSlint,
     IconMonitor,
     IconSun,
     IconMoon,
@@ -36,8 +37,8 @@ export component AppWindow inherits Window {
     title: "CEB / CEBX 转 PDF & Word";
     icon: root.window-icon;
     default-font-family: root.ui-font-family;
-    preferred-width: 1020px;
-    preferred-height: 660px;
+    preferred-width: 1040px;
+    preferred-height: 712px;
     min-width: 840px;
     min-height: 540px;
     background: Theme.window-bg;
@@ -71,6 +72,7 @@ export component AppWindow inherits Window {
     in-out property <bool> opt-docx-page-breaks: true;
     in-out property <string> opt-password: "";
     in-out property <bool> show-password: false;
+    in property <bool> has-password-tasks: false;
 
     // Performance & Runtime
     in-out property <int> theme-mode: 0;      // 0=跟随系统, 1=亮色, 2=暗色
@@ -133,7 +135,7 @@ export component AppWindow inherits Window {
         // LEFT SIDEBAR (Apple Finder / Compressor Studio)
         // ============================================================
         Rectangle {
-            width: 244px;
+            width: 264px;
             background: Theme.sidebar-bg;
 
             Rectangle {
@@ -146,16 +148,18 @@ export component AppWindow inherits Window {
 
             VerticalLayout {
                 padding: 16px;
-                spacing: 14px;
+                spacing: 11px;
 
                 // App Header
                 VerticalLayout {
+                    vertical-stretch: 0;
                     spacing: 6px;
                     Text {
                         text: "CEB / CEBX 转 PDF & Word";
-                        font-size: 16px;
+                        font-size: 15px;
                         font-weight: 600;
                         color: Theme.text-primary;
+                        overflow: elide;
                     }
                     HorizontalLayout {
                         spacing: 6px;
@@ -163,15 +167,15 @@ export component AppWindow inherits Window {
                         Rectangle {
                             height: 20px;
                             border-radius: 5px;
-                            background: Theme.dark-mode ? #2B2E38 : #E2E6EE;
+                            background: Theme.accent-soft-bg;
                             HorizontalLayout {
                                 padding-left: 7px;
                                 padding-right: 7px;
                                 Text {
-                                    text: "Rust + Slint Native";
+                                    text: "CEB · CEBX";
                                     font-size: 11px;
                                     font-weight: 500;
-                                    color: Theme.text-secondary;
+                                    color: Theme.accent-soft-text;
                                     vertical-alignment: center;
                                 }
                             }
@@ -187,6 +191,7 @@ export component AppWindow inherits Window {
 
                 // Section: 文件管理
                 VerticalLayout {
+                    vertical-stretch: 0;
                     spacing: 4px;
                     Text {
                         text: "文件管理";
@@ -383,12 +388,14 @@ export component AppWindow inherits Window {
 
                 Rectangle {
                     height: 1px;
+                    vertical-stretch: 0;
                     background: Theme.sidebar-divider;
                 }
 
                 // Section: 输出配置
                 VerticalLayout {
-                    spacing: 11px;
+                    vertical-stretch: 0;
+                    spacing: 9px;
                     Text {
                         text: "输出配置";
                         font-size: 11px;
@@ -398,15 +405,17 @@ export component AppWindow inherits Window {
 
                     // 保存到
                     VerticalLayout {
+                        vertical-stretch: 0;
                         spacing: 5px;
                         HorizontalLayout {
+                            vertical-stretch: 0;
                             Text {
                                 text: "保存到";
                                 font-size: 12px;
                                 font-weight: 500;
                                 color: Theme.text-primary;
                             }
-                            Rectangle { horizontal-stretch: 1; }
+                            Rectangle { horizontal-stretch: 1; vertical-stretch: 0; }
                             if root.has-custom-output-dir : TouchArea {
                                 width: 34px;
                                 mouse-cursor: pointer;
@@ -452,6 +461,7 @@ export component AppWindow inherits Window {
 
                     // 输出格式
                     VerticalLayout {
+                        vertical-stretch: 0;
                         spacing: 5px;
                         Text {
                             text: "输出格式";
@@ -529,21 +539,46 @@ export component AppWindow inherits Window {
                         }
                     }
 
-                    // 打开口令（可选，支持 SECURITY_CEB / Standard）
+                    // 打开口令（可选，支持 SECURITY_CEB / Standard / CEBX LocalSecurity）
                     VerticalLayout {
+                        vertical-stretch: 0;
                         spacing: 5px;
-                        Text {
-                            text: "打开口令（可选）";
-                            font-size: 12px;
-                            font-weight: 500;
-                            color: Theme.text-primary;
+                        HorizontalLayout {
+                            vertical-stretch: 0;
+                            alignment: space-between;
+                            Text {
+                                text: "打开口令（可选）";
+                                font-size: 12px;
+                                font-weight: 500;
+                                color: Theme.text-primary;
+                                vertical-alignment: center;
+                            }
+                            if root.has-password-tasks && root.opt-password == "" : Rectangle {
+                                height: 16px;
+                                border-radius: 4px;
+                                background: Theme.warning-bg;
+                                HorizontalLayout {
+                                    padding-left: 5px;
+                                    padding-right: 5px;
+                                    Text {
+                                        text: "待填写";
+                                        font-size: 10px;
+                                        font-weight: 500;
+                                        color: Theme.warning-text;
+                                        vertical-alignment: center;
+                                    }
+                                }
+                            }
                         }
                         Rectangle {
                             height: 32px;
+                            vertical-stretch: 0;
                             border-radius: 7px;
                             background: Theme.control-bg;
                             border-width: 1px;
-                            border-color: pwd-input.has-focus ? Theme.accent : Theme.control-border;
+                            border-color: pwd-input.has-focus
+                                ? Theme.accent
+                                : ((root.has-password-tasks && root.opt-password == "") ? Theme.warning-text : Theme.control-border);
 
                             HorizontalLayout {
                                 padding-left: 9px;
@@ -552,6 +587,7 @@ export component AppWindow inherits Window {
 
                                 Rectangle {
                                     horizontal-stretch: 1;
+                                    vertical-stretch: 0;
                                     clip: true;
 
                                     if root.opt-password == "" : Text {
@@ -668,23 +704,48 @@ export component AppWindow inherits Window {
                 // Sidebar Bottom Status Pill (passive runtime info)
                 Rectangle {
                     height: 30px;
+                    vertical-stretch: 0;
                     border-radius: 8px;
-                    background: Theme.dark-mode ? #282B34 : #E4E8F0;
+                    background: Theme.dark-mode ? #262933 : #E9EDF4;
+                    border-width: 1px;
+                    border-color: Theme.dark-mode ? #343846 : #D5DCE6;
                     HorizontalLayout {
-                        padding-left: 10px;
-                        padding-right: 10px;
-                        spacing: 6px;
+                        padding-left: 8px;
+                        padding-right: 8px;
+                        spacing: 4px;
                         alignment: center;
                         VerticalLayout {
                             alignment: center;
-                            IconBolt {
-                                width: 12px;
-                                height: 12px;
-                                color: Theme.accent;
+                            IconRust {
+                                width: 14px;
+                                height: 14px;
+                                fg: Theme.text-primary;
                             }
                         }
                         Text {
-                            text: "Rust 引擎 · Slint UI · 轻量高效";
+                            text: "Rust 引擎";
+                            font-size: 11px;
+                            font-weight: 400;
+                            color: Theme.text-secondary;
+                            vertical-alignment: center;
+                        }
+                        Text {
+                            text: "·";
+                            font-size: 11px;
+                            font-weight: 500;
+                            color: Theme.text-muted;
+                            vertical-alignment: center;
+                        }
+                        VerticalLayout {
+                            alignment: center;
+                            IconSlint {
+                                width: 13px;
+                                height: 13px;
+                                color: Theme.dark-mode ? #7C73FF : #5B50EC;
+                            }
+                        }
+                        Text {
+                            text: "Slint UI · 轻量高效";
                             font-size: 11px;
                             font-weight: 400;
                             color: Theme.text-secondary;
@@ -723,7 +784,7 @@ export component AppWindow inherits Window {
 
                     // Left: Discoverable 3-mode Theme Switcher (跟随系统 / 亮色 / 暗色)
                     HorizontalLayout {
-                        width: 120px;
+                        horizontal-stretch: 1;
                         alignment: start;
 
                         VerticalLayout {
@@ -781,6 +842,7 @@ export component AppWindow inherits Window {
 
                     // Center macOS Segmented Navigation
                     VerticalLayout {
+                        horizontal-stretch: 0;
                         alignment: center;
                         Rectangle {
                             height: 32px;
@@ -825,6 +887,7 @@ export component AppWindow inherits Window {
 
                     // Right Toolbar Actions with crisp vector icons
                     HorizontalLayout {
+                        horizontal-stretch: 1;
                         spacing: 8px;
                         alignment: end;
 
@@ -923,19 +986,38 @@ export component AppWindow inherits Window {
                         alignment: center;
                         spacing: 9px;
 
-                        // Folded-document vector icon triad: CEB -> PDF / W
+                        // Folded-document vector icon triad: CEB/CEBX -> PDF / DOC
                         HorizontalLayout {
                             alignment: center;
                             spacing: 12px;
 
-                            DocTypeGlyph {
-                                width: 40px;
-                                height: 46px;
-                                label: "CEB";
-                                fill-color: Theme.dark-mode ? #2A2E38 : #F3F5FA;
-                                stroke-color: Theme.dark-mode ? #7A8499 : #747E91;
-                                badge-bg: Theme.dark-mode ? #5A6275 : #6E7787;
-                                badge-fg: #FFFFFF;
+                            Rectangle {
+                                width: 50px;
+                                height: 48px;
+
+                                DocTypeGlyph {
+                                    x: 12px;
+                                    y: 0px;
+                                    width: 38px;
+                                    height: 44px;
+                                    label: "CEBX";
+                                    fill-color: Theme.dark-mode ? #23273B : #EEF0FF;
+                                    stroke-color: Theme.dark-mode ? #7B86C9 : #5B5FC7;
+                                    badge-bg: Theme.dark-mode ? #5B61B8 : #5258C4;
+                                    badge-fg: #FFFFFF;
+                                }
+
+                                DocTypeGlyph {
+                                    x: 0px;
+                                    y: 4px;
+                                    width: 38px;
+                                    height: 44px;
+                                    label: "CEB";
+                                    fill-color: Theme.dark-mode ? #2A2E38 : #F3F5FA;
+                                    stroke-color: Theme.dark-mode ? #7A8499 : #747E91;
+                                    badge-bg: Theme.dark-mode ? #5A6275 : #6E7787;
+                                    badge-fg: #FFFFFF;
+                                }
                             }
 
                             VerticalLayout {
@@ -1016,10 +1098,12 @@ export component AppWindow inherits Window {
                                     item: task;
                                     selected: task.id == root.selected-task-id;
                                     busy: root.is-converting;
+                                    has-password: root.opt-password != "";
                                     select-item(id) => { root.select-task(id); }
                                     remove-item(id) => { root.remove-task(id); }
                                     cancel-item(id) => { root.cancel-task(id); }
                                     retry-item(id) => { root.retry-task(id); }
+                                    focus-password => { pwd-input.focus(); }
                                     open-output(id) => { root.open-task-output(id); }
                                     open-second-output(id) => { root.open-task-second-output(id); }
                                     reveal-output(id) => { root.reveal-task-output(id); }
@@ -1131,7 +1215,7 @@ export component AppWindow inherits Window {
 
                                     for pill in [
                                         root.detail-ceb-version,
-                                        "共 " + root.detail-pages + " 页",
+                                        root.detail-pages > 0 ? ("共 " + root.detail-pages + " 页") : "页数待解锁",
                                         root.detail-cipher,
                                         root.detail-protection,
                                     ] : Rectangle {
@@ -1246,13 +1330,15 @@ export component AppWindow inherits Window {
                                 padding: 18px;
                                 spacing: 8px;
                                 Text {
-                                    text: "目录书签（Section 8）";
+                                    text: root.detail-toc-items.length > 0
+                                        ? ("目录书签（" + root.detail-toc-items.length + " 条）")
+                                        : "目录书签";
                                     font-size: 14px;
                                     font-weight: 500;
                                     color: Theme.text-primary;
                                 }
                                 if root.detail-toc-items.length == 0 : Text {
-                                    text: "该 CEB 文档未包含独立的 Section 8 目录书签段（若正文含章节标题，导出 Word 时仍会自动识别标题层级）。";
+                                    text: "该文档未包含内置目录书签（若正文含章节标题，导出 Word 时仍会自动识别标题层级）。";
                                     font-size: 12px;
                                     color: Theme.text-muted;
                                     wrap: word-wrap;
@@ -1646,6 +1732,7 @@ export component AppWindow inherits Window {
                 HorizontalLayout {
                     padding-left: 20px;
                     padding-right: 20px;
+                    spacing: 12px;
                     alignment: space-between;
 
                     Text {
@@ -1653,6 +1740,9 @@ export component AppWindow inherits Window {
                         font-size: 12px;
                         color: Theme.text-secondary;
                         vertical-alignment: center;
+                        horizontal-stretch: 1;
+                        min-width: 0px;
+                        overflow: elide;
                     }
 
                     HorizontalLayout {
@@ -1734,14 +1824,33 @@ export component AppWindow inherits Window {
                 spacing: 10px;
                 HorizontalLayout {
                     alignment: center;
-                    DocTypeGlyph {
-                        width: 42px;
-                        height: 48px;
-                        label: "CEB";
-                        fill-color: Theme.accent-soft-bg;
-                        stroke-color: Theme.accent;
-                        badge-bg: Theme.accent;
-                        badge-fg: #FFFFFF;
+                    Rectangle {
+                        width: 53px;
+                        height: 50px;
+
+                        DocTypeGlyph {
+                            x: 13px;
+                            y: 0px;
+                            width: 40px;
+                            height: 46px;
+                            label: "CEBX";
+                            fill-color: Theme.dark-mode ? #23273B : #EEF0FF;
+                            stroke-color: Theme.dark-mode ? #7B86C9 : #5B5FC7;
+                            badge-bg: Theme.dark-mode ? #5B61B8 : #5258C4;
+                            badge-fg: #FFFFFF;
+                        }
+
+                        DocTypeGlyph {
+                            x: 0px;
+                            y: 4px;
+                            width: 40px;
+                            height: 46px;
+                            label: "CEB";
+                            fill-color: Theme.accent-soft-bg;
+                            stroke-color: Theme.accent;
+                            badge-bg: Theme.accent;
+                            badge-fg: #FFFFFF;
+                        }
                     }
                 }
                 Text {

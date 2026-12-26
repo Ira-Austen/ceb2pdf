@@ -863,12 +863,24 @@ fn sync_ui(ui: &AppWindow, st: &AppState) {
     let pending = st.tasks.iter().filter(|t| t.status == 0).count() as i32;
     let failed = st.tasks.iter().filter(|t| t.status == 3).count() as i32;
 
+    let has_password_tasks = st.tasks.iter().any(|t| {
+        (t.status == 0 || t.status == 3)
+            && t.info
+                .as_ref()
+                .and_then(|i| i.pdf.as_ref())
+                .and_then(|p| p.encrypt_filter.as_deref())
+                .is_some_and(|f| {
+                    f == "SECURITY_CEB" || f == "Standard" || f == "CEBX_LOCAL_SECURITY"
+                })
+    });
+
     ui.set_count_all(total);
     ui.set_count_running(running);
     ui.set_count_done(done);
     ui.set_count_pending(pending);
     ui.set_count_failed(failed);
     ui.set_selected_task_id(st.selected_id);
+    ui.set_has_password_tasks(has_password_tasks);
 
     let total_bytes: u64 = st.tasks.iter().map(|t| t.file_size).sum();
     let summary = if total == 0 {
@@ -1136,6 +1148,19 @@ fn record_to_ui_item(t: &TaskRecord) -> TaskItem {
         (lbl, "")
     };
 
+    let input_badge = match &t.info {
+        Some(info) if info.format == DocumentFormat::Cebx => "CEBX",
+        _ if t
+            .path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("cebx")) =>
+        {
+            "CEBX"
+        }
+        _ => "CEB",
+    };
+
     TaskItem {
         id: t.id,
         file_name: t.file_name.clone().into(),
@@ -1155,6 +1180,7 @@ fn record_to_ui_item(t: &TaskRecord) -> TaskItem {
         has_warning: !t.warning_text.is_empty(),
         warning_text: t.warning_text.clone().into(),
         elapsed_text: t.elapsed_text.clone().into(),
+        input_badge: input_badge.into(),
         output_badge: t.output_badge.clone().into(),
         primary_output_path: primary_out.into(),
         open_button_label: open_label.into(),
