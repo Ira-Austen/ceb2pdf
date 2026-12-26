@@ -42,7 +42,7 @@ crates/
 cargo test --workspace
 
 # 编译桌面 GUI (target/release/ceb2pdf)
-RUST_FONTCONFIG_DLOPEN=1 cargo build --release -p ceb2pdf-gui
+cargo build --release -p ceb2pdf-gui
 
 # 编译命令行工具 (target/release/ceb2pdf-cli)
 cargo build --release -p ceb2pdf-cli
@@ -92,8 +92,8 @@ ceb2pdf-cli -r -f pdf-docx ./ceb_dir -o ./out_dir
 ## 多平台 CI 与绿色便携版打包
 
 跨平台测试与发布构建由 [ci-release.yml](.github/workflows/ci-release.yml) 自动完成，**所有平台均采用解压即用的绿色便携版**（附 `SHA256SUMS.txt`）：
-- **Test Matrix**：`ubuntu-latest`、`windows-latest`、`macos-latest`
-- **Windows（`x86_64`）**：`ceb2pdf-windows-x86_64-portable.zip`（静态链接 CRT `+crt-static`，无需安装 VC++ 运行库，含 `ceb2pdf.exe`、`ceb2pdf-cli.exe`、`PORTABLE.txt`、`README.md`）
-- **macOS（`aarch64` / `x86_64`）**：`ceb2pdf-macos-aarch64-portable.zip` / `ceb2pdf-macos-x86_64-portable.zip`（含 ad-hoc 签名 `ceb2pdf.app` 便携包、`ceb2pdf-cli`、`PORTABLE.txt`、`README.md`，无需 `.dmg` 安装）
-- **Linux（UOS 20 / 银河麒麟 V10 SP1，`glibc 2.28`）**：`ceb2pdf-linux-x86_64-portable-glibc228.tar.gz` / `ceb2pdf-linux-aarch64-portable-glibc228.tar.gz`（含 `ceb2pdf`、`ceb2pdf-cli`、便携启动脚本 `run.sh`（默认 `--software-render`，支持 `--gpu-render`）、`PORTABLE.txt`、`README.md`，并通过 `readelf --dyn-syms -W` 校验所有符号 `<= GLIBC_2.28`）
-- 推送 `v*` 标签时自动汇总并发布 GitHub Release。
+- **Test Matrix**：`ubuntu-latest`、`windows-latest`、`macos-15-intel`（执行 `cargo test -p ceb2pdf-core`）
+- **Windows（`x86_64`）**：`ceb2pdf-windows-x86_64.zip`（静态链接 CRT `+crt-static`，无需安装 VC++ 运行库，含 `ceb2pdf.exe`、`ceb2pdf-cli.exe`、`PORTABLE.txt`、`README.md`）
+- **macOS（`aarch64` / `x86_64`）**：`ceb2pdf-macos-aarch64.zip` / `ceb2pdf-macos-x86_64.zip`（含 ad-hoc 签名 `ceb2pdf.app` 便携包、`ceb2pdf-cli`、`PORTABLE.txt`、`README.md`，无需 `.dmg` 安装）
+- **Linux（UOS 20 / 银河麒麟 V10 SP1，`glibc 2.28`）**：`ceb2pdf-linux-x86_64.tar.gz` / `ceb2pdf-linux-aarch64.tar.gz`（含 `ceb2pdf`、`ceb2pdf-cli`、便携启动脚本 `run.sh`（默认 `--software-render`，支持 `--gpu-render`）、`PORTABLE.txt`、`README.md`，并通过 `readelf --dyn-syms -W` 校验所有符号 `<= GLIBC_2.28`）
+- Actions Artifacts 直接上传未二次压缩的便携目录，下载后只需解压一次；推送 `v*` 标签时自动打包为单层 `.zip` / `.tar.gz` 并发布 GitHub Release（附 `SHA256SUMS.txt`）。
