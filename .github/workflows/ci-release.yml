@@ -173,7 +173,7 @@ jobs:
             <key>CFBundleName</key>
             <string>CEB2PDF</string>
             <key>CFBundleDisplayName</key>
-            <string>CEB / CEBX 转 PDF &amp; Word</string>
+            <string>ceb2pdf</string>
             <key>CFBundleIdentifier</key>
             <string>io.github.ceb2pdf</string>
             <key>CFBundlePackageType</key>
