@@ -17,14 +17,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        os: [ubuntu-latest, windows-latest]
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Run workspace unit & integration tests
-        env:
-          RUST_FONTCONFIG_DLOPEN: "1"
         run: cargo test --workspace
 
   build-linux-glibc228:
@@ -57,9 +55,6 @@ jobs:
         with:
           tool: cargo-zigbuild
       - name: Build CLI & GUI targeting glibc 2.28 (UOS 20 / Kylin V10 SP1)
-        env:
-          # Dynamically load libfontconfig.so.1 at runtime to avoid cross-arch pkg-config sysroot deps.
-          RUST_FONTCONFIG_DLOPEN: "1"
         run: |
           cargo zigbuild --release --target ${{ matrix.zig_target }} -p ceb2pdf-cli -p ceb2pdf-gui
       - name: Verify max GLIBC symbol <= 2.28
@@ -141,34 +136,31 @@ jobs:
           path: dist/ceb2pdf-windows-x86_64-portable.zip
 
   build-macos:
-    name: Build macOS Portable (${{ matrix.arch }})
+    name: Test & Build macOS Portable (aarch64 + x86_64)
     runs-on: macos-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - arch: aarch64
-            target: aarch64-apple-darwin
-          - arch: x86_64
-            target: x86_64-apple-darwin
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.target }}
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
       - uses: Swatinem/rust-cache@v2
         with:
-          key: macos-${{ matrix.arch }}
-      - name: Build CLI & GUI (release)
-        run: cargo build --release --target ${{ matrix.target }} -p ceb2pdf-cli -p ceb2pdf-gui
-      - name: Package portable zip (app bundle + CLI)
+          key: macos-all
+      - name: Run workspace unit & integration tests (macOS)
+        run: cargo test --workspace
+      - name: Build & package portable zips (aarch64 & x86_64)
         run: |
-          PKG="dist/ceb2pdf-macos-${{ matrix.arch }}-portable"
-          APP="$PKG/ceb2pdf.app"
-          mkdir -p "$APP/Contents/MacOS"
-          cp "target/${{ matrix.target }}/release/ceb2pdf" "$APP/Contents/MacOS/ceb2pdf"
-          chmod +x "$APP/Contents/MacOS/ceb2pdf"
-          cat <<'EOF' > "$APP/Contents/Info.plist"
+          for spec in aarch64:aarch64-apple-darwin x86_64:x86_64-apple-darwin; do
+            ARCH="${spec%%:*}"
+            TARGET="${spec##*:}"
+            echo "=== Building macOS $ARCH ($TARGET) ==="
+            cargo build --release --target "$TARGET" -p ceb2pdf-cli -p ceb2pdf-gui
+            PKG="dist/ceb2pdf-macos-${ARCH}-portable"
+            APP="$PKG/ceb2pdf.app"
+            mkdir -p "$APP/Contents/MacOS"
+            cp "target/${TARGET}/release/ceb2pdf" "$APP/Contents/MacOS/ceb2pdf"
+            chmod +x "$APP/Contents/MacOS/ceb2pdf"
+            cat <<'EOF' > "$APP/Contents/Info.plist"
           <?xml version="1.0" encoding="UTF-8"?>
           <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
           <plist version="1.0">
@@ -194,11 +186,11 @@ jobs:
           </dict>
           </plist>
           EOF
-          codesign --force --deep --sign - "$APP" || true
-          cp "target/${{ matrix.target }}/release/ceb2pdf-cli" "$PKG/"
-          chmod +x "$PKG/ceb2pdf-cli"
-          cp README.md "$PKG/"
-          cat <<'EOF' > "$PKG/PORTABLE.txt"
+            codesign --force --deep --sign - "$APP" || true
+            cp "target/${TARGET}/release/ceb2pdf-cli" "$PKG/"
+            chmod +x "$PKG/ceb2pdf-cli"
+            cp README.md "$PKG/"
+            cat <<'EOF' > "$PKG/PORTABLE.txt"
           ceb2pdf 绿色便携版（macOS，解压即用，无需 dmg 安装）
           - 图形界面：双击 ceb2pdf.app
           - 若首次打开提示“已损坏”或“来自不明开发者”，可在终端执行：
@@ -206,11 +198,16 @@ jobs:
           - 命令行工具：./ceb2pdf-cli --help
           - 口令解锁：./ceb2pdf-cli -p "口令" input.ceb -o output.pdf
           EOF
-          ditto -c -k --sequesterRsrc --keepParent "$PKG" "dist/ceb2pdf-macos-${{ matrix.arch }}-portable.zip"
+            ditto -c -k --sequesterRsrc --keepParent "$PKG" "dist/ceb2pdf-macos-${ARCH}-portable.zip"
+          done
       - uses: actions/upload-artifact@v4
         with:
-          name: ceb2pdf-macos-${{ matrix.arch }}-portable
-          path: dist/ceb2pdf-macos-${{ matrix.arch }}-portable.zip
+          name: ceb2pdf-macos-aarch64-portable
+          path: dist/ceb2pdf-macos-aarch64-portable.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ceb2pdf-macos-x86_64-portable
+          path: dist/ceb2pdf-macos-x86_64-portable.zip
 
   release:
     name: Publish GitHub Release

@@ -581,6 +581,7 @@ version = "0.2.0"
 dependencies = [
  "anyhow",
  "ceb2pdf-core",
+ "fontique",
  "rfd",
  "slint",
  "slint-build",
