@@ -256,7 +256,11 @@ fn rfd_pick_folder(title: &str) -> PickOutcome<PathBuf> {
 }
 
 #[cfg(target_os = "linux")]
-fn run_picker_cmd(backend: &str, cmd: &mut Command) -> PickOutcome<String> {
+fn run_picker_cmd(
+    backend: &str,
+    cmd: &mut Command,
+    strict_exit_codes: bool,
+) -> PickOutcome<String> {
     let started = std::time::Instant::now();
     let out = match cmd.output() {
         Ok(o) => o,
@@ -289,14 +293,46 @@ fn run_picker_cmd(backend: &str, cmd: &mut Command) -> PickOutcome<String> {
         return PickOutcome::Selected(stdout);
     }
     match out.status.code() {
-        // Exit code 1 with empty stderr indicates a normal user cancellation.
-        Some(1) if stderr.is_empty() => {
-            log_info!(
-                "dialog",
-                "picker={} exit=1 elapsed={}ms outcome=Cancelled",
-                backend,
-                elapsed_ms
-            );
+        // Helpers with strict exit-code contracts (gtk3-dlopen, python3) always exit 1 on cancel
+        // and 2 when unavailable — ignore benign GTK/Qt theme warnings on stderr.
+        Some(1) if strict_exit_codes => {
+            if stderr.is_empty() {
+                log_info!(
+                    "dialog",
+                    "picker={} exit=1 elapsed={}ms outcome=Cancelled",
+                    backend,
+                    elapsed_ms
+                );
+            } else {
+                log_info!(
+                    "dialog",
+                    "picker={} exit=1 elapsed={}ms outcome=Cancelled stderr={:?}",
+                    backend,
+                    elapsed_ms,
+                    stderr
+                );
+            }
+            PickOutcome::Cancelled
+        }
+        // External CLI pickers (kdialog/zenity/qarma/yad) may emit benign GTK/Qt warnings on stderr.
+        // Only treat an instant (<250ms) exit 1 with non-benign stderr as Unavailable.
+        Some(1) if stderr.is_empty() || elapsed_ms >= 250 || is_benign_gui_stderr(&stderr) => {
+            if stderr.is_empty() {
+                log_info!(
+                    "dialog",
+                    "picker={} exit=1 elapsed={}ms outcome=Cancelled",
+                    backend,
+                    elapsed_ms
+                );
+            } else {
+                log_info!(
+                    "dialog",
+                    "picker={} exit=1 elapsed={}ms outcome=Cancelled stderr={:?}",
+                    backend,
+                    elapsed_ms,
+                    stderr
+                );
+            }
             PickOutcome::Cancelled
         }
         // Any other status (e.g. 2 unavailable, 255 invalid option, crash) means broken backend.
@@ -314,6 +350,41 @@ fn run_picker_cmd(backend: &str, cmd: &mut Command) -> PickOutcome<String> {
     }
 }
 
+/// Returns true when every non-empty stderr line looks like a harmless GTK/GLib/Qt/Fontconfig
+/// warning rather than a fatal CLI option or display connection error.
+#[cfg(any(target_os = "linux", test))]
+fn is_benign_gui_stderr(stderr: &str) -> bool {
+    let mut saw_line = false;
+    for raw in stderr.lines() {
+        let line = raw.trim();
+        if line.is_empty() {
+            continue;
+        }
+        saw_line = true;
+        let lower = line.to_ascii_lowercase();
+        let benign = lower.contains("gtk-warning")
+            || lower.contains("gtk-message")
+            || lower.contains("gtk-critical")
+            || lower.contains("glib-gobject-warning")
+            || lower.contains("glib-gio-warning")
+            || lower.contains("gdk-warning")
+            || lower.contains("dbind-warning")
+            || lower.contains("at-spi")
+            || lower.contains("atk-bridge")
+            || lower.contains("libpng warning")
+            || lower.contains("fontconfig warning")
+            || lower.contains("qsocketnotifier")
+            || lower.contains("qt.qpa.")
+            || lower.contains("kf.")
+            || lower.contains("theme parsing error")
+            || lower.contains("failed to load module");
+        if !benign {
+            return false;
+        }
+    }
+    saw_line
+}
+
 #[cfg(target_os = "linux")]
 fn try_self_gtk_dialog(mode: &str, title: &str, dir: &str) -> PickOutcome<String> {
     let Ok(exe) = std::env::current_exe() else {
@@ -323,7 +394,7 @@ fn try_self_gtk_dialog(mode: &str, title: &str, dir: &str) -> PickOutcome<String
     cmd.env("GTK_USE_PORTAL", "0")
         .args(["--internal-gtk-dialog", mode, title, dir]);
     let label = format!("gtk3-dlopen({mode})");
-    run_picker_cmd(&label, &mut cmd)
+    run_picker_cmd(&label, &mut cmd, true)
 }
 
 #[cfg(target_os = "linux")]
@@ -410,7 +481,7 @@ fn try_python_dialog(mode: &str, title: &str, dir: &str) -> PickOutcome<String> 
     cmd.env("GTK_USE_PORTAL", "0")
         .args(["-c", PYTHON_PICKER_SCRIPT, mode, title, dir]);
     let label = format!("python3({mode})");
-    run_picker_cmd(&label, &mut cmd)
+    run_picker_cmd(&label, &mut cmd, true)
 }
 
 #[cfg(target_os = "linux")]
@@ -446,7 +517,7 @@ fn try_cli_pick_files(parent_x11_id: Option<u32>) -> PickOutcome<Vec<PathBuf>> {
         &dir,
         "*.ceb *.CEB *.cebx *.CEBX|方正 CEB / CEBX 文档\n*|所有文件",
     ]);
-    match run_picker_cmd("kdialog(files)", &mut kdialog) {
+    match run_picker_cmd("kdialog(files)", &mut kdialog, false) {
         PickOutcome::Selected(s) => return parse_lines(s),
         PickOutcome::Cancelled => return PickOutcome::Cancelled,
         PickOutcome::Unavailable => {}
@@ -471,7 +542,7 @@ fn try_cli_pick_files(parent_x11_id: Option<u32>) -> PickOutcome<Vec<PathBuf>> {
             "--file-filter=所有文件 | *",
         ]);
         let label = format!("{bin}(files)");
-        match run_picker_cmd(&label, &mut cmd) {
+        match run_picker_cmd(&label, &mut cmd, false) {
             PickOutcome::Selected(s) => return parse_lines(s),
             PickOutcome::Cancelled => return PickOutcome::Cancelled,
             PickOutcome::Unavailable => {}
@@ -488,7 +559,7 @@ fn try_cli_pick_files(parent_x11_id: Option<u32>) -> PickOutcome<Vec<PathBuf>> {
         "--file-filter=方正 CEB / CEBX 文档 | *.ceb *.CEB *.cebx *.CEBX",
         "--file-filter=所有文件 | *",
     ]);
-    match run_picker_cmd("yad(files)", &mut yad) {
+    match run_picker_cmd("yad(files)", &mut yad, false) {
         PickOutcome::Selected(s) => return parse_lines(s),
         PickOutcome::Cancelled => return PickOutcome::Cancelled,
         PickOutcome::Unavailable => {}
@@ -520,7 +591,7 @@ fn try_cli_pick_folder(title: &str, parent_x11_id: Option<u32>) -> PickOutcome<P
         kdialog.args(["--attach", &xid.to_string()]);
     }
     kdialog.args(["--getexistingdirectory", &dir, "--title", title]);
-    match run_picker_cmd("kdialog(folder)", &mut kdialog) {
+    match run_picker_cmd("kdialog(folder)", &mut kdialog, false) {
         PickOutcome::Selected(s) => return parse_one(s),
         PickOutcome::Cancelled => return PickOutcome::Cancelled,
         PickOutcome::Unavailable => {}
@@ -542,7 +613,7 @@ fn try_cli_pick_folder(title: &str, parent_x11_id: Option<u32>) -> PickOutcome<P
             &format!("--title={}", title),
         ]);
         let label = format!("{bin}(folder)");
-        match run_picker_cmd(&label, &mut cmd) {
+        match run_picker_cmd(&label, &mut cmd, false) {
             PickOutcome::Selected(s) => return parse_one(s),
             PickOutcome::Cancelled => return PickOutcome::Cancelled,
             PickOutcome::Unavailable => {}
@@ -552,7 +623,7 @@ fn try_cli_pick_folder(title: &str, parent_x11_id: Option<u32>) -> PickOutcome<P
     // 4. yad
     let mut yad = Command::new("yad");
     yad.args(["--file", "--directory", &format!("--title={}", title)]);
-    match run_picker_cmd("yad(folder)", &mut yad) {
+    match run_picker_cmd("yad(folder)", &mut yad, false) {
         PickOutcome::Selected(s) => return parse_one(s),
         PickOutcome::Cancelled => return PickOutcome::Cancelled,
         PickOutcome::Unavailable => {}
@@ -563,5 +634,33 @@ fn try_cli_pick_folder(title: &str, parent_x11_id: Option<u32>) -> PickOutcome<P
         PickOutcome::Selected(s) => parse_one(s),
         PickOutcome::Cancelled => PickOutcome::Cancelled,
         PickOutcome::Unavailable => PickOutcome::Unavailable,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_benign_gui_stderr;
+
+    #[test]
+    fn benign_gtk_and_qt_warnings_recognized() {
+        let gtk_stderr = "\
+Gtk-Message: 12:55:01.123: Failed to load module \"canberra-gtk-module\"\n\
+(ceb2pdf:1234): Gtk-WARNING **: 12:55:01.456: Theme parsing error: gtk.css:10:5: Expected semicolon\n\
+(ceb2pdf:1234): dbind-WARNING **: 12:55:01.500: Couldn't connect to accessibility bus\n\
+libpng warning: iCCP: known incorrect sRGB profile";
+        assert!(is_benign_gui_stderr(gtk_stderr));
+
+        let qt_stderr = "QSocketNotifier: Can only be used with threads started with QThread";
+        assert!(is_benign_gui_stderr(qt_stderr));
+    }
+
+    #[test]
+    fn real_cli_errors_not_marked_benign() {
+        assert!(!is_benign_gui_stderr(""));
+        assert!(!is_benign_gui_stderr("zenity: Unknown option --no-markup"));
+        assert!(!is_benign_gui_stderr("cannot open display: :99"));
+        assert!(!is_benign_gui_stderr(
+            "Gtk-WARNING **: theme issue\nFatal: segmentation fault"
+        ));
     }
 }
