@@ -87,6 +87,7 @@ struct AppState {
     custom_output_dir: Option<PathBuf>,
     theme_mode: i32,   // 0=跟随系统, 1=亮色, 2=暗色
     system_dark: bool,
+    log_level: i32,    // 0=错误, 1=警告, 2=信息, 3=调试
     controller: BatchController,
     browser: FileBrowserState,
 }
@@ -101,6 +102,7 @@ impl AppState {
             custom_output_dir: None,
             theme_mode: 0,
             system_dark: false,
+            log_level: 2,
             controller: BatchController::new(),
             browser: FileBrowserState::new(),
         }
@@ -209,10 +211,16 @@ fn main() -> Result<()> {
         }
     }
 
-    let log_path = logger::init(cli_verbose);
+    let (cfg, cfg_path) = config::AppConfig::load();
+    let log_path = logger::init(
+        cli_verbose,
+        Some(logger::Level::from_index(cfg.log_level)),
+    );
     logger::install_panic_hook();
 
     if let Err(err) = run_app(
+        cfg,
+        cfg_path,
         initial_files,
         force_software,
         force_gpu,
@@ -244,7 +252,7 @@ fn log_startup_env(
         .unwrap_or_else(|_| "<unknown>".to_string());
     log_info!(
         "startup",
-        "ceb2pdf v{} ({}/{}) exe={} cwd={} flags=[software={}, gpu={}, wayland={}, custom_titlebar={}, verbose={}] initial_files={}",
+        "ceb2pdf v{} ({}/{}) exe={} cwd={} flags=[software={}, gpu={}, wayland={}, custom_titlebar={}, log_level={}, verbose={}] initial_files={}",
         env!("CARGO_PKG_VERSION"),
         std::env::consts::OS,
         std::env::consts::ARCH,
@@ -254,6 +262,7 @@ fn log_startup_env(
         force_gpu,
         force_wayland,
         use_custom_titlebar,
+        logger::current_level().as_config_str(),
         logger::is_verbose(),
         initial_file_count
     );
@@ -289,6 +298,8 @@ fn log_startup_env(
 }
 
 fn run_app(
+    cfg: config::AppConfig,
+    cfg_path: Option<PathBuf>,
     initial_files: Vec<PathBuf>,
     force_software: bool,
     force_gpu: bool,
@@ -369,7 +380,7 @@ fn run_app(
     ui.set_window_icon(icon::generate_slint_app_icon());
     ui.set_use_custom_titlebar(use_custom_titlebar);
 
-    let (cfg, cfg_path) = config::AppConfig::load();
+    let effective_log_level = logger::current_level().to_index();
     let cpu_count = thread::available_parallelism()
         .map(|n| n.get() as i32)
         .unwrap_or(4);
@@ -388,6 +399,7 @@ fn run_app(
     ui.set_opt_normalize_fonts(cfg.normalize_fonts);
     ui.set_opt_verify_streams(cfg.verify_streams);
     ui.set_opt_docx_page_breaks(cfg.docx_page_breaks);
+    ui.set_log_level(effective_log_level);
     if let Some(ref dir) = cfg.custom_output_dir {
         ui.set_output_dir_display(dir.display().to_string().into());
         ui.set_has_custom_output_dir(true);
@@ -440,6 +452,7 @@ fn run_app(
     let mut initial_state = AppState::new();
     initial_state.theme_mode = cfg.theme_mode.clamp(0, 2);
     initial_state.custom_output_dir = cfg.custom_output_dir.clone();
+    initial_state.log_level = cfg.log_level.clamp(0, 3);
     let state = Arc::new(Mutex::new(initial_state));
     let x11_win_id = Arc::new(AtomicU32::new(0));
     let dialog_busy = Arc::new(AtomicBool::new(false));
@@ -1259,6 +1272,22 @@ fn run_app(
             dialog::reveal_in_file_manager(&path);
         }
     });
+    {
+        let state_lvl = Arc::clone(&state);
+        let ui_weak = ui.as_weak();
+        ui.on_set_log_level(move |lvl| {
+            let clamped = lvl.clamp(0, 3);
+            let parsed = logger::Level::from_index(clamped);
+            logger::set_level(parsed);
+            let mut st = state_lvl.lock().unwrap();
+            st.log_level = clamped;
+            if let Some(ui) = ui_weak.upgrade() {
+                ui.set_log_level(clamped);
+                persist_config(&ui, &st);
+            }
+            log_info!("settings", "log level changed to {}", parsed.as_config_str());
+        });
+    }
 
     // Integrated custom titlebar window controls (move, 8-way resize, min/max/close)
     {
@@ -1432,6 +1461,7 @@ fn persist_config(ui: &AppWindow, st: &AppState) {
         verify_streams: ui.get_opt_verify_streams(),
         docx_page_breaks: ui.get_opt_docx_page_breaks(),
         worker_threads: Some(ui.get_worker_threads().max(1)),
+        log_level: st.log_level.clamp(0, 3),
     };
     let saved = cfg.save();
     ui.set_config_path_info(

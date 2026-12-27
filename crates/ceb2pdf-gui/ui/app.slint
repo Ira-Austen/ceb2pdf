@@ -98,6 +98,7 @@ export component AppWindow inherits Window {
     in property <string> renderer-info: "GPU / Software 自适应";
     in property <string> config-path-info: "";
     in property <string> log-path-info: "";
+    in-out property <int> log-level: 2; // 0=错误, 1=警告, 2=信息, 3=调试
 
     // Queue State
     in property <[TaskItem]> visible-tasks: [];
@@ -155,6 +156,7 @@ export component AppWindow inherits Window {
     callback settings-changed();
     callback open-log-file();
     callback reveal-log-file();
+    callback set-log-level(int);
     callback file-browser-navigate(string);
     callback file-browser-up();
     callback file-browser-toggle-item(int);
@@ -1842,6 +1844,69 @@ export component AppWindow inherits Window {
                                                 TouchArea {
                                                     mouse-cursor: pointer;
                                                     clicked => { root.set-theme-mode(opt.mode); }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            Rectangle { height: 1px; background: Theme.card-border; }
+
+                            HorizontalLayout {
+                                alignment: space-between;
+                                VerticalLayout {
+                                    spacing: 2px;
+                                    Text {
+                                        text: "日志等级";
+                                        font-size: 13px;
+                                        font-weight: 400;
+                                        color: Theme.text-primary;
+                                    }
+                                    Text {
+                                        text: "控制诊断日志 ceb2pdf.log 的详细程度（排查问题时可切至「调试」）";
+                                        font-size: 11px;
+                                        color: Theme.text-muted;
+                                    }
+                                }
+                                VerticalLayout {
+                                    alignment: center;
+                                    Rectangle {
+                                        height: 32px;
+                                        border-radius: 8px;
+                                        background: Theme.segment-bg;
+                                        border-width: 1px;
+                                        border-color: Theme.card-border;
+
+                                        HorizontalLayout {
+                                            padding: 3px;
+                                            spacing: 2px;
+
+                                            for opt in [
+                                                { level: 0, label: "错误" },
+                                                { level: 1, label: "警告" },
+                                                { level: 2, label: "信息" },
+                                                { level: 3, label: "调试" },
+                                            ] : Rectangle {
+                                                width: 52px;
+                                                border-radius: 6px;
+                                                background: root.log-level == opt.level ? Theme.segment-active-bg : transparent;
+                                                drop-shadow-blur: root.log-level == opt.level ? 3px : 0px;
+                                                drop-shadow-offset-y: root.log-level == opt.level ? 1px : 0px;
+                                                drop-shadow-color: #00000018;
+
+                                                Text {
+                                                    text: opt.label;
+                                                    font-size: 12px;
+                                                    font-weight: root.log-level == opt.level ? 500 : 400;
+                                                    color: root.log-level == opt.level ? Theme.text-primary : Theme.text-secondary;
+                                                    horizontal-alignment: center;
+                                                    vertical-alignment: center;
+                                                }
+
+                                                TouchArea {
+                                                    mouse-cursor: pointer;
+                                                    clicked => { root.set-log-level(opt.level); }
                                                 }
                                             }
                                         }

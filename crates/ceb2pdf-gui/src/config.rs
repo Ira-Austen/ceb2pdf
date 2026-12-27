@@ -15,6 +15,8 @@ pub struct AppConfig {
     pub verify_streams: bool,
     pub docx_page_breaks: bool,
     pub worker_threads: Option<i32>,
+    /// Log verbosity (`0=error, 1=warn, 2=info, 3=debug`). Default is `2` (`info`).
+    pub log_level: i32,
 }
 
 impl Default for AppConfig {
@@ -29,6 +31,7 @@ impl Default for AppConfig {
             verify_streams: true,
             docx_page_breaks: true,
             worker_threads: None,
+            log_level: 2,
         }
     }
 }
@@ -142,6 +145,11 @@ impl AppConfig {
                                 }
                             }
                         }
+                        "log_level" => {
+                            if let Some(lvl) = crate::logger::Level::parse_str(val) {
+                                cfg.log_level = lvl.to_index();
+                            }
+                        }
                         _ => {}
                     }
                 }
@@ -174,7 +182,8 @@ impl AppConfig {
              normalize_fonts={}\n\
              verify_streams={}\n\
              docx_page_breaks={}\n\
-             worker_threads={}\n",
+             worker_threads={}\n\
+             log_level={}\n",
             self.theme_mode.clamp(0, 2),
             self.output_format_index.clamp(0, 3),
             output_dir_str,
@@ -184,6 +193,7 @@ impl AppConfig {
             self.verify_streams,
             self.docx_page_breaks,
             threads_str,
+            crate::logger::Level::from_index(self.log_level).as_config_str(),
         );
 
         fs::write(&path, text).ok()?;

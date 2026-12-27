@@ -5,6 +5,7 @@ use std::backtrace::Backtrace;
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -13,16 +14,49 @@ const LOG_FILE_NAME: &str = "ceb2pdf.log";
 const ROTATED_FILE_NAME: &str = "ceb2pdf.log.1";
 const CRASH_FILE_NAME: &str = "ceb2pdf-last-error.log";
 
+/// Severity rank: lower number is more severe (`Error=0, Warn=1, Info=2, Debug=3`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[allow(dead_code)]
+#[repr(u8)]
 pub enum Level {
-    Debug,
-    Info,
-    Warn,
-    Error,
+    Error = 0,
+    Warn = 1,
+    Info = 2,
+    Debug = 3,
 }
 
 impl Level {
+    pub fn from_index(idx: i32) -> Self {
+        match idx.clamp(0, 3) {
+            0 => Level::Error,
+            1 => Level::Warn,
+            2 => Level::Info,
+            _ => Level::Debug,
+        }
+    }
+
+    pub fn to_index(self) -> i32 {
+        self as u8 as i32
+    }
+
+    pub fn as_config_str(self) -> &'static str {
+        match self {
+            Level::Error => "error",
+            Level::Warn => "warn",
+            Level::Info => "info",
+            Level::Debug => "debug",
+        }
+    }
+
+    pub fn parse_str(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "0" | "error" | "err" => Some(Level::Error),
+            "1" | "warn" | "warning" => Some(Level::Warn),
+            "2" | "info" => Some(Level::Info),
+            "3" | "debug" | "trace" => Some(Level::Debug),
+            _ => None,
+        }
+    }
+
     fn tag(self) -> &'static str {
         match self {
             Level::Debug => "DEBUG",
@@ -38,21 +72,34 @@ struct LoggerState {
     log_path: Option<PathBuf>,
     crash_log_path: Option<PathBuf>,
     verbose: bool,
+    max_level: AtomicU8,
     start: Instant,
 }
 
 static STATE: OnceLock<LoggerState> = OnceLock::new();
 
-fn env_requests_verbose() -> bool {
+fn env_log_level() -> Option<Level> {
     for var in ["CEB2PDF_LOG", "RUST_LOG"] {
         if let Ok(val) = std::env::var(var) {
+            if let Some(level) = Level::parse_str(&val) {
+                return Some(level);
+            }
             let lower = val.to_ascii_lowercase();
             if lower.contains("debug") || lower.contains("trace") {
-                return true;
+                return Some(Level::Debug);
+            }
+            if lower.contains("info") {
+                return Some(Level::Info);
+            }
+            if lower.contains("warn") {
+                return Some(Level::Warn);
+            }
+            if lower.contains("error") {
+                return Some(Level::Error);
             }
         }
     }
-    false
+    None
 }
 
 fn candidate_log_dirs() -> Vec<PathBuf> {
@@ -97,8 +144,24 @@ fn open_log_file_in(dir: &Path) -> Option<(File, PathBuf, PathBuf)> {
 }
 
 /// Initialize the global portable logger. Safe to call once at startup.
-pub fn init(cli_verbose: bool) -> Option<PathBuf> {
-    let verbose = cli_verbose || env_requests_verbose() || cfg!(debug_assertions);
+///
+/// Effective level priority:
+/// 1. `cli_verbose` (`--debug` / `--verbose` / `-v`) -> `Debug`
+/// 2. `CEB2PDF_LOG` / `RUST_LOG` environment variable
+/// 3. `configured_level` (loaded from `ceb2pdf.ini`)
+/// 4. Default `Info`
+pub fn init(cli_verbose: bool, configured_level: Option<Level>) -> Option<PathBuf> {
+    let env_level = env_log_level();
+    let initial_level = if cli_verbose {
+        Level::Debug
+    } else if let Some(lvl) = env_level {
+        lvl
+    } else if let Some(lvl) = configured_level {
+        lvl
+    } else {
+        Level::Info
+    };
+    let verbose = cli_verbose || matches!(env_level, Some(Level::Debug)) || cfg!(debug_assertions);
     let state = STATE.get_or_init(|| {
         let mut opened = None;
         for dir in candidate_log_dirs() {
@@ -116,10 +179,32 @@ pub fn init(cli_verbose: bool) -> Option<PathBuf> {
             log_path,
             crash_log_path,
             verbose,
+            max_level: AtomicU8::new(initial_level as u8),
             start: Instant::now(),
         }
     });
     state.log_path.clone()
+}
+
+pub fn set_level(level: Level) {
+    if let Some(state) = STATE.get() {
+        state.max_level.store(level as u8, Ordering::Relaxed);
+    }
+}
+
+pub fn current_level() -> Level {
+    STATE
+        .get()
+        .map(|s| Level::from_index(s.max_level.load(Ordering::Relaxed) as i32))
+        .unwrap_or(Level::Info)
+}
+
+pub fn is_enabled(level: Level) -> bool {
+    let max = STATE
+        .get()
+        .map(|s| s.max_level.load(Ordering::Relaxed))
+        .unwrap_or(Level::Info as u8);
+    (level as u8) <= max
 }
 
 pub fn log_file_path() -> Option<PathBuf> {
@@ -194,6 +279,9 @@ fn write_crash_report(report: &str) {
 }
 
 pub fn log_msg(level: Level, module: &str, message: &str) {
+    if !is_enabled(level) {
+        return;
+    }
     let ts = format_utc_timestamp(SystemTime::now());
     let (elapsed_secs, verbose) = match STATE.get() {
         Some(s) => (s.start.elapsed().as_secs_f64(), s.verbose),
@@ -244,26 +332,34 @@ pub fn format_utc_timestamp(time: SystemTime) -> String {
 #[allow(unused_macros)]
 macro_rules! log_debug {
     ($module:expr, $($arg:tt)*) => {
-        $crate::logger::log_msg($crate::logger::Level::Debug, $module, &format!($($arg)*))
+        if $crate::logger::is_enabled($crate::logger::Level::Debug) {
+            $crate::logger::log_msg($crate::logger::Level::Debug, $module, &format!($($arg)*));
+        }
     };
 }
 
 macro_rules! log_info {
     ($module:expr, $($arg:tt)*) => {
-        $crate::logger::log_msg($crate::logger::Level::Info, $module, &format!($($arg)*))
+        if $crate::logger::is_enabled($crate::logger::Level::Info) {
+            $crate::logger::log_msg($crate::logger::Level::Info, $module, &format!($($arg)*));
+        }
     };
 }
 
 #[allow(unused_macros)]
 macro_rules! log_warn {
     ($module:expr, $($arg:tt)*) => {
-        $crate::logger::log_msg($crate::logger::Level::Warn, $module, &format!($($arg)*))
+        if $crate::logger::is_enabled($crate::logger::Level::Warn) {
+            $crate::logger::log_msg($crate::logger::Level::Warn, $module, &format!($($arg)*));
+        }
     };
 }
 
 macro_rules! log_error {
     ($module:expr, $($arg:tt)*) => {
-        $crate::logger::log_msg($crate::logger::Level::Error, $module, &format!($($arg)*))
+        if $crate::logger::is_enabled($crate::logger::Level::Error) {
+            $crate::logger::log_msg($crate::logger::Level::Error, $module, &format!($($arg)*));
+        }
     };
 }
 
@@ -300,5 +396,28 @@ mod tests {
         assert_eq!(fs::metadata(&rot_path).unwrap().len(), 128);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn log_level_parsing_and_roundtrip() {
+        assert_eq!(Level::parse_str("error"), Some(Level::Error));
+        assert_eq!(Level::parse_str("WARN"), Some(Level::Warn));
+        assert_eq!(Level::parse_str("warning"), Some(Level::Warn));
+        assert_eq!(Level::parse_str("Info"), Some(Level::Info));
+        assert_eq!(Level::parse_str("debug"), Some(Level::Debug));
+        assert_eq!(Level::parse_str("trace"), Some(Level::Debug));
+        assert_eq!(Level::parse_str("2"), Some(Level::Info));
+        assert_eq!(Level::parse_str("nope"), None);
+
+        for idx in 0..=3 {
+            let lvl = Level::from_index(idx);
+            assert_eq!(lvl.to_index(), idx);
+            assert_eq!(Level::parse_str(lvl.as_config_str()), Some(lvl));
+        }
+        assert_eq!(Level::from_index(-5), Level::Error);
+        assert_eq!(Level::from_index(99), Level::Debug);
+        assert!((Level::Error as u8) < (Level::Warn as u8));
+        assert!((Level::Warn as u8) < (Level::Info as u8));
+        assert!((Level::Info as u8) < (Level::Debug as u8));
     }
 }
