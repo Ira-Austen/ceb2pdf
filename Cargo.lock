@@ -582,6 +582,7 @@ dependencies = [
  "anyhow",
  "ceb2pdf-core",
  "fontique",
+ "libc",
  "raw-window-handle",
  "rfd",
  "slint",

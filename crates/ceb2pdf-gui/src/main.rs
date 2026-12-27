@@ -7,8 +7,11 @@ mod dialog;
 mod icon;
 #[cfg(target_os = "linux")]
 mod linux_desktop;
+#[cfg(target_os = "linux")]
+mod linux_gtk_dialog;
 mod worker;
 
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -50,6 +53,31 @@ struct TaskRecord {
     info: Option<CebInfo>,
 }
 
+struct RawBrowserEntry {
+    name: String,
+    path: PathBuf,
+    is_dir: bool,
+    size_text: String,
+}
+
+struct FileBrowserState {
+    mode: i32, // 0=add files, 1=add folder, 2=output dir
+    current_dir: PathBuf,
+    entries: Vec<RawBrowserEntry>,
+    selected: HashSet<PathBuf>,
+}
+
+impl FileBrowserState {
+    fn new() -> Self {
+        Self {
+            mode: 0,
+            current_dir: default_browse_dir(),
+            entries: Vec::new(),
+            selected: HashSet::new(),
+        }
+    }
+}
+
 struct AppState {
     next_id: i32,
     tasks: Vec<TaskRecord>,
@@ -59,6 +87,7 @@ struct AppState {
     theme_mode: i32,   // 0=跟随系统, 1=亮色, 2=暗色
     system_dark: bool,
     controller: BatchController,
+    browser: FileBrowserState,
 }
 
 impl AppState {
@@ -72,6 +101,7 @@ impl AppState {
             theme_mode: 0,
             system_dark: false,
             controller: BatchController::new(),
+            browser: FileBrowserState::new(),
         }
     }
 }
@@ -143,6 +173,12 @@ fn platform_ui_font() -> &'static str {
 
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
+
+    #[cfg(target_os = "linux")]
+    if args.first().map(String::as_str) == Some("--internal-gtk-dialog") {
+        std::process::exit(linux_gtk_dialog::run_helper_from_args(&args[1..]));
+    }
+
     let mut initial_files: Vec<PathBuf> = Vec::new();
     let mut force_software = false;
     let mut force_gpu = false;
@@ -266,9 +302,14 @@ fn run_app(
         use slint::winit_030::winit::platform::wayland::WindowAttributesExtWayland;
         use slint::winit_030::winit::platform::x11::{WindowAttributesExtX11, WindowType};
 
-        let using_wayland = linux_desktop::configure_unix_backend_env(force_wayland);
+        let mut ev_builder = slint::winit_030::winit::event_loop::EventLoop::<
+            slint::winit_030::SlintEvent,
+        >::with_user_event();
+        let using_wayland =
+            linux_desktop::configure_unix_event_loop(&mut ev_builder, force_wayland);
         let mut selector = slint::BackendSelector::new()
             .backend_name("winit".into())
+            .with_winit_event_loop_builder(ev_builder)
             .with_winit_window_attributes_hook(|attrs| {
                 let attrs = attrs.with_transparent(false);
                 let attrs = WindowAttributesExtX11::with_name(attrs, "ceb2pdf", "ceb2pdf")
@@ -620,6 +661,7 @@ fn run_app(
     // Add Files (non-blocking background thread so UI stays responsive on Linux)
     {
         let enqueue = enqueue_paths.clone();
+        let state_fb = Arc::clone(&state);
         let busy = Arc::clone(&dialog_busy);
         let x11_id = Arc::clone(&x11_win_id);
         let ui_weak = ui.as_weak();
@@ -635,6 +677,7 @@ fn run_app(
                 v => Some(v),
             };
             let enqueue = enqueue.clone();
+            let state_done = Arc::clone(&state_fb);
             let busy_done = Arc::clone(&busy);
             let weak_done = ui_weak.clone();
             thread::spawn(move || {
@@ -643,10 +686,16 @@ fn run_app(
                 let _ = slint::invoke_from_event_loop(move || match outcome {
                     PickOutcome::Selected(files) if !files.is_empty() => enqueue(files),
                     PickOutcome::Unavailable => {
+                        log_warn!(
+                            "dialog",
+                            "all OS file pickers unavailable; opening built-in Slint file browser"
+                        );
                         if let Some(ui) = weak_done.upgrade() {
-                            ui.set_bottom_summary(
-                                "未检测到可用系统文件选择器（可安装 zenity 或 kdialog），请直接拖拽文件到窗口或通过命令行传入路径"
-                                    .into(),
+                            open_builtin_file_browser(
+                                &ui,
+                                &state_done,
+                                0,
+                                "选择 CEB / CEBX 文件",
                             );
                         }
                     }
@@ -659,6 +708,7 @@ fn run_app(
     // Add Folder (non-blocking background thread)
     {
         let enqueue = enqueue_paths.clone();
+        let state_fb = Arc::clone(&state);
         let busy = Arc::clone(&dialog_busy);
         let x11_id = Arc::clone(&x11_win_id);
         let ui_weak = ui.as_weak();
@@ -674,6 +724,7 @@ fn run_app(
                 v => Some(v),
             };
             let enqueue = enqueue.clone();
+            let state_done = Arc::clone(&state_fb);
             let busy_done = Arc::clone(&busy);
             let weak_done = ui_weak.clone();
             thread::spawn(move || {
@@ -682,10 +733,16 @@ fn run_app(
                 let _ = slint::invoke_from_event_loop(move || match outcome {
                     PickOutcome::Selected(dir) => enqueue(vec![dir]),
                     PickOutcome::Unavailable => {
+                        log_warn!(
+                            "dialog",
+                            "all OS folder pickers unavailable; opening built-in Slint folder browser"
+                        );
                         if let Some(ui) = weak_done.upgrade() {
-                            ui.set_bottom_summary(
-                                "未检测到可用系统文件选择器（可安装 zenity 或 kdialog），请直接拖拽文件夹到窗口"
-                                    .into(),
+                            open_builtin_file_browser(
+                                &ui,
+                                &state_done,
+                                1,
+                                "选择包含 CEB / CEBX 文件的文件夹",
                             );
                         }
                     }
@@ -748,15 +805,163 @@ fn run_app(
                         }
                     }
                     PickOutcome::Unavailable => {
+                        log_warn!(
+                            "dialog",
+                            "all OS folder pickers unavailable; opening built-in Slint browser for output dir"
+                        );
                         if let Some(ui) = weak_done.upgrade() {
-                            ui.set_bottom_summary(
-                                "未检测到可用系统目录选择器（可安装 zenity 或 kdialog）".into(),
-                            );
+                            open_builtin_file_browser(&ui, &st_done, 2, "选择导出目录");
                         }
                     }
                     PickOutcome::Cancelled => {}
                 });
             });
+        });
+    }
+
+    // Built-in file/folder browser callbacks
+    {
+        let state_fb = Arc::clone(&state);
+        let ui_weak = ui.as_weak();
+        ui.on_file_browser_navigate(move |target| {
+            let target_str = target.to_string();
+            let dir = resolve_shortcut_dir(&target_str);
+            if dir.is_dir() {
+                let mut st = state_fb.lock().unwrap();
+                st.browser.current_dir = dir;
+                if let Some(ui) = ui_weak.upgrade() {
+                    reload_builtin_browser(&ui, &mut st);
+                }
+            }
+        });
+    }
+    {
+        let state_fb = Arc::clone(&state);
+        let ui_weak = ui.as_weak();
+        ui.on_file_browser_up(move || {
+            let mut st = state_fb.lock().unwrap();
+            if let Some(parent) = st.browser.current_dir.parent().map(Path::to_path_buf) {
+                if parent.is_dir() {
+                    st.browser.current_dir = parent;
+                    if let Some(ui) = ui_weak.upgrade() {
+                        reload_builtin_browser(&ui, &mut st);
+                    }
+                }
+            }
+        });
+    }
+    {
+        let state_fb = Arc::clone(&state);
+        let ui_weak = ui.as_weak();
+        ui.on_file_browser_toggle_item(move |idx| {
+            let mut st = state_fb.lock().unwrap();
+            let Some(entry) = st.browser.entries.get(idx as usize) else {
+                return;
+            };
+            if entry.is_dir {
+                let next_dir = entry.path.clone();
+                st.browser.current_dir = next_dir;
+                if let Some(ui) = ui_weak.upgrade() {
+                    reload_builtin_browser(&ui, &mut st);
+                }
+            } else if st.browser.mode == 0 {
+                let p = entry.path.clone();
+                if !st.browser.selected.remove(&p) {
+                    st.browser.selected.insert(p);
+                }
+                if let Some(ui) = ui_weak.upgrade() {
+                    sync_builtin_browser_ui(&ui, &st.browser);
+                }
+            }
+        });
+    }
+    {
+        let state_fb = Arc::clone(&state);
+        let ui_weak = ui.as_weak();
+        ui.on_file_browser_select_all(move || {
+            let mut st = state_fb.lock().unwrap();
+            if st.browser.mode != 0 {
+                return;
+            }
+            let file_paths: Vec<PathBuf> = st
+                .browser
+                .entries
+                .iter()
+                .filter(|e| !e.is_dir)
+                .map(|e| e.path.clone())
+                .collect();
+            let all_selected = !file_paths.is_empty()
+                && file_paths.iter().all(|p| st.browser.selected.contains(p));
+            if all_selected {
+                for p in file_paths {
+                    st.browser.selected.remove(&p);
+                }
+            } else {
+                for p in file_paths {
+                    st.browser.selected.insert(p);
+                }
+            }
+            if let Some(ui) = ui_weak.upgrade() {
+                sync_builtin_browser_ui(&ui, &st.browser);
+            }
+        });
+    }
+    {
+        let state_fb = Arc::clone(&state);
+        let enqueue = enqueue_paths.clone();
+        let ui_weak = ui.as_weak();
+        ui.on_file_browser_confirm(move || {
+            let (mode, dir, mut selected_files) = {
+                let mut st = state_fb.lock().unwrap();
+                let files: Vec<PathBuf> = st.browser.selected.drain().collect();
+                (st.browser.mode, st.browser.current_dir.clone(), files)
+            };
+            selected_files.sort();
+            if let Some(ui) = ui_weak.upgrade() {
+                ui.set_file_browser_open(false);
+                match mode {
+                    0 => {
+                        if !selected_files.is_empty() {
+                            log_info!(
+                                "dialog",
+                                "built-in browser selected {} file(s)",
+                                selected_files.len()
+                            );
+                            enqueue(selected_files);
+                        }
+                    }
+                    1 => {
+                        log_info!("dialog", "built-in browser selected folder: {}", dir.display());
+                        enqueue(vec![dir]);
+                    }
+                    2 => {
+                        log_info!(
+                            "dialog",
+                            "built-in browser selected output dir: {}",
+                            dir.display()
+                        );
+                        let disp = dir.display().to_string();
+                        let mut st = state_fb.lock().unwrap();
+                        st.custom_output_dir = Some(dir);
+                        ui.set_output_dir_display(disp.into());
+                        ui.set_has_custom_output_dir(true);
+                        persist_config(&ui, &st);
+                    }
+                    _ => {}
+                }
+            }
+        });
+    }
+    {
+        let state_fb = Arc::clone(&state);
+        let ui_weak = ui.as_weak();
+        ui.on_file_browser_cancel(move || {
+            if let Ok(mut st) = state_fb.lock() {
+                st.browser.selected.clear();
+            }
+            if let Some(ui) = ui_weak.upgrade() {
+                ui.set_file_browser_open(false);
+            }
         });
     }
     {
@@ -1617,6 +1822,146 @@ fn format_size(bytes: u64) -> String {
     } else {
         format!("{} B", bytes)
     }
+}
+
+fn default_browse_dir() -> PathBuf {
+    for var in ["HOME", "USERPROFILE"] {
+        if let Some(h) = std::env::var_os(var).filter(|s| !s.is_empty()) {
+            let p = PathBuf::from(h);
+            if p.is_dir() {
+                return p;
+            }
+        }
+    }
+    std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+}
+
+fn resolve_shortcut_dir(key: &str) -> PathBuf {
+    let home = default_browse_dir();
+    match key {
+        "~home" => home,
+        "~desktop" => {
+            for name in ["Desktop", "桌面"] {
+                let p = home.join(name);
+                if p.is_dir() {
+                    return p;
+                }
+            }
+            home
+        }
+        "~downloads" => {
+            for name in ["Downloads", "下载"] {
+                let p = home.join(name);
+                if p.is_dir() {
+                    return p;
+                }
+            }
+            home
+        }
+        "~documents" => {
+            for name in ["Documents", "文档"] {
+                let p = home.join(name);
+                if p.is_dir() {
+                    return p;
+                }
+            }
+            home
+        }
+        other => PathBuf::from(other),
+    }
+}
+
+fn open_builtin_file_browser(
+    ui: &AppWindow,
+    state: &Arc<Mutex<AppState>>,
+    mode: i32,
+    title: &str,
+) {
+    let mut st = state.lock().unwrap();
+    st.browser.mode = mode;
+    st.browser.selected.clear();
+    if !st.browser.current_dir.is_dir() {
+        st.browser.current_dir = default_browse_dir();
+    }
+    ui.set_file_browser_mode(mode);
+    ui.set_file_browser_title(title.into());
+    reload_builtin_browser(ui, &mut st);
+    ui.set_file_browser_open(true);
+}
+
+fn reload_builtin_browser(ui: &AppWindow, st: &mut AppState) {
+    let dir = st.browser.current_dir.clone();
+    let mode = st.browser.mode;
+    let mut dirs = Vec::new();
+    let mut files = Vec::new();
+
+    if let Ok(rd) = fs::read_dir(&dir) {
+        for entry in rd.flatten() {
+            let p = entry.path();
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with('.') {
+                continue;
+            }
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            if meta.is_dir() {
+                dirs.push(RawBrowserEntry {
+                    name,
+                    path: p,
+                    is_dir: true,
+                    size_text: String::new(),
+                });
+            } else if p
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("ceb") || e.eq_ignore_ascii_case("cebx"))
+            {
+                files.push(RawBrowserEntry {
+                    name,
+                    path: p,
+                    is_dir: false,
+                    size_text: format_size(meta.len()),
+                });
+            }
+        }
+    }
+
+    dirs.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    files.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+
+    let ceb_count = files.len();
+    let mut entries = dirs;
+    if mode == 0 {
+        entries.append(&mut files);
+    }
+    st.browser.entries = entries;
+
+    ui.set_file_browser_dir_ceb_count(
+        if mode != 0 && ceb_count > 0 {
+            format!("含 {ceb_count} 个 CEB/CEBX 文件").into()
+        } else {
+            SharedString::default()
+        },
+    );
+    sync_builtin_browser_ui(ui, &st.browser);
+}
+
+fn sync_builtin_browser_ui(ui: &AppWindow, browser: &FileBrowserState) {
+    ui.set_file_browser_dir(browser.current_dir.display().to_string().into());
+    ui.set_file_browser_selected_count(browser.selected.len() as i32);
+    let model: Vec<FileBrowserEntry> = browser
+        .entries
+        .iter()
+        .map(|e| FileBrowserEntry {
+            name: e.name.clone().into(),
+            path: e.path.display().to_string().into(),
+            is_dir: e.is_dir,
+            size_text: e.size_text.clone().into(),
+            selected: !e.is_dir && browser.selected.contains(&e.path),
+        })
+        .collect();
+    ui.set_file_browser_entries(ModelRc::from(Rc::new(VecModel::from(model))));
 }
 
 fn format_elapsed(ms: u128) -> String {

@@ -35,6 +35,8 @@ fontique = { version = "0.12", default-features = false, features = ["fontconfig
 # WM_CLASS/WM_HINTS, and KWin/GTK dark titlebar hints.
 raw-window-handle = "0.6"
 x11rb = { version = "0.13", default-features = false }
+# Runtime dlopen("libgtk-3.so.0") for zero-link-dependency native file chooser helper.
+libc = "0.2"
 
 [build-dependencies]
 slint-build = "1"

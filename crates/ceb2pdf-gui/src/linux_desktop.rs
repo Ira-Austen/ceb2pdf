@@ -56,58 +56,81 @@ pub fn is_domestic_desktop() -> bool {
     false
 }
 
-/// Configure `WINIT_UNIX_BACKEND` before Slint initializes winit.
+/// Force the `winit 0.30` unix event loop backend explicitly via `EventLoopBuilder`.
 ///
-/// `winit 0.30.13` only implements `WindowEvent::DroppedFile` / `HoveredFile` on X11,
-/// not on Wayland. When `DISPLAY` is available (native X11 or XWayland on Kylin Wayland),
-/// defaulting to `x11` restores Drag-and-Drop, multi-size `_NET_WM_ICON`, and X11 dark
-/// titlebar hints while still honoring an explicit `--wayland` flag or `WINIT_UNIX_BACKEND`.
+/// `winit 0.30` removed the `WINIT_UNIX_BACKEND` environment variable and always picks
+/// Wayland when `WAYLAND_DISPLAY` is set unless `EventLoopBuilderExtX11::with_x11()` is
+/// called. Because `winit 0.30` only implements `DroppedFile` / `HoveredFile` on X11,
+/// defaulting to X11/XWayland when `DISPLAY` is reachable restores Drag-and-Drop,
+/// multi-size `_NET_WM_ICON`, and KWin/GTK dark titlebar hints.
 ///
 /// Returns `true` if the active session will use Wayland.
-pub fn configure_unix_backend_env(force_wayland: bool) -> bool {
+pub fn configure_unix_event_loop(
+    builder: &mut slint::winit_030::EventLoopBuilder,
+    force_wayland: bool,
+) -> bool {
+    use slint::winit_030::winit::platform::wayland::EventLoopBuilderExtWayland;
+    use slint::winit_030::winit::platform::x11::EventLoopBuilderExtX11;
+
     if force_wayland {
-        if std::env::var_os("WINIT_UNIX_BACKEND").is_none() {
-            // SAFETY: called single-threaded before Slint initializes any threads/backends.
-            unsafe {
-                std::env::set_var("WINIT_UNIX_BACKEND", "wayland");
-            }
-        }
-        log_info!("linux_desktop", "unix backend forced to wayland via --wayland");
+        builder.with_wayland();
+        log_info!(
+            "linux_desktop",
+            "forcing winit EventLoopBuilder::with_wayland() via --wayland"
+        );
         return true;
     }
 
     if let Ok(existing) = std::env::var("WINIT_UNIX_BACKEND") {
-        let is_wl = existing.trim().eq_ignore_ascii_case("wayland");
-        log_info!(
-            "linux_desktop",
-            "honoring existing WINIT_UNIX_BACKEND={} (is_wayland={})",
-            existing,
-            is_wl
-        );
-        return is_wl;
+        let trimmed = existing.trim();
+        if trimmed.eq_ignore_ascii_case("wayland") {
+            builder.with_wayland();
+            log_info!(
+                "linux_desktop",
+                "honoring WINIT_UNIX_BACKEND=wayland via EventLoopBuilder::with_wayland()"
+            );
+            return true;
+        }
+        if trimmed.eq_ignore_ascii_case("x11") {
+            builder.with_x11();
+            log_info!(
+                "linux_desktop",
+                "honoring WINIT_UNIX_BACKEND=x11 via EventLoopBuilder::with_x11()"
+            );
+            return false;
+        }
     }
 
     let has_display = std::env::var_os("DISPLAY")
         .map(|v| !v.is_empty())
         .unwrap_or(false);
     if has_display {
-        // SAFETY: called single-threaded before Slint initializes any threads/backends.
-        unsafe {
-            std::env::set_var("WINIT_UNIX_BACKEND", "x11");
+        match x11rb::connect(None) {
+            Ok(_) => {
+                builder.with_x11();
+                log_info!(
+                    "linux_desktop",
+                    "DISPLAY connectable via x11rb -> forcing winit EventLoopBuilder::with_x11() for XDND/icons/titlebar"
+                );
+                return false;
+            }
+            Err(e) => {
+                log_warn!(
+                    "linux_desktop",
+                    "DISPLAY is set but x11rb::connect failed ({}); falling back to default Wayland detection",
+                    e
+                );
+            }
         }
-        log_info!(
-            "linux_desktop",
-            "DISPLAY present -> defaulting WINIT_UNIX_BACKEND=x11 for XDND/icons/titlebar"
-        );
-        return false;
     }
 
     let wl = std::env::var_os("WAYLAND_DISPLAY")
         .map(|v| !v.is_empty())
+        .or_else(|| std::env::var_os("WAYLAND_SOCKET").map(|v| !v.is_empty()))
         .unwrap_or(false);
     log_info!(
         "linux_desktop",
-        "no DISPLAY present -> falling back to wayland={}",
+        "no connectable X11 DISPLAY -> using default winit backend (wayland={})",
         wl
     );
     wl
