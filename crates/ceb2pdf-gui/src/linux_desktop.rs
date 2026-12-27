@@ -136,56 +136,104 @@ pub fn configure_unix_event_loop(
     wl
 }
 
-/// Best-effort system dark-mode detection across UKUI, GNOME/GTK, and KDE/KWin.
+/// Best-effort system dark-mode detection across UKUI (Kylin), DDE (UOS),
+/// GNOME/GTK, KDE/KWin, and `GTK_THEME`.
 pub fn detect_system_dark() -> bool {
     // 1. UKUI (Kylin V10 SP1)
     if let Some(out) = run_gsettings(&["get", "org.ukui.style", "style-name"]) {
         let lower = out.to_ascii_lowercase();
         if lower.contains("dark") || lower.contains("black") {
-            log_info!("linux_desktop", "detect_system_dark: org.ukui.style={} -> dark", out);
+            log_debug!("linux_desktop", "detect_system_dark: org.ukui.style={} -> dark", out);
             return true;
         }
         if lower.contains("light") || lower.contains("white") || lower.contains("default") {
-            log_info!("linux_desktop", "detect_system_dark: org.ukui.style={} -> light", out);
+            log_debug!("linux_desktop", "detect_system_dark: org.ukui.style={} -> light", out);
             return false;
         }
     }
-    // 2. XDG / GNOME color-scheme
+    // 2. UOS / Deepin DDE Appearance D-Bus (zero extra deps via dbus-send)
+    if let Some(out) = run_dbus_deepin_gtk_theme() {
+        let lower = out.to_ascii_lowercase();
+        if lower.contains("dark") {
+            log_debug!("linux_desktop", "detect_system_dark: deepin GtkTheme={} -> dark", out);
+            return true;
+        }
+        if lower.contains("light") || lower.contains("deepin") {
+            log_debug!("linux_desktop", "detect_system_dark: deepin GtkTheme={} -> light", out);
+            return false;
+        }
+    }
+    // 3. XDG / GNOME color-scheme
     if let Some(out) = run_gsettings(&["get", "org.gnome.desktop.interface", "color-scheme"]) {
         let lower = out.to_ascii_lowercase();
         if lower.contains("prefer-dark") {
-            log_info!("linux_desktop", "detect_system_dark: color-scheme={} -> dark", out);
+            log_debug!("linux_desktop", "detect_system_dark: color-scheme={} -> dark", out);
             return true;
         }
         if lower.contains("prefer-light") || lower.contains("default") {
-            log_info!("linux_desktop", "detect_system_dark: color-scheme={} -> light", out);
+            log_debug!("linux_desktop", "detect_system_dark: color-scheme={} -> light", out);
             return false;
         }
     }
-    // 3. GTK theme name fallback
+    // 4. GTK theme name fallback
     if let Some(out) = run_gsettings(&["get", "org.gnome.desktop.interface", "gtk-theme"]) {
         let lower = out.to_ascii_lowercase();
         if lower.contains("dark") {
-            log_info!("linux_desktop", "detect_system_dark: gtk-theme={} -> dark", out);
+            log_debug!("linux_desktop", "detect_system_dark: gtk-theme={} -> dark", out);
             return true;
         }
     }
-    // 4. KDE / KWin kdeglobals fallback
+    // 5. KDE / KWin kdeglobals fallback
     if let Some(home) = home_dir() {
         let kdeglobals = home.join(".config").join("kdeglobals");
         if let Ok(text) = fs::read_to_string(kdeglobals) {
             for line in text.lines() {
                 if let Some(val) = line.trim().strip_prefix("ColorScheme=") {
                     if val.to_ascii_lowercase().contains("dark") {
-                        log_info!("linux_desktop", "detect_system_dark: kdeglobals ColorScheme={} -> dark", val);
+                        log_debug!("linux_desktop", "detect_system_dark: kdeglobals ColorScheme={} -> dark", val);
                         return true;
                     }
                 }
             }
         }
     }
-    log_info!("linux_desktop", "detect_system_dark: no dark theme detected -> light");
+    // 6. GTK_THEME environment variable fallback
+    if let Ok(val) = std::env::var("GTK_THEME") {
+        if val.to_ascii_lowercase().contains("dark") {
+            log_debug!("linux_desktop", "detect_system_dark: GTK_THEME={} -> dark", val);
+            return true;
+        }
+    }
+    log_debug!("linux_desktop", "detect_system_dark: no dark theme detected -> light");
     false
+}
+
+fn run_dbus_deepin_gtk_theme() -> Option<String> {
+    let out = Command::new("dbus-send")
+        .args([
+            "--session",
+            "--print-reply",
+            "--dest=com.deepin.daemon.Appearance",
+            "/com/deepin/daemon/Appearance",
+            "org.freedesktop.DBus.Properties.Get",
+            "string:com.deepin.daemon.Appearance",
+            "string:GtkTheme",
+        ])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    // Extract quoted theme name from `variant       string "deepin-dark"`
+    let start = text.find('"')? + 1;
+    let end = text[start..].find('"')?;
+    let theme = text[start..start + end].trim();
+    if theme.is_empty() {
+        None
+    } else {
+        Some(theme.to_string())
+    }
 }
 
 fn run_gsettings(args: &[&str]) -> Option<String> {
@@ -347,9 +395,17 @@ pub fn ensure_desktop_assets() -> DesktopAssets {
 [General]
 Name=ceb2pdf Dark
 
+[Colors:View]
+BackgroundNormal=31,33,39
+BackgroundAlternate=39,42,50
+ForegroundNormal=245,245,247
+ForegroundInactive=161,166,178
+
 [Colors:Window]
 BackgroundNormal=31,33,39
+BackgroundAlternate=39,42,50
 ForegroundNormal=245,245,247
+ForegroundInactive=161,166,178
 
 [WM]
 activeBackground=31,33,39
@@ -364,9 +420,17 @@ inactiveForeground=161,166,178
 [General]
 Name=ceb2pdf Light
 
+[Colors:View]
+BackgroundNormal=255,255,255
+BackgroundAlternate=245,247,250
+ForegroundNormal=29,29,31
+ForegroundInactive=110,110,115
+
 [Colors:Window]
 BackgroundNormal=255,255,255
+BackgroundAlternate=245,247,250
 ForegroundNormal=29,29,31
+ForegroundInactive=110,110,115
 
 [WM]
 activeBackground=255,255,255

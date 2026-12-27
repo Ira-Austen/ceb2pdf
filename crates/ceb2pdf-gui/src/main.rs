@@ -28,7 +28,8 @@ use ceb2pdf_core::{
     CebInfo, ConvertOptions, DocumentFormat, OutputFormat, inspect_bytes,
 };
 use slint::winit_030::{
-    EventResult, WinitWindowAccessor, winit::event::WindowEvent, winit::window::Theme as WinitTheme,
+    EventResult, WinitWindowAccessor, winit::event::WindowEvent,
+    winit::window::ResizeDirection, winit::window::Theme as WinitTheme,
 };
 use slint::{ComponentHandle, Image, ModelRc, Rgba8Pixel, SharedPixelBuffer, SharedString, VecModel};
 
@@ -183,6 +184,8 @@ fn main() -> Result<()> {
     let mut force_software = false;
     let mut force_gpu = false;
     let mut force_wayland = false;
+    let mut force_native_titlebar = false;
+    let mut force_custom_titlebar = false;
     let mut cli_verbose = false;
 
     for arg in &args {
@@ -192,6 +195,10 @@ fn main() -> Result<()> {
             force_gpu = true;
         } else if arg == "--wayland" {
             force_wayland = true;
+        } else if arg == "--native-titlebar" {
+            force_native_titlebar = true;
+        } else if arg == "--custom-titlebar" {
+            force_custom_titlebar = true;
         } else if arg == "--debug" || arg == "--verbose" || arg == "-v" {
             cli_verbose = true;
         } else {
@@ -210,6 +217,8 @@ fn main() -> Result<()> {
         force_software,
         force_gpu,
         force_wayland,
+        force_native_titlebar,
+        force_custom_titlebar,
         log_path,
     ) {
         logger::record_fatal_error("main", &err);
@@ -222,6 +231,7 @@ fn log_startup_env(
     force_software: bool,
     force_gpu: bool,
     force_wayland: bool,
+    use_custom_titlebar: bool,
     initial_file_count: usize,
     log_path: Option<&Path>,
     cfg_path: Option<&Path>,
@@ -234,7 +244,7 @@ fn log_startup_env(
         .unwrap_or_else(|_| "<unknown>".to_string());
     log_info!(
         "startup",
-        "ceb2pdf v{} ({}/{}) exe={} cwd={} flags=[software={}, gpu={}, wayland={}, verbose={}] initial_files={}",
+        "ceb2pdf v{} ({}/{}) exe={} cwd={} flags=[software={}, gpu={}, wayland={}, custom_titlebar={}, verbose={}] initial_files={}",
         env!("CARGO_PKG_VERSION"),
         std::env::consts::OS,
         std::env::consts::ARCH,
@@ -243,6 +253,7 @@ fn log_startup_env(
         force_software,
         force_gpu,
         force_wayland,
+        use_custom_titlebar,
         logger::is_verbose(),
         initial_file_count
     );
@@ -282,6 +293,8 @@ fn run_app(
     force_software: bool,
     force_gpu: bool,
     force_wayland: bool,
+    force_native_titlebar: bool,
+    force_custom_titlebar: bool,
     log_path: Option<PathBuf>,
 ) -> Result<()> {
 
@@ -293,6 +306,15 @@ fn run_app(
         || (!force_gpu
             && !env_backend_set
             && cfg!(any(target_os = "windows", target_os = "linux")));
+
+    #[cfg(target_os = "linux")]
+    let use_custom_titlebar =
+        force_custom_titlebar || (!force_native_titlebar && linux_desktop::is_domestic_desktop());
+    #[cfg(not(target_os = "linux"))]
+    let use_custom_titlebar = {
+        let _ = force_native_titlebar;
+        force_custom_titlebar
+    };
 
     #[cfg(target_os = "linux")]
     let linux_assets = Arc::new(linux_desktop::ensure_desktop_assets());
@@ -310,8 +332,10 @@ fn run_app(
         let mut selector = slint::BackendSelector::new()
             .backend_name("winit".into())
             .with_winit_event_loop_builder(ev_builder)
-            .with_winit_window_attributes_hook(|attrs| {
-                let attrs = attrs.with_transparent(false);
+            .with_winit_window_attributes_hook(move |attrs| {
+                let attrs = attrs
+                    .with_transparent(false)
+                    .with_decorations(!use_custom_titlebar);
                 let attrs = WindowAttributesExtX11::with_name(attrs, "ceb2pdf", "ceb2pdf")
                     .with_x11_window_type(vec![WindowType::Normal]);
                 WindowAttributesExtWayland::with_name(attrs, "ceb2pdf", "")
@@ -343,6 +367,7 @@ fn run_app(
     let ui = AppWindow::new()?;
     ui.set_ui_font_family(platform_ui_font().into());
     ui.set_window_icon(icon::generate_slint_app_icon());
+    ui.set_use_custom_titlebar(use_custom_titlebar);
 
     let (cfg, cfg_path) = config::AppConfig::load();
     let cpu_count = thread::available_parallelism()
@@ -385,6 +410,7 @@ fn run_app(
         force_software,
         force_gpu,
         force_wayland,
+        use_custom_titlebar,
         initial_files.len(),
         log_path.as_deref(),
         cfg_path.as_deref(),
@@ -417,9 +443,10 @@ fn run_app(
     let state = Arc::new(Mutex::new(initial_state));
     let x11_win_id = Arc::new(AtomicU32::new(0));
     let dialog_busy = Arc::new(AtomicBool::new(false));
+    let theme_probe_busy = Arc::new(AtomicBool::new(false));
     let icon_reapply_redraw = Arc::new(AtomicU8::new(0));
     let icon_reapply_focus = Arc::new(AtomicU8::new(0));
-    let _ = (&x11_win_id, &icon_reapply_redraw, &icon_reapply_focus);
+    let _ = (&x11_win_id, &theme_probe_busy, &icon_reapply_redraw, &icon_reapply_focus);
 
     // Helper: add files/folders and trigger async inspection
     let enqueue_paths = {
@@ -583,14 +610,20 @@ fn run_app(
         let state_ev = Arc::clone(&state);
         let ui_weak = ui.as_weak();
         #[cfg(target_os = "linux")]
-        let (x11_ev, redraw_cnt, focus_cnt, assets_ev) = (
+        let (x11_ev, redraw_cnt, focus_cnt, assets_ev, probe_busy_ev) = (
             Arc::clone(&x11_win_id),
             Arc::clone(&icon_reapply_redraw),
             Arc::clone(&icon_reapply_focus),
             Arc::clone(&linux_assets),
+            Arc::clone(&theme_probe_busy),
         );
-        ui.window().on_winit_window_event(move |_win, event| {
+        ui.window().on_winit_window_event(move |win, event| {
             match event {
+                WindowEvent::Resized(_) => {
+                    if let Some(ui) = ui_weak.upgrade() {
+                        ui.set_is_maximized(win.is_maximized());
+                    }
+                }
                 WindowEvent::HoveredFile(path) => {
                     log_debug!("dnd", "HoveredFile: {}", path.display());
                     if let Some(ui) = ui_weak.upgrade() {
@@ -638,18 +671,90 @@ fn run_app(
                 #[cfg(target_os = "linux")]
                 WindowEvent::Focused(true) => {
                     let id = x11_ev.load(Ordering::Relaxed);
+                    let (mode, sys_dark) = {
+                        let st = state_ev.lock().unwrap();
+                        (st.theme_mode, st.system_dark)
+                    };
                     if id != 0 && focus_cnt.fetch_add(1, Ordering::Relaxed) < 2 {
                         linux_desktop::apply_x11_window_properties(id, &assets_ev, false);
-                        let (mode, sys_dark) = {
-                            let st = state_ev.lock().unwrap();
-                            (st.theme_mode, st.system_dark)
-                        };
                         let is_dark = match mode {
                             1 => false,
                             2 => true,
                             _ => sys_dark,
                         };
                         linux_desktop::apply_x11_titlebar_theme(id, mode, is_dark, &assets_ev);
+                    }
+                    // Hot-sync system dark/light mode when returning focus in "Follow System" mode.
+                    if mode == 0
+                        && probe_busy_ev
+                            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                            .is_ok()
+                    {
+                        let st_bg = Arc::clone(&state_ev);
+                        let weak_bg = ui_weak.clone();
+                        let x11_bg = Arc::clone(&x11_ev);
+                        let assets_bg = Arc::clone(&assets_ev);
+                        let busy_bg = Arc::clone(&probe_busy_ev);
+                        thread::spawn(move || {
+                            let detected_dark = linux_desktop::detect_system_dark();
+                            busy_bg.store(false, Ordering::SeqCst);
+                            let _ = slint::invoke_from_event_loop(move || {
+                                let changed = {
+                                    let mut st = st_bg.lock().unwrap();
+                                    if st.theme_mode == 0 && st.system_dark != detected_dark {
+                                        let prev = st.system_dark;
+                                        st.system_dark = detected_dark;
+                                        Some(prev)
+                                    } else {
+                                        None
+                                    }
+                                };
+                                if let Some(prev) = changed {
+                                    log_info!(
+                                        "theme",
+                                        "focus hot-sync: system dark changed {} -> {}",
+                                        prev,
+                                        detected_dark
+                                    );
+                                    if let Some(ui) = weak_bg.upgrade() {
+                                        apply_theme(
+                                            &ui,
+                                            0,
+                                            detected_dark,
+                                            x11_bg.load(Ordering::Relaxed),
+                                            &assets_bg,
+                                        );
+                                    }
+                                }
+                            });
+                        });
+                    }
+                }
+                #[cfg(not(target_os = "linux"))]
+                WindowEvent::Focused(true) => {
+                    if let Some(winit_theme) = win.with_winit_window(|ww| ww.theme()).flatten() {
+                        let detected_dark = matches!(winit_theme, WinitTheme::Dark);
+                        let changed = {
+                            let mut st = state_ev.lock().unwrap();
+                            if st.theme_mode == 0 && st.system_dark != detected_dark {
+                                let prev = st.system_dark;
+                                st.system_dark = detected_dark;
+                                Some(prev)
+                            } else {
+                                None
+                            }
+                        };
+                        if let Some(prev) = changed {
+                            log_info!(
+                                "theme",
+                                "focus hot-sync: system dark changed {} -> {}",
+                                prev,
+                                detected_dark
+                            );
+                            if let Some(ui) = ui_weak.upgrade() {
+                                apply_theme(&ui, 0, detected_dark);
+                            }
+                        }
                     }
                 }
                 _ => {}
@@ -1155,6 +1260,65 @@ fn run_app(
         }
     });
 
+    // Integrated custom titlebar window controls (move, 8-way resize, min/max/close)
+    {
+        let ui_weak = ui.as_weak();
+        ui.on_drag_window(move || {
+            if let Some(ui) = ui_weak.upgrade() {
+                let _ = ui.window().with_winit_window(|win| {
+                    let _ = win.drag_window();
+                });
+            }
+        });
+    }
+    {
+        let ui_weak = ui.as_weak();
+        ui.on_resize_window(move |dir| {
+            let rd = match dir {
+                0 => ResizeDirection::North,
+                1 => ResizeDirection::South,
+                2 => ResizeDirection::West,
+                3 => ResizeDirection::East,
+                4 => ResizeDirection::NorthWest,
+                5 => ResizeDirection::NorthEast,
+                6 => ResizeDirection::SouthWest,
+                7 => ResizeDirection::SouthEast,
+                _ => return,
+            };
+            if let Some(ui) = ui_weak.upgrade() {
+                let _ = ui.window().with_winit_window(|win| {
+                    let _ = win.drag_resize_window(rd);
+                });
+            }
+        });
+    }
+    {
+        let ui_weak = ui.as_weak();
+        ui.on_minimize_window(move || {
+            if let Some(ui) = ui_weak.upgrade() {
+                let _ = ui.window().with_winit_window(|win| {
+                    win.set_minimized(true);
+                });
+            }
+        });
+    }
+    {
+        let ui_weak = ui.as_weak();
+        ui.on_toggle_maximize_window(move || {
+            if let Some(ui) = ui_weak.upgrade() {
+                let mut next_state = false;
+                let _ = ui.window().with_winit_window(|win| {
+                    next_state = !win.is_maximized();
+                    win.set_maximized(next_state);
+                });
+                ui.set_is_maximized(next_state);
+            }
+        });
+    }
+    ui.on_close_window(|| {
+        let _ = slint::quit_event_loop();
+    });
+
     // Pause / Resume batch
     {
         let state = Arc::clone(&state);
@@ -1200,6 +1364,11 @@ fn run_app(
                 return;
             };
             if let Ok(win) = ui.window().winit_window().await {
+                #[cfg(not(target_os = "linux"))]
+                if use_custom_titlebar {
+                    win.set_decorations(false);
+                }
+                ui.set_is_maximized(win.is_maximized());
                 #[cfg(target_os = "linux")]
                 let is_dark = match win.theme() {
                     Some(WinitTheme::Dark) => {

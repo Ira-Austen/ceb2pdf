@@ -401,3 +401,43 @@ export component DocTypeGlyph inherits Rectangle {
         }
     }
 }
+
+export component IconWinMinimize inherits Path {
+    in property <color> color: #6E6E73;
+    width: 12px;
+    height: 12px;
+    viewbox-width: 24;
+    viewbox-height: 24;
+    stroke: color;
+    stroke-width: 1.5px;
+    stroke-line-cap: round;
+    fill: transparent;
+    commands: "M 5 12 H 19";
+}
+
+export component IconWinMaximize inherits Path {
+    in property <color> color: #6E6E73;
+    width: 12px;
+    height: 12px;
+    viewbox-width: 24;
+    viewbox-height: 24;
+    stroke: color;
+    stroke-width: 1.45px;
+    stroke-line-join: round;
+    fill: transparent;
+    commands: "M 5.5 5.5 H 18.5 V 18.5 H 5.5 Z";
+}
+
+export component IconWinRestore inherits Path {
+    in property <color> color: #6E6E73;
+    width: 12px;
+    height: 12px;
+    viewbox-width: 24;
+    viewbox-height: 24;
+    stroke: color;
+    stroke-width: 1.4px;
+    stroke-line-join: round;
+    stroke-line-cap: round;
+    fill: transparent;
+    commands: "M 8.5 5.5 H 18.5 V 15.5 H 15.5 M 5.5 8.5 H 15.5 V 18.5 H 5.5 Z";
+}
