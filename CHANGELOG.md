@@ -2,6 +2,18 @@
 
 本项目的所有重要变更都将记录在此文件中。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 
+## [v0.3.3] - 2026-12-27
+
+### 🐛 修复
+- **银河麒麟 `ukui-wayland` 拖拽与 X11 身份恢复**：`winit 0.30` 已移除 `WINIT_UNIX_BACKEND` 环境变量，在存在 `WAYLAND_DISPLAY` 时默认仍走 Wayland（导致 `x11_window_id=0x0`，拖拽、`_NET_WM_ICON` 及暗色标题栏均失效）。改为在 `DISPLAY` 可通过 `x11rb` 连接时显式调用 `EventLoopBuilderExtX11::with_x11()` 并传给 `BackendSelector::with_winit_event_loop_builder`（仍保留 `--wayland` 与显式 `WINIT_UNIX_BACKEND=wayland` 覆盖）。
+- **Linux 无 `kdialog`/`zenity`/portal 时文件与文件夹选择无反应修复**：新增自启动子进程模式 `--internal-gtk-dialog`，通过运行时 `libc::dlopen("libgtk-3.so.0")` 调用原生 GTK3 文件/文件夹选择框（`GTK_USE_PORTAL=0`，零 GTK/GLib 链接依赖，`GLIBC <= 2.28` 兼容，遵守 `aarch64` ABI），并补充 `python3`（`PyQt5` / `PySide2` / `gi.Gtk` / `tkinter`）回退链。
+- **内置纯 Slint 文件/文件夹浏览器兜底**：当所有系统对话框后端都不可用时，点击「添加文件」「文件夹」或「浏览导出目录」自动弹出内置文件浏览器（含主目录/桌面/下载/文档快捷跳转、上级目录、多选 `.ceb`/`.cebx`、全选本目录及主题同步）。
+
+### 📦 构建与发布
+- **Release 产物增加版本号**：所有平台压缩包文件名与解压目录名统一包含版本号（如 `ceb2pdf-v0.3.3-linux-aarch64.tar.gz`、`ceb2pdf-v0.3.3-windows-x86_64.zip`），同步更新 Release 下载说明表。
+
+---
+
 ## [v0.3.2] - 2026-12-27
 
 ### 🐛 修复

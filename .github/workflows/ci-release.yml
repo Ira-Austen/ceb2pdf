@@ -182,9 +182,9 @@ jobs:
             <key>CFBundleExecutable</key>
             <string>ceb2pdf</string>
             <key>CFBundleVersion</key>
-            <string>0.3.2</string>
+            <string>0.3.3</string>
             <key>CFBundleShortVersionString</key>
-            <string>0.3.2</string>
+            <string>0.3.3</string>
             <key>LSMinimumSystemVersion</key>
             <string>11.0</string>
             <key>NSHighResolutionCapable</key>
@@ -226,18 +226,25 @@ jobs:
         with:
           path: staging
       - name: Restore executable bits and pack release archives
+        env:
+          TAG: ${{ github.ref_name }}
         run: |
           mkdir -p release
           for arch in x86_64 aarch64; do
-            dir="staging/ceb2pdf-linux-${arch}"
-            chmod +x "$dir/ceb2pdf" "$dir/ceb2pdf-cli" "$dir/run.sh"
-            tar -czf "release/ceb2pdf-linux-${arch}.tar.gz" -C staging "ceb2pdf-linux-${arch}"
+            src="staging/ceb2pdf-linux-${arch}"
+            dst="staging/ceb2pdf-${TAG}-linux-${arch}"
+            mv "$src" "$dst"
+            chmod +x "$dst/ceb2pdf" "$dst/ceb2pdf-cli" "$dst/run.sh"
+            tar -czf "release/ceb2pdf-${TAG}-linux-${arch}.tar.gz" -C staging "ceb2pdf-${TAG}-linux-${arch}"
           done
-          (cd staging && zip -r -y -q ../release/ceb2pdf-windows-x86_64.zip ceb2pdf-windows-x86_64)
+          mv staging/ceb2pdf-windows-x86_64 "staging/ceb2pdf-${TAG}-windows-x86_64"
+          (cd staging && zip -r -y -q "../release/ceb2pdf-${TAG}-windows-x86_64.zip" "ceb2pdf-${TAG}-windows-x86_64")
           for arch in aarch64 x86_64; do
-            dir="staging/ceb2pdf-macos-${arch}"
-            chmod +x "$dir/ceb2pdf.app/Contents/MacOS/ceb2pdf" "$dir/ceb2pdf-cli"
-            (cd staging && zip -r -y -q "../release/ceb2pdf-macos-${arch}.zip" "ceb2pdf-macos-${arch}")
+            src="staging/ceb2pdf-macos-${arch}"
+            dst="staging/ceb2pdf-${TAG}-macos-${arch}"
+            mv "$src" "$dst"
+            chmod +x "$dst/ceb2pdf.app/Contents/MacOS/ceb2pdf" "$dst/ceb2pdf-cli"
+            (cd staging && zip -r -y -q "../release/ceb2pdf-${TAG}-macos-${arch}.zip" "ceb2pdf-${TAG}-macos-${arch}")
           done
           (cd release && sha256sum *.zip *.tar.gz > SHA256SUMS.txt)
       - name: Generate release notes
@@ -291,15 +298,15 @@ jobs:
                   parts.append("### ⚡ 优化与维护\n" + "\n".join(others))
               body = "\n\n".join(parts) if parts else "常规维护更新。"
 
-          downloads = """### 📦 下载说明（全平台绿色便携版）
+          downloads = f"""### 📦 下载说明（全平台绿色便携版）
 
           | 平台与架构 | 压缩包 | 说明 |
           | --- | --- | --- |
-          | Windows `x86_64` | `ceb2pdf-windows-x86_64.zip` | 静态链接 CRT，无需 VC++ 运行库，解压双击 `ceb2pdf.exe` 即用 |
-          | macOS Apple Silicon (`arm64`) | `ceb2pdf-macos-aarch64.zip` | ad-hoc 签名 `ceb2pdf.app` + `ceb2pdf-cli`，免 `.dmg` 安装 |
-          | macOS Intel (`x86_64`) | `ceb2pdf-macos-x86_64.zip` | ad-hoc 签名 `ceb2pdf.app` + `ceb2pdf-cli`，免 `.dmg` 安装 |
-          | Linux `x86_64` (UOS 20 / 麒麟 V10 SP1) | `ceb2pdf-linux-x86_64.tar.gz` | `glibc >= 2.28`，默认纯 CPU 渲染，解压运行 `./run.sh` |
-          | Linux `aarch64` (UOS 20 / 麒麟 V10 SP1) | `ceb2pdf-linux-aarch64.tar.gz` | `glibc >= 2.28`，默认纯 CPU 渲染，解压运行 `./run.sh` |
+          | Windows `x86_64` | `ceb2pdf-{tag}-windows-x86_64.zip` | 静态链接 CRT，无需 VC++ 运行库，解压双击 `ceb2pdf.exe` 即用 |
+          | macOS Apple Silicon (`arm64`) | `ceb2pdf-{tag}-macos-aarch64.zip` | ad-hoc 签名 `ceb2pdf.app` + `ceb2pdf-cli`，免 `.dmg` 安装 |
+          | macOS Intel (`x86_64`) | `ceb2pdf-{tag}-macos-x86_64.zip` | ad-hoc 签名 `ceb2pdf.app` + `ceb2pdf-cli`，免 `.dmg` 安装 |
+          | Linux `x86_64` (UOS 20 / 麒麟 V10 SP1) | `ceb2pdf-{tag}-linux-x86_64.tar.gz` | `glibc >= 2.28`，默认纯 CPU 渲染，解压运行 `./run.sh` |
+          | Linux `aarch64` (UOS 20 / 麒麟 V10 SP1) | `ceb2pdf-{tag}-linux-aarch64.tar.gz` | `glibc >= 2.28`，默认纯 CPU 渲染，解压运行 `./run.sh` |
 
           > 校验文件：`SHA256SUMS.txt` · macOS 首次打开若提示未验证，可执行 `xattr -dr com.apple.quarantine ceb2pdf.app`。"""
 
