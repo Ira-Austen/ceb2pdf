@@ -39,6 +39,23 @@ impl Default for PdfOptions {
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct StampPlacement {
+    pub page: u32,
+    pub signer: Option<String>,
+    pub bmp_width: u32,
+    pub bmp_height: u32,
+    pub rect_left: f64,
+    pub rect_top: f64,
+    pub rect_right: f64,
+    pub rect_bottom: f64,
+    pub media_box: [f64; 4],
+    pub pdf_x: f64,
+    pub pdf_y: f64,
+    pub pdf_w: f64,
+    pub pdf_h: f64,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct PdfStats {
     pub pdf_version: String,
@@ -49,6 +66,7 @@ pub struct PdfStats {
     pub flate_verified: usize,
     pub jpeg_verified: usize,
     pub stamps_embedded: usize,
+    pub stamp_placements: Vec<StampPlacement>,
     pub toc_entries_embedded: usize,
     pub fonts: Vec<String>,
 }
@@ -305,20 +323,18 @@ pub fn transform_pdf(
             objects.insert(obj_num, (gen_num, new_obj));
         }
 
-        // Step 2: Determine ordered Page objects and their MediaBox heights.
+        // Step 2: Determine ordered Page objects and their MediaBoxes (walking /Parent if inherited).
         let page_obj_nums = collect_ordered_pages(&objects, root_obj_num);
         if stats.page_count == 0 {
             stats.page_count = page_obj_nums.len();
         }
-        let page_heights: Vec<f64> = page_obj_nums
+        let page_boxes: Vec<[f64; 4]> = page_obj_nums
             .iter()
-            .map(|&pid| {
-                objects
-                    .get(&pid)
-                    .and_then(|(_, b)| extract_media_box(b))
-                    .map(|mb| (mb[3] - mb[1]).abs())
-                    .unwrap_or(842.0)
-            })
+            .map(|&pid| resolve_page_media_box(&objects, pid))
+            .collect();
+        let page_heights: Vec<f64> = page_boxes
+            .iter()
+            .map(|mb| (mb[3] - mb[1]).abs())
             .collect();
 
         let mut next_obj_num = objects.keys().copied().max().unwrap_or(0) + 1;
@@ -330,15 +346,25 @@ pub fn transform_pdf(
         }
 
         // Step 3: Composite electronic seals (Section 255) onto target pages with transparent /SMask.
+        // Each stamped page's original /Contents is wrapped in `q ... Q` so residual CTM scaling
+        // or clipping paths cannot enlarge or clip the overlaid seals.
         if opts.embed_stamps && !stamps.is_empty() && !page_obj_nums.is_empty() {
-            let mut page_seals: HashMap<u32, Vec<(String, u32, u32)>> = HashMap::new();
+            struct PreparedSeal {
+                name: String,
+                img_id: u32,
+                x: f64,
+                y: f64,
+                w: f64,
+                h: f64,
+            }
+            let mut page_seals: HashMap<u32, Vec<PreparedSeal>> = HashMap::new();
             for (idx, stamp) in stamps.iter().enumerate() {
                 let page_idx = stamp
                     .page
                     .saturating_sub(1)
                     .min((page_obj_nums.len() - 1) as u32) as usize;
                 let page_obj = page_obj_nums[page_idx];
-                let page_h = page_heights[page_idx];
+                let mb = page_boxes[page_idx];
 
                 let (rgb, alpha) = stamp.split_rgb_alpha();
                 let rgb_z = zlib_compress(&rgb)?;
@@ -347,8 +373,6 @@ pub fn transform_pdf(
                 let smask_id = next_obj_num;
                 next_obj_num += 1;
                 let img_id = next_obj_num;
-                next_obj_num += 1;
-                let draw_id = next_obj_num;
                 next_obj_num += 1;
 
                 let smask_obj = build_stream_object(
@@ -373,30 +397,39 @@ pub fn transform_pdf(
                     &rgb_z,
                 );
 
-                let x = stamp.rect.left;
+                let x = mb[0] + stamp.rect.left;
                 let w = (stamp.rect.right - stamp.rect.left).max(1.0);
                 let h = (stamp.rect.bottom - stamp.rect.top).max(1.0);
-                let y = (page_h - stamp.rect.bottom).max(0.0);
+                let y = (mb[3] - stamp.rect.bottom).max(mb[1]);
                 let seal_name = format!("CebSeal{}", idx);
-                let draw_ops = format!("q\n{w:.3} 0 0 {h:.3} {x:.3} {y:.3} cm\n/{seal_name} Do\nQ\n");
-                let draw_z = zlib_compress(draw_ops.as_bytes())?;
-                let draw_obj = build_stream_object(
-                    draw_id,
-                    &format!(
-                        "<< /Filter /FlateDecode /Length {} >>",
-                        draw_z.len()
-                    ),
-                    &draw_z,
-                );
+
+                stats.stamp_placements.push(StampPlacement {
+                    page: (page_idx + 1) as u32,
+                    signer: stamp.signer.clone(),
+                    bmp_width: stamp.width,
+                    bmp_height: stamp.height,
+                    rect_left: stamp.rect.left,
+                    rect_top: stamp.rect.top,
+                    rect_right: stamp.rect.right,
+                    rect_bottom: stamp.rect.bottom,
+                    media_box: mb,
+                    pdf_x: x,
+                    pdf_y: y,
+                    pdf_w: w,
+                    pdf_h: h,
+                });
 
                 objects.insert(smask_id, (0, smask_obj));
                 objects.insert(img_id, (0, img_obj));
-                objects.insert(draw_id, (0, draw_obj));
 
-                page_seals
-                    .entry(page_obj)
-                    .or_default()
-                    .push((seal_name, img_id, draw_id));
+                page_seals.entry(page_obj).or_default().push(PreparedSeal {
+                    name: seal_name,
+                    img_id,
+                    x,
+                    y,
+                    w,
+                    h,
+                });
                 stats.stamps_embedded += 1;
             }
 
@@ -407,19 +440,44 @@ pub fn transform_pdf(
 
                 if let Some(res_id) = res_ref {
                     if let Some((_, res_bytes)) = objects.get_mut(&res_id) {
-                        for (name, img_id, _) in &seals {
-                            *res_bytes = inject_xobject_into_resources(res_bytes, name, *img_id);
+                        for seal in &seals {
+                            *res_bytes =
+                                inject_xobject_into_resources(res_bytes, &seal.name, seal.img_id);
                         }
                     }
                 } else if let Some((_, page_bytes)) = objects.get_mut(&page_obj_id) {
-                    for (name, img_id, _) in &seals {
-                        *page_bytes = inject_xobject_into_resources(page_bytes, name, *img_id);
+                    for seal in &seals {
+                        *page_bytes =
+                            inject_xobject_into_resources(page_bytes, &seal.name, seal.img_id);
                     }
                 }
 
+                let prefix_q_id = next_obj_num;
+                next_obj_num += 1;
+                let suffix_draw_id = next_obj_num;
+                next_obj_num += 1;
+
+                let prefix_q_obj = build_stream_object(prefix_q_id, "<< /Length 2 >>", b"q\n");
+
+                let mut draw_ops = String::from("Q\n");
+                for seal in &seals {
+                    draw_ops.push_str(&format!(
+                        "q\n{:.3} 0 0 {:.3} {:.3} {:.3} cm\n/{} Do\nQ\n",
+                        seal.w, seal.h, seal.x, seal.y, seal.name
+                    ));
+                }
+                let draw_z = zlib_compress(draw_ops.as_bytes())?;
+                let suffix_draw_obj = build_stream_object(
+                    suffix_draw_id,
+                    &format!("<< /Filter /FlateDecode /Length {} >>", draw_z.len()),
+                    &draw_z,
+                );
+
+                objects.insert(prefix_q_id, (0, prefix_q_obj));
+                objects.insert(suffix_draw_id, (0, suffix_draw_obj));
+
                 if let Some((_, page_bytes)) = objects.get_mut(&page_obj_id) {
-                    let draw_ids: Vec<u32> = seals.iter().map(|(_, _, did)| *did).collect();
-                    *page_bytes = append_page_contents(page_bytes, &draw_ids);
+                    *page_bytes = wrap_page_contents(page_bytes, prefix_q_id, suffix_draw_id);
                 }
             }
         }
@@ -593,23 +651,17 @@ fn inject_xobject_into_resources(res_bytes: &[u8], name: &str, img_id: u32) -> V
     res_bytes.to_vec()
 }
 
-fn append_page_contents(page_bytes: &[u8], extra_ids: &[u32]) -> Vec<u8> {
-    if extra_ids.is_empty() {
-        return page_bytes.to_vec();
-    }
-    let extra_refs: String = extra_ids
-        .iter()
-        .map(|id| format!(" {id} 0 R"))
-        .collect();
-
+fn wrap_page_contents(page_bytes: &[u8], prefix_id: u32, suffix_id: u32) -> Vec<u8> {
     if let Some(val_pos) = find_key_value(page_bytes, b"/Contents") {
         if page_bytes[val_pos..].starts_with(b"[") {
             if let Some(rel_end) = page_bytes[val_pos..].iter().position(|&b| b == b']') {
-                let insert_at = val_pos + rel_end;
-                let mut out = Vec::with_capacity(page_bytes.len() + extra_refs.len());
-                out.extend_from_slice(&page_bytes[..insert_at]);
-                out.extend_from_slice(extra_refs.as_bytes());
-                out.extend_from_slice(&page_bytes[insert_at..]);
+                let inner = &page_bytes[val_pos + 1..val_pos + rel_end];
+                let mut out = Vec::with_capacity(page_bytes.len() + 32);
+                out.extend_from_slice(&page_bytes[..val_pos + 1]);
+                out.extend_from_slice(format!("{prefix_id} 0 R ").as_bytes());
+                out.extend_from_slice(inner);
+                out.extend_from_slice(format!(" {suffix_id} 0 R").as_bytes());
+                out.extend_from_slice(&page_bytes[val_pos + rel_end..]);
                 return out;
             }
         } else if let Some((orig_num, l1)) = parse_uint(&page_bytes[val_pos..]) {
@@ -624,7 +676,8 @@ fn append_page_contents(page_bytes: &[u8], extra_ids: &[u32]) -> Vec<u8> {
                 }
                 if p < page_bytes.len() && page_bytes[p] == b'R' {
                     let span_end = p + 1;
-                    let replacement = format!("[{orig_num} {orig_gen} R{extra_refs}]");
+                    let replacement =
+                        format!("[{prefix_id} 0 R {orig_num} {orig_gen} R {suffix_id} 0 R]");
                     let mut out = Vec::with_capacity(page_bytes.len() + replacement.len());
                     out.extend_from_slice(&page_bytes[..val_pos]);
                     out.extend_from_slice(replacement.as_bytes());
@@ -633,6 +686,16 @@ fn append_page_contents(page_bytes: &[u8], extra_ids: &[u32]) -> Vec<u8> {
                 }
             }
         }
+    }
+    // No existing /Contents: keep q/Q balanced by injecting both streams.
+    if let Some(pos) = find_subslice(page_bytes, b"<<") {
+        let insert_at = pos + 2;
+        let snippet = format!(" /Contents [{prefix_id} 0 R {suffix_id} 0 R]");
+        let mut out = Vec::with_capacity(page_bytes.len() + snippet.len());
+        out.extend_from_slice(&page_bytes[..insert_at]);
+        out.extend_from_slice(snippet.as_bytes());
+        out.extend_from_slice(&page_bytes[insert_at..]);
+        return out;
     }
     page_bytes.to_vec()
 }
@@ -756,6 +819,27 @@ pub(crate) fn extract_media_box(bytes: &[u8]) -> Option<[f64; 4]> {
     } else {
         None
     }
+}
+
+/// Resolve a page's `/MediaBox`, walking up the `/Parent` chain (up to 8 hops) when inherited.
+fn resolve_page_media_box(
+    objects: &BTreeMap<u32, (u16, Vec<u8>)>,
+    page_id: u32,
+) -> [f64; 4] {
+    let mut cur_id = Some(page_id);
+    for _ in 0..8 {
+        let Some(id) = cur_id else {
+            break;
+        };
+        let Some((_, bytes)) = objects.get(&id) else {
+            break;
+        };
+        if let Some(mb) = extract_media_box(bytes) {
+            return mb;
+        }
+        cur_id = extract_indirect_ref(bytes, b"/Parent");
+    }
+    [0.0, 0.0, 595.0, 842.0]
 }
 
 /// Helper used by `layout.rs` to parse a clean (already decrypted) PDF into an object map + ordered pages.
@@ -2106,4 +2190,99 @@ fn write_escaped_pdf_literal(out: &mut Vec<u8>, bytes: &[u8]) {
         }
     }
     out.push(b')');
+}
+
+#[cfg(test)]
+mod stamp_tests {
+    use super::*;
+    use crate::stamp::StampRect;
+
+    #[test]
+    fn stamp_injection_isolates_unclosed_ctm_and_inherits_mediabox() {
+        let mut pdf = Vec::new();
+        let mut offsets: Vec<(u32, usize)> = Vec::new();
+        pdf.extend_from_slice(b"%PDF-1.4\n");
+
+        let mut push_obj = |id: u32, body: &[u8]| {
+            offsets.push((id, pdf.len()));
+            pdf.extend_from_slice(format!("{id} 0 obj\n").as_bytes());
+            pdf.extend_from_slice(body);
+            pdf.extend_from_slice(b"\nendobj\n");
+        };
+
+        push_obj(1, b"<< /Type /Catalog /Pages 2 0 R >>");
+        push_obj(2, b"<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 595 842] >>");
+        push_obj(3, b"<< /Type /Page /Parent 2 0 R /Resources << >> /Contents 4 0 R >>");
+        let content = b"10 0 0 10 0 0 cm\n";
+        let stream_obj = format!(
+            "<< /Length {} >>\nstream\n{}\nendstream",
+            content.len(),
+            std::str::from_utf8(content).unwrap()
+        );
+        push_obj(4, stream_obj.as_bytes());
+
+        let xref_off = pdf.len();
+        pdf.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", offsets.len() + 1).as_bytes());
+        for (_, off) in &offsets {
+            pdf.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+        }
+        pdf.extend_from_slice(
+            format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref_off}\n%%EOF\n", offsets.len() + 1)
+                .as_bytes(),
+        );
+
+        let stamp = SealStamp {
+            page: 1,
+            rect: StampRect {
+                left: 100.0,
+                top: 200.0,
+                right: 219.0,
+                bottom: 319.0,
+            },
+            signer: Some("测试印章".to_string()),
+            seal_id: None,
+            width: 2,
+            height: 2,
+            rgba: vec![255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255],
+        };
+
+        let opts = PdfOptions {
+            normalize_fonts: false,
+            verify_streams: false,
+            embed_stamps: true,
+            embed_toc: false,
+            password: None,
+        };
+        let (out_pdf, stats) = transform_pdf(&pdf, None, &[stamp], &[], &opts).unwrap();
+        assert_eq!(stats.stamps_embedded, 1);
+        assert_eq!(stats.stamp_placements.len(), 1);
+        let pl = &stats.stamp_placements[0];
+        assert_eq!(pl.media_box, [0.0, 0.0, 595.0, 842.0]);
+        assert!((pl.pdf_x - 100.0).abs() < 0.01);
+        assert!((pl.pdf_y - (842.0 - 319.0)).abs() < 0.01);
+        assert!((pl.pdf_w - 119.0).abs() < 0.01);
+        assert!((pl.pdf_h - 119.0).abs() < 0.01);
+
+        let (objs, pages) = parse_decrypted_pdf_objects(&out_pdf).unwrap();
+        assert_eq!(pages.len(), 1);
+        let page_bytes = &objs[&pages[0]].1;
+        let cpos = find_key_value(page_bytes, b"/Contents").unwrap();
+        assert!(page_bytes[cpos..].starts_with(b"["));
+        let cend = page_bytes[cpos..].iter().position(|&b| b == b']').unwrap();
+        let cids = parse_indirect_ref_list(&page_bytes[cpos + 1..cpos + cend]);
+        assert_eq!(cids.len(), 3, "expected [prefix_q, orig, suffix_draw]");
+
+        let (_, prefix_raw) = extract_object_stream(&objs[&cids[0]].1, &objs).unwrap();
+        assert_eq!(prefix_raw, b"q\n");
+
+        let (suffix_dict, suffix_raw) = extract_object_stream(&objs[&cids[2]].1, &objs).unwrap();
+        assert!(find_subslice(suffix_dict, b"/FlateDecode").is_some());
+        let mut dec = ZlibDecoder::new(suffix_raw);
+        let mut suffix_txt = String::new();
+        dec.read_to_string(&mut suffix_txt).unwrap();
+        assert!(
+            suffix_txt.starts_with("Q\nq\n119.000 0 0 119.000 100.000 523.000 cm\n/CebSeal0 Do\nQ\n"),
+            "unexpected suffix draw ops: {suffix_txt:?}"
+        );
+    }
 }

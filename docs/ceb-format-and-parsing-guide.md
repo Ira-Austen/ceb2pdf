@@ -213,16 +213,23 @@ let k = s[s[x as usize].wrapping_add(v9) as usize];
 对应实现：[`crates/ceb2pdf-core/src/stamp.rs`](../crates/ceb2pdf-core/src/stamp.rs)。
 
 - 已知 `sub_id`：`ac a0 15 84 09 00 00 00`（若出现其他 `PluginData`，也尝试按签章头部特征校验解析）。
-- **头部布局**（最小 `0x4B` 字节）：
+- **分块帧布局**（多签章连续存放，每块头 `16` 字节 + `rec_len` 字节记录载荷）：
 
-| 偏移 | 长度 | 类型 | 说明 |
+| 偏移（相对块头） | 长度 | 类型 | 说明 |
 | --- | ---: | --- | --- |
 | `0x00` | 4 | `u32 LE` | 版本号（如 `2`） |
+| `0x04` | 4 | `u32 LE` | `block_id`（如 `0xf200`、`0xf201`） |
 | `0x08` | 4 | `u32 LE` | `stamp_count`（合法范围 `1..=64`） |
-| `0x16` | 4 | `u32 LE` | `page`（1-based 目标页码） |
-| `0x22` | 32 | `4 × f64 LE` | 签章放置矩形 `[left, top, right, bottom]`（左上原点 PDF pt 坐标） |
-| `0x42` | 4 | `u32 LE` | `tlv_count`（合法范围 `1..=128`） |
-| `0x46` | … | TLV 序列 | 每项：`tag: u8` + `len: u32 LE` + `val: [u8; len]` |
+| `0x0C` | 4 | `u32 LE` | `rec_len`（紧随其后的记录载荷长度） |
+
+- **单条签章记录布局**（偏移相对记录起始 `block + 0x10`，最小 `0x36` 字节）：
+
+| 偏移（相对记录） | 长度 | 类型 | 说明 |
+| --- | ---: | --- | --- |
+| `0x06` | 4 | `u32 LE` | `page`（1-based 目标页码） |
+| `0x12` | 32 | `4 × f64 LE` | 签章放置矩形 **`[left, right, top, bottom]`**（左上原点 PDF pt 坐标，注意顺序是先 `left/right` 再 `top/bottom`！） |
+| `0x32` | 4 | `u32 LE` | `tlv_count`（合法范围 `1..=128`） |
+| `0x36` | … | TLV 序列 | 每项：`tag: u8` + `len: u32 LE` + `val: [u8; len]` |
 
 - **已知 TLV Tag**：
   - `0x02`：BMP 印章图像二进制载荷

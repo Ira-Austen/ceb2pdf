@@ -79,6 +79,10 @@ struct Cli {
     /// Recurse into subdirectories when an input is a directory
     #[arg(short, long)]
     recursive: bool,
+
+    /// Print verbose diagnostic details (timing, MediaBox, seal placement coordinates) to stderr
+    #[arg(short, long)]
+    verbose: bool,
 }
 
 fn main() -> Result<()> {
@@ -121,8 +125,10 @@ fn main() -> Result<()> {
             Some(out) => Some(out),
             None => None,
         };
+        let started = std::time::Instant::now();
         match convert_file_with_options(input, out_override, &opts) {
             Ok(res) => {
+                let elapsed_ms = started.elapsed().as_millis();
                 ok_count += 1;
                 let outs: Vec<String> = res
                     .written_files
@@ -155,6 +161,40 @@ fn main() -> Result<()> {
                     res.stats.stream_count,
                     extra_str
                 );
+                if cli.verbose {
+                    eprintln!(
+                        "DEBUG: {} elapsed={}ms objects={} pages={} streams={} seals={} toc={}",
+                        input.display(),
+                        elapsed_ms,
+                        res.stats.object_count,
+                        res.stats.page_count,
+                        res.stats.stream_count,
+                        res.stats.stamps_embedded,
+                        res.stats.toc_entries_embedded
+                    );
+                    for (si, pl) in res.stats.stamp_placements.iter().enumerate() {
+                        eprintln!(
+                            "DEBUG:   seal[{}] page={} signer={} bmp={}x{} rect=({:.1}, {:.1})-({:.1}, {:.1}) mb=[{:.1}, {:.1}, {:.1}, {:.1}] pdf=(x={:.2}, y={:.2}, w={:.2}, h={:.2})",
+                            si,
+                            pl.page,
+                            pl.signer.as_deref().unwrap_or("Unknown"),
+                            pl.bmp_width,
+                            pl.bmp_height,
+                            pl.rect_left,
+                            pl.rect_top,
+                            pl.rect_right,
+                            pl.rect_bottom,
+                            pl.media_box[0],
+                            pl.media_box[1],
+                            pl.media_box[2],
+                            pl.media_box[3],
+                            pl.pdf_x,
+                            pl.pdf_y,
+                            pl.pdf_w,
+                            pl.pdf_h
+                        );
+                    }
+                }
                 for w in &res.warnings {
                     eprintln!("WARN: {}: {}", input.display(), w);
                 }
@@ -253,8 +293,10 @@ fn print_info(path: &Path) -> Result<()> {
     if !info.stamps.is_empty() {
         println!("Electronic Seals ({}):", info.stamps.len());
         for (i, st) in info.stamps.iter().enumerate() {
+            let w_pt = st.rect.right - st.rect.left;
+            let h_pt = st.rect.bottom - st.rect.top;
             println!(
-                "  [{}] page={} signer={} size={}x{} rect=({:.1}, {:.1}, {:.1}, {:.1})",
+                "  [{}] page={} signer={} bmp={}x{} rect=({:.1}, {:.1})-({:.1}, {:.1}) [{:.1}x{:.1} pt]",
                 i + 1,
                 st.page,
                 st.signer.as_deref().unwrap_or("Unknown"),
@@ -263,7 +305,9 @@ fn print_info(path: &Path) -> Result<()> {
                 st.rect.left,
                 st.rect.top,
                 st.rect.right,
-                st.rect.bottom
+                st.rect.bottom,
+                w_pt,
+                h_pt
             );
         }
     }

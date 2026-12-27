@@ -581,6 +581,7 @@ pub fn inspect_cebx(raw: &[u8]) -> Result<CebInfo> {
             flate_verified: 0,
             jpeg_verified: 0,
             stamps_embedded: 0,
+            stamp_placements: Vec::new(),
             toc_entries_embedded: doc.toc_entries.len(),
             fonts: fonts.into_iter().collect(),
         });
@@ -609,6 +610,7 @@ pub fn inspect_cebx(raw: &[u8]) -> Result<CebInfo> {
             flate_verified: 0,
             jpeg_verified: 0,
             stamps_embedded: 0,
+            stamp_placements: Vec::new(),
             toc_entries_embedded: 0,
             fonts: Vec::new(),
         });

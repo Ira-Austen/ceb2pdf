@@ -68,30 +68,81 @@ pub fn extract_stamps(ceb: &CebFile<'_>) -> Vec<SealStamp> {
     stamps
 }
 
-/// Parse Founder StampServer plugin section (Section 255):
-/// - `0x00..0x04`: version (`u32`, e.g. 2)
-/// - `0x08..0x0C`: stamp_count (`u32`)
-/// - `0x16..0x1A`: page_number (`u32`, 1-based)
-/// - `0x22..0x42`: placement rect `[left, top, right, bottom]` (`4 x f64 LE`)
-/// - `0x42..0x46`: tlv_count (`u32`)
-/// - `0x46..`: TLV entries (`tag: u8, len: u32 LE, val: [u8; len]`):
-///   - `0x02`: BMP image payload
-///   - `0x03`: primary UUID
-///   - `0x09`: signer name (GBK)
+/// Parse Founder StampServer plugin section (Section 255).
+///
+/// Each stamp is stored in a consecutive framed block:
+/// - `0x00..0x04`: version (`u32 LE`, e.g. 2)
+/// - `0x04..0x08`: block_id (`u32 LE`, e.g. 0xf200, 0xf201, ...)
+/// - `0x08..0x0C`: stamp_count (`u32 LE`, total seals in section)
+/// - `0x0C..0x10`: rec_len (`u32 LE`, length of the following record payload)
+/// - `0x10..0x10+rec_len`: single stamp record:
+///   - `0x06..0x0A`: page_number (`u32 LE`, 1-based)
+///   - `0x12..0x32`: placement rect **`[left, right, top, bottom]`** (`4 x f64 LE`, top-down PDF pt)
+///   - `0x32..0x36`: tlv_count (`u32 LE`)
+///   - `0x36..`: TLV entries (`tag: u8, len: u32 LE, val: [u8; len]`):
+///     - `0x02`: BMP image payload
+///     - `0x03`: primary UUID
+///     - `0x09`: signer name (GBK)
 fn parse_founder_stamp_section(data: &[u8]) -> Result<Vec<SealStamp>> {
     if data.len() < 0x4B {
         bail!("Plugin section too small for stamp header");
     }
-    let stamp_count = u32::from_le_bytes(data[0x08..0x0C].try_into().unwrap());
-    if stamp_count == 0 || stamp_count > 64 {
-        bail!("Unlikely stamp count {}", stamp_count);
+
+    let mut stamps = Vec::new();
+    let mut pos = 0usize;
+
+    while pos + 16 <= data.len() && stamps.len() < 64 {
+        let _version = u32::from_le_bytes(data[pos..pos + 4].try_into().unwrap());
+        let _block_id = u32::from_le_bytes(data[pos + 4..pos + 8].try_into().unwrap());
+        let stamp_count = u32::from_le_bytes(data[pos + 8..pos + 12].try_into().unwrap());
+        let rec_len = u32::from_le_bytes(data[pos + 12..pos + 16].try_into().unwrap()) as usize;
+
+        if stamp_count == 0 || stamp_count > 64 {
+            if pos == 0 {
+                bail!("Unlikely stamp count {}", stamp_count);
+            }
+            break;
+        }
+
+        let rec_start = pos + 16;
+        if rec_len >= 0x36 {
+            if let Some(rec_end) = rec_start.checked_add(rec_len) {
+                if rec_end <= data.len() {
+                    if let Ok(stamp) = parse_single_stamp_record(&data[rec_start..rec_end]) {
+                        stamps.push(stamp);
+                    } else if pos == 0 {
+                        bail!("Invalid stamp record in block 0");
+                    }
+                    pos = rec_end;
+                    continue;
+                }
+            }
+        }
+
+        // Legacy / unframed single-block fallback when `rec_len` does not match container bounds.
+        if pos == 0 && data.len() >= 0x4B {
+            let stamp = parse_single_stamp_record(&data[rec_start..])?;
+            stamps.push(stamp);
+        }
+        break;
     }
 
-    let page = u32::from_le_bytes(data[0x16..0x1A].try_into().unwrap()).max(1);
-    let left = f64::from_le_bytes(data[0x22..0x2A].try_into().unwrap());
-    let top = f64::from_le_bytes(data[0x2A..0x32].try_into().unwrap());
-    let right = f64::from_le_bytes(data[0x32..0x3A].try_into().unwrap());
-    let bottom = f64::from_le_bytes(data[0x3A..0x42].try_into().unwrap());
+    if stamps.is_empty() {
+        bail!("No valid electronic seals parsed from stamp section");
+    }
+    Ok(stamps)
+}
+
+fn parse_single_stamp_record(rec: &[u8]) -> Result<SealStamp> {
+    if rec.len() < 0x36 {
+        bail!("Stamp record too small ({} bytes)", rec.len());
+    }
+
+    let page = u32::from_le_bytes(rec[0x06..0x0A].try_into().unwrap()).max(1);
+    let left = f64::from_le_bytes(rec[0x12..0x1A].try_into().unwrap());
+    let right = f64::from_le_bytes(rec[0x1A..0x22].try_into().unwrap());
+    let top = f64::from_le_bytes(rec[0x22..0x2A].try_into().unwrap());
+    let bottom = f64::from_le_bytes(rec[0x2A..0x32].try_into().unwrap());
 
     if !left.is_finite()
         || !top.is_finite()
@@ -99,36 +150,46 @@ fn parse_founder_stamp_section(data: &[u8]) -> Result<Vec<SealStamp>> {
         || !bottom.is_finite()
         || right <= left
         || bottom <= top
+        || (right - left) > 5000.0
+        || (bottom - top) > 5000.0
+        || left < -500.0
+        || top < -500.0
         || right > 5000.0
         || bottom > 5000.0
     {
-        bail!("Invalid stamp placement rectangle");
+        bail!(
+            "Invalid stamp placement rectangle (left={}, right={}, top={}, bottom={})",
+            left,
+            right,
+            top,
+            bottom
+        );
     }
 
-    let tlv_count = u32::from_le_bytes(data[0x42..0x46].try_into().unwrap()) as usize;
+    let tlv_count = u32::from_le_bytes(rec[0x32..0x36].try_into().unwrap()) as usize;
     if tlv_count == 0 || tlv_count > 128 {
         bail!("Invalid stamp TLV count {}", tlv_count);
     }
 
-    let mut pos = 0x46usize;
+    let mut pos = 0x36usize;
     let mut img_bytes: Option<&[u8]> = None;
     let mut signer: Option<String> = None;
     let mut seal_id: Option<String> = None;
 
     for _ in 0..tlv_count {
-        if pos + 5 > data.len() {
+        if pos + 5 > rec.len() {
             break;
         }
-        let tag = data[pos];
-        let len = u32::from_le_bytes(data[pos + 1..pos + 5].try_into().unwrap()) as usize;
+        let tag = rec[pos];
+        let len = u32::from_le_bytes(rec[pos + 1..pos + 5].try_into().unwrap()) as usize;
         let val_start = pos + 5;
         let Some(val_end) = val_start.checked_add(len) else {
             break;
         };
-        if val_end > data.len() {
+        if val_end > rec.len() {
             break;
         }
-        let val = &data[val_start..val_end];
+        let val = &rec[val_start..val_end];
         match tag {
             0x02 => img_bytes = Some(val),
             0x03 => {
@@ -150,11 +211,11 @@ fn parse_founder_stamp_section(data: &[u8]) -> Result<Vec<SealStamp>> {
 
     let raw_img = match img_bytes {
         Some(b) => b,
-        None => bail!("No image payload (TLV 0x02) found in stamp section"),
+        None => bail!("No image payload (TLV 0x02) found in stamp record"),
     };
 
     let (width, height, rgba) = decode_bmp_to_rgba(raw_img)?;
-    Ok(vec![SealStamp {
+    Ok(SealStamp {
         page,
         rect: StampRect {
             left,
@@ -167,7 +228,7 @@ fn parse_founder_stamp_section(data: &[u8]) -> Result<Vec<SealStamp>> {
         width,
         height,
         rgba,
-    }])
+    })
 }
 
 /// Pure-Rust BMP decoder supporting uncompressed 1-bpp, 4-bpp, 8-bpp, 24-bpp, and 32-bpp BMPs.

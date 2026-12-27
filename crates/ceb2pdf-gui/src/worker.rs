@@ -81,11 +81,26 @@ impl BatchController {
     where
         F: Fn(WorkerEvent) + Send + Sync + 'static,
     {
+        let worker_count = threads.max(1).min(16);
+        if let Some(first) = jobs.first() {
+            log_info!(
+                "worker",
+                "batch start: jobs={} threads={} format={:?} stamps={} toc={} norm_fonts={} verify={} docx_breaks={} has_password={}",
+                jobs.len(),
+                worker_count,
+                first.options.format,
+                first.options.pdf.embed_stamps,
+                first.options.pdf.embed_toc,
+                first.options.pdf.normalize_fonts,
+                first.options.pdf.verify_streams,
+                first.options.docx.preserve_page_breaks,
+                first.options.pdf.password.is_some()
+            );
+        }
         let queue = Arc::new(Mutex::new(VecDeque::from(jobs)));
         let paused = Arc::clone(&self.paused);
         let cancelled = Arc::clone(&self.cancelled_ids);
         let callback = Arc::new(on_event);
-        let worker_count = threads.max(1).min(16);
 
         thread::spawn(move || {
             let mut handles = Vec::with_capacity(worker_count);
@@ -118,6 +133,7 @@ impl BatchController {
                             .map(|set| set.contains(&job.id))
                             .unwrap_or(false);
                         if is_cancelled {
+                            log_info!("worker", "job id={} cancelled before start", job.id);
                             cb(WorkerEvent::Cancelled { id: job.id });
                             continue;
                         }
@@ -142,12 +158,57 @@ impl BatchController {
                             .map(|set| set.contains(&job.id))
                             .unwrap_or(false);
                         if cancelled_after {
+                            log_info!("worker", "job id={} cancelled after run ({}ms)", job.id, elapsed_ms);
                             cb(WorkerEvent::Cancelled { id: job.id });
                             continue;
                         }
 
                         match res {
                             Ok(conv) => {
+                                let out_list: Vec<String> = conv
+                                    .written_files
+                                    .iter()
+                                    .map(|p| p.display().to_string())
+                                    .collect();
+                                log_info!(
+                                    "worker",
+                                    "job id={} OK in {}ms: input={} pages={} streams={} seals={} toc={} out=[{}]",
+                                    job.id,
+                                    elapsed_ms,
+                                    job.input_path.display(),
+                                    conv.stats.page_count,
+                                    conv.stats.stream_count,
+                                    conv.stats.stamps_embedded,
+                                    conv.stats.toc_entries_embedded,
+                                    out_list.join(", ")
+                                );
+                                for (si, pl) in conv.stats.stamp_placements.iter().enumerate() {
+                                    log_info!(
+                                        "worker",
+                                        "  seal[{}] id={} p.{} signer={:?} bmp={}x{} rect=({:.1},{:.1})-({:.1},{:.1}) mb=[{:.1},{:.1},{:.1},{:.1}] pdf=(x={:.2},y={:.2},w={:.2},h={:.2})",
+                                        si,
+                                        job.id,
+                                        pl.page,
+                                        pl.signer,
+                                        pl.bmp_width,
+                                        pl.bmp_height,
+                                        pl.rect_left,
+                                        pl.rect_top,
+                                        pl.rect_right,
+                                        pl.rect_bottom,
+                                        pl.media_box[0],
+                                        pl.media_box[1],
+                                        pl.media_box[2],
+                                        pl.media_box[3],
+                                        pl.pdf_x,
+                                        pl.pdf_y,
+                                        pl.pdf_w,
+                                        pl.pdf_h
+                                    );
+                                }
+                                for w in &conv.warnings {
+                                    log_warn!("worker", "job id={} warning: {}", job.id, w);
+                                }
                                 let mut notes = Vec::new();
                                 if conv.stats.stamps_embedded > 0 {
                                     notes.push(format!("已合成 {} 枚红章", conv.stats.stamps_embedded));
@@ -170,9 +231,18 @@ impl BatchController {
                                 });
                             }
                             Err(e) => {
+                                let msg = format!("{:#}", e);
+                                log_error!(
+                                    "worker",
+                                    "job id={} FAILED in {}ms: input={} error={}",
+                                    job.id,
+                                    elapsed_ms,
+                                    job.input_path.display(),
+                                    msg
+                                );
                                 cb(WorkerEvent::Failed {
                                     id: job.id,
-                                    error: format!("{:#}", e),
+                                    error: msg,
                                 });
                             }
                         }

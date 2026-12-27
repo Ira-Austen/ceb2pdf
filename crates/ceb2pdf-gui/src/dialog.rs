@@ -52,36 +52,49 @@ pub fn pick_folder(title: &str, parent_x11_id: Option<u32>) -> PickOutcome<PathB
 
 /// Open a generated file with the OS default application (PDF viewer / Word / WPS).
 pub fn open_file(path: &Path) {
+    log_debug!("dialog", "open_file: {}", path.display());
     #[cfg(target_os = "windows")]
     {
-        let _ = Command::new("explorer.exe").arg(path).spawn();
+        if let Err(e) = Command::new("explorer.exe").arg(path).spawn() {
+            log_warn!("dialog", "explorer.exe spawn failed: {}", e);
+        }
     }
 
     #[cfg(target_os = "macos")]
     {
-        let _ = Command::new("open").arg(path).spawn();
+        if let Err(e) = Command::new("open").arg(path).spawn() {
+            log_warn!("dialog", "open spawn failed: {}", e);
+        }
     }
 
     #[cfg(target_os = "linux")]
     {
-        let _ = Command::new("xdg-open").arg(path).spawn();
+        if let Err(e) = Command::new("xdg-open").arg(path).spawn() {
+            log_warn!("dialog", "xdg-open spawn failed: {}", e);
+        }
     }
 }
 
 /// Reveal and highlight a file in the native OS file manager
 /// (Windows Explorer, macOS Finder, UOS DDE File Manager, Kylin Peony, or xdg-open).
 pub fn reveal_in_file_manager(path: &Path) {
+    log_debug!("dialog", "reveal_in_file_manager: {}", path.display());
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt;
-        let _ = Command::new("explorer.exe")
+        if let Err(e) = Command::new("explorer.exe")
             .raw_arg(format!("/select,\"{}\"", path.display()))
-            .spawn();
+            .spawn()
+        {
+            log_warn!("dialog", "explorer.exe /select failed: {}", e);
+        }
     }
 
     #[cfg(target_os = "macos")]
     {
-        let _ = Command::new("open").arg("-R").arg(path).spawn();
+        if let Err(e) = Command::new("open").arg("-R").arg(path).spawn() {
+            log_warn!("dialog", "open -R failed: {}", e);
+        }
     }
 
     #[cfg(target_os = "linux")]
@@ -105,7 +118,9 @@ pub fn reveal_in_file_manager(path: &Path) {
             return;
         }
         if let Some(parent) = path.parent() {
-            let _ = Command::new("xdg-open").arg(parent).spawn();
+            if let Err(e) = Command::new("xdg-open").arg(parent).spawn() {
+                log_warn!("dialog", "xdg-open parent dir failed: {}", e);
+            }
         }
     }
 }
@@ -188,7 +203,8 @@ fn linux_pick_folder(title: &str, parent_x11_id: Option<u32>) -> PickOutcome<Pat
 
 #[cfg(target_os = "linux")]
 fn rfd_pick_files() -> PickOutcome<Vec<PathBuf>> {
-    match rfd::FileDialog::new()
+    let started = std::time::Instant::now();
+    let res = match rfd::FileDialog::new()
         .set_title("选择 CEB / CEBX 文件")
         .add_filter("方正 CEB / CEBX 文档", &["ceb", "CEB", "cebx", "CEBX"])
         .pick_files()
@@ -196,34 +212,98 @@ fn rfd_pick_files() -> PickOutcome<Vec<PathBuf>> {
         Some(files) if !files.is_empty() => PickOutcome::Selected(files),
         Some(_) => PickOutcome::Cancelled,
         None => PickOutcome::Cancelled,
-    }
+    };
+    let summary = match &res {
+        PickOutcome::Selected(v) => format!("Selected({})", v.len()),
+        PickOutcome::Cancelled => "Cancelled".to_string(),
+        PickOutcome::Unavailable => "Unavailable".to_string(),
+    };
+    log_info!(
+        "dialog",
+        "picker=rfd(files) elapsed={}ms outcome={}",
+        started.elapsed().as_millis(),
+        summary
+    );
+    res
 }
 
 #[cfg(target_os = "linux")]
 fn rfd_pick_folder(title: &str) -> PickOutcome<PathBuf> {
-    match rfd::FileDialog::new().set_title(title).pick_folder() {
+    let started = std::time::Instant::now();
+    let res = match rfd::FileDialog::new().set_title(title).pick_folder() {
         Some(dir) => PickOutcome::Selected(dir),
         None => PickOutcome::Cancelled,
-    }
+    };
+    let summary = match &res {
+        PickOutcome::Selected(_) => "Selected(1)",
+        PickOutcome::Cancelled => "Cancelled",
+        PickOutcome::Unavailable => "Unavailable",
+    };
+    log_info!(
+        "dialog",
+        "picker=rfd(folder) elapsed={}ms outcome={}",
+        started.elapsed().as_millis(),
+        summary
+    );
+    res
 }
 
 #[cfg(target_os = "linux")]
-fn run_picker_cmd(cmd: &mut Command) -> PickOutcome<String> {
-    let Ok(out) = cmd.output() else {
-        return PickOutcome::Unavailable;
+fn run_picker_cmd(backend: &str, cmd: &mut Command) -> PickOutcome<String> {
+    let started = std::time::Instant::now();
+    let out = match cmd.output() {
+        Ok(o) => o,
+        Err(e) => {
+            log_debug!("dialog", "picker={} unavailable ({})", backend, e);
+            return PickOutcome::Unavailable;
+        }
     };
+    let elapsed_ms = started.elapsed().as_millis();
+    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
     if out.status.success() {
         let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
         if stdout.trim().is_empty() {
+            log_info!(
+                "dialog",
+                "picker={} exit=0 elapsed={}ms outcome=Cancelled(empty)",
+                backend,
+                elapsed_ms
+            );
             return PickOutcome::Cancelled;
         }
+        let line_count = stdout.lines().filter(|s| !s.trim().is_empty()).count();
+        log_info!(
+            "dialog",
+            "picker={} exit=0 elapsed={}ms outcome=Selected({})",
+            backend,
+            elapsed_ms,
+            line_count
+        );
         return PickOutcome::Selected(stdout);
     }
     match out.status.code() {
         // Exit code 1 with empty stderr indicates a normal user cancellation.
-        Some(1) if out.stderr.trim_ascii().is_empty() => PickOutcome::Cancelled,
+        Some(1) if stderr.is_empty() => {
+            log_info!(
+                "dialog",
+                "picker={} exit=1 elapsed={}ms outcome=Cancelled",
+                backend,
+                elapsed_ms
+            );
+            PickOutcome::Cancelled
+        }
         // Any other status (e.g. 255 invalid option, missing DISPLAY, crash) means broken backend.
-        _ => PickOutcome::Unavailable,
+        code => {
+            log_warn!(
+                "dialog",
+                "picker={} exit={:?} elapsed={}ms outcome=Unavailable stderr={:?}",
+                backend,
+                code,
+                elapsed_ms,
+                stderr
+            );
+            PickOutcome::Unavailable
+        }
     }
 }
 
@@ -260,7 +340,7 @@ fn try_cli_pick_files(parent_x11_id: Option<u32>) -> PickOutcome<Vec<PathBuf>> {
         &dir,
         "*.ceb *.CEB *.cebx *.CEBX|方正 CEB / CEBX 文档\n*|所有文件",
     ]);
-    match run_picker_cmd(&mut kdialog) {
+    match run_picker_cmd("kdialog(files)", &mut kdialog) {
         PickOutcome::Selected(s) => return parse_lines(s),
         PickOutcome::Cancelled => return PickOutcome::Cancelled,
         PickOutcome::Unavailable => {}
@@ -277,7 +357,8 @@ fn try_cli_pick_files(parent_x11_id: Option<u32>) -> PickOutcome<Vec<PathBuf>> {
             "--file-filter=方正 CEB / CEBX 文档 (*.ceb, *.cebx) | *.ceb *.CEB *.cebx *.CEBX",
             "--file-filter=所有文件 | *",
         ]);
-        match run_picker_cmd(&mut cmd) {
+        let label = format!("{bin}(files)");
+        match run_picker_cmd(&label, &mut cmd) {
             PickOutcome::Selected(s) => return parse_lines(s),
             PickOutcome::Cancelled => return PickOutcome::Cancelled,
             PickOutcome::Unavailable => {}
@@ -294,7 +375,7 @@ fn try_cli_pick_files(parent_x11_id: Option<u32>) -> PickOutcome<Vec<PathBuf>> {
         "--file-filter=方正 CEB / CEBX 文档 | *.ceb *.CEB *.cebx *.CEBX",
         "--file-filter=所有文件 | *",
     ]);
-    match run_picker_cmd(&mut yad) {
+    match run_picker_cmd("yad(files)", &mut yad) {
         PickOutcome::Selected(s) => parse_lines(s),
         PickOutcome::Cancelled => PickOutcome::Cancelled,
         PickOutcome::Unavailable => PickOutcome::Unavailable,
@@ -311,7 +392,7 @@ fn try_cli_pick_folder(title: &str, parent_x11_id: Option<u32>) -> PickOutcome<P
         kdialog.args(["--attach", &xid.to_string()]);
     }
     kdialog.args(["--getexistingdirectory", &dir, "--title", title]);
-    match run_picker_cmd(&mut kdialog) {
+    match run_picker_cmd("kdialog(folder)", &mut kdialog) {
         PickOutcome::Selected(s) => {
             let p = s.trim();
             return if p.is_empty() {
@@ -332,7 +413,8 @@ fn try_cli_pick_folder(title: &str, parent_x11_id: Option<u32>) -> PickOutcome<P
             "--directory",
             &format!("--title={}", title),
         ]);
-        match run_picker_cmd(&mut cmd) {
+        let label = format!("{bin}(folder)");
+        match run_picker_cmd(&label, &mut cmd) {
             PickOutcome::Selected(s) => {
                 let p = s.trim();
                 return if p.is_empty() {
@@ -349,7 +431,7 @@ fn try_cli_pick_folder(title: &str, parent_x11_id: Option<u32>) -> PickOutcome<P
     // 3. yad
     let mut yad = Command::new("yad");
     yad.args(["--file", "--directory", &format!("--title={}", title)]);
-    match run_picker_cmd(&mut yad) {
+    match run_picker_cmd("yad(folder)", &mut yad) {
         PickOutcome::Selected(s) => {
             let p = s.trim();
             if p.is_empty() {

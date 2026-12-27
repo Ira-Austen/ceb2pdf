@@ -302,6 +302,10 @@ mod integration_tests {
         assert_eq!(info.stamps[0].page, 1);
         assert_eq!(info.stamps[0].signer.as_deref(), Some("周乃翔"));
         assert_eq!((info.stamps[0].width, info.stamps[0].height), (128, 128));
+        assert!((info.stamps[0].rect.left - 343.0).abs() < 0.01);
+        assert!((info.stamps[0].rect.top - 530.0).abs() < 0.01);
+        assert!((info.stamps[0].rect.right - 451.0).abs() < 0.01);
+        assert!((info.stamps[0].rect.bottom - 584.0).abs() < 0.01);
 
         let opts = PdfOptions {
             normalize_fonts: true,
@@ -315,6 +319,9 @@ mod integration_tests {
         assert_eq!(stats.flate_verified, 10);
         assert_eq!(stats.jpeg_verified, 1);
         assert_eq!(stats.stamps_embedded, 1);
+        assert_eq!(stats.stamp_placements.len(), 1);
+        assert!((stats.stamp_placements[0].pdf_w - 108.0).abs() < 0.01);
+        assert!((stats.stamp_placements[0].pdf_h - 54.0).abs() < 0.01);
         assert!(pdf_bytes.starts_with(b"%PDF-1.5\n"));
 
         // Verify DOCX generation
@@ -820,5 +827,49 @@ mod integration_tests {
             let (docx, _) = convert_to_docx_bytes(&raw, &opts, &DocxOptions::default()).unwrap();
             assert!(docx.starts_with(b"PK\x03\x04"));
         }
+    }
+
+    #[test]
+    fn sample_edu_canteen_multi_stamps() {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("data")
+            .join("03_edu_canteen.ceb");
+        if !path.exists() {
+            return;
+        }
+        let raw = fs::read(&path).unwrap();
+        let info = inspect_bytes(&raw).unwrap();
+        assert_eq!(info.stamps.len(), 2, "expected both seals in Section 255");
+
+        assert_eq!(info.stamps[0].page, 2);
+        assert_eq!(info.stamps[0].signer.as_deref(), Some("丽水市教育局"));
+        assert!((info.stamps[0].rect.left - 116.0).abs() < 0.01);
+        assert!((info.stamps[0].rect.top - 248.0).abs() < 0.01);
+        assert!((info.stamps[0].rect.right - 235.0).abs() < 0.01);
+        assert!((info.stamps[0].rect.bottom - 367.0).abs() < 0.01);
+
+        assert_eq!(info.stamps[1].page, 2);
+        assert_eq!(info.stamps[1].signer.as_deref(), Some("丽水市市场监督管理局"));
+        assert!((info.stamps[1].rect.left - 337.0).abs() < 0.01);
+        assert!((info.stamps[1].rect.top - 263.0).abs() < 0.01);
+        assert!((info.stamps[1].rect.right - 456.0).abs() < 0.01);
+        assert!((info.stamps[1].rect.bottom - 382.0).abs() < 0.01);
+
+        let opts = PdfOptions {
+            normalize_fonts: true,
+            verify_streams: true,
+            embed_stamps: true,
+            embed_toc: true,
+            password: None,
+        };
+        let (_pdf, stats, _stamps) = convert_to_pdf_bytes(&raw, &opts).unwrap();
+        assert_eq!(stats.stamps_embedded, 2);
+        assert_eq!(stats.stamp_placements.len(), 2);
+        assert!((stats.stamp_placements[0].pdf_w - 119.0).abs() < 0.01);
+        assert!((stats.stamp_placements[0].pdf_h - 119.0).abs() < 0.01);
+        assert!((stats.stamp_placements[1].pdf_w - 119.0).abs() < 0.01);
+        assert!((stats.stamp_placements[1].pdf_h - 119.0).abs() < 0.01);
     }
 }

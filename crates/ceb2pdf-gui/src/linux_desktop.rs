@@ -72,11 +72,19 @@ pub fn configure_unix_backend_env(force_wayland: bool) -> bool {
                 std::env::set_var("WINIT_UNIX_BACKEND", "wayland");
             }
         }
+        log_info!("linux_desktop", "unix backend forced to wayland via --wayland");
         return true;
     }
 
     if let Ok(existing) = std::env::var("WINIT_UNIX_BACKEND") {
-        return existing.trim().eq_ignore_ascii_case("wayland");
+        let is_wl = existing.trim().eq_ignore_ascii_case("wayland");
+        log_info!(
+            "linux_desktop",
+            "honoring existing WINIT_UNIX_BACKEND={} (is_wayland={})",
+            existing,
+            is_wl
+        );
+        return is_wl;
     }
 
     let has_display = std::env::var_os("DISPLAY")
@@ -87,12 +95,22 @@ pub fn configure_unix_backend_env(force_wayland: bool) -> bool {
         unsafe {
             std::env::set_var("WINIT_UNIX_BACKEND", "x11");
         }
+        log_info!(
+            "linux_desktop",
+            "DISPLAY present -> defaulting WINIT_UNIX_BACKEND=x11 for XDND/icons/titlebar"
+        );
         return false;
     }
 
-    std::env::var_os("WAYLAND_DISPLAY")
+    let wl = std::env::var_os("WAYLAND_DISPLAY")
         .map(|v| !v.is_empty())
-        .unwrap_or(false)
+        .unwrap_or(false);
+    log_info!(
+        "linux_desktop",
+        "no DISPLAY present -> falling back to wayland={}",
+        wl
+    );
+    wl
 }
 
 /// Best-effort system dark-mode detection across UKUI, GNOME/GTK, and KDE/KWin.
@@ -101,9 +119,11 @@ pub fn detect_system_dark() -> bool {
     if let Some(out) = run_gsettings(&["get", "org.ukui.style", "style-name"]) {
         let lower = out.to_ascii_lowercase();
         if lower.contains("dark") || lower.contains("black") {
+            log_info!("linux_desktop", "detect_system_dark: org.ukui.style={} -> dark", out);
             return true;
         }
         if lower.contains("light") || lower.contains("white") || lower.contains("default") {
+            log_info!("linux_desktop", "detect_system_dark: org.ukui.style={} -> light", out);
             return false;
         }
     }
@@ -111,9 +131,11 @@ pub fn detect_system_dark() -> bool {
     if let Some(out) = run_gsettings(&["get", "org.gnome.desktop.interface", "color-scheme"]) {
         let lower = out.to_ascii_lowercase();
         if lower.contains("prefer-dark") {
+            log_info!("linux_desktop", "detect_system_dark: color-scheme={} -> dark", out);
             return true;
         }
         if lower.contains("prefer-light") || lower.contains("default") {
+            log_info!("linux_desktop", "detect_system_dark: color-scheme={} -> light", out);
             return false;
         }
     }
@@ -121,6 +143,7 @@ pub fn detect_system_dark() -> bool {
     if let Some(out) = run_gsettings(&["get", "org.gnome.desktop.interface", "gtk-theme"]) {
         let lower = out.to_ascii_lowercase();
         if lower.contains("dark") {
+            log_info!("linux_desktop", "detect_system_dark: gtk-theme={} -> dark", out);
             return true;
         }
     }
@@ -131,12 +154,14 @@ pub fn detect_system_dark() -> bool {
             for line in text.lines() {
                 if let Some(val) = line.trim().strip_prefix("ColorScheme=") {
                     if val.to_ascii_lowercase().contains("dark") {
+                        log_info!("linux_desktop", "detect_system_dark: kdeglobals ColorScheme={} -> dark", val);
                         return true;
                     }
                 }
             }
         }
     }
+    log_info!("linux_desktop", "detect_system_dark: no dark theme detected -> light");
     false
 }
 
@@ -164,12 +189,23 @@ fn xdg_data_home() -> Option<PathBuf> {
 
 fn write_if_changed(path: &Path, data: &[u8]) {
     if let Some(parent) = path.parent() {
-        let _ = fs::create_dir_all(parent);
+        if let Err(e) = fs::create_dir_all(parent) {
+            log_warn!(
+                "linux_desktop",
+                "create_dir_all({}) failed: {}",
+                parent.display(),
+                e
+            );
+            return;
+        }
     }
     if fs::read(path).ok().as_deref() == Some(data) {
         return;
     }
-    let _ = fs::write(path, data);
+    match fs::write(path, data) {
+        Ok(()) => log_debug!("linux_desktop", "wrote {} ({} bytes)", path.display(), data.len()),
+        Err(e) => log_warn!("linux_desktop", "write({}) failed: {}", path.display(), e),
+    }
 }
 
 fn exec_command_for_desktop() -> String {
@@ -321,11 +357,19 @@ inactiveForeground=110,110,115
     write_if_changed(&dark_path, DARK_COLORS.as_bytes());
     write_if_changed(&light_path, LIGHT_COLORS.as_bytes());
 
-    DesktopAssets {
+    let assets = DesktopAssets {
         desktop_file: desktop_path.exists().then_some(desktop_path),
         dark_colors_file: dark_path.exists().then_some(dark_path),
         light_colors_file: light_path.exists().then_some(light_path),
-    }
+    };
+    log_info!(
+        "linux_desktop",
+        "desktop assets ready: desktop={:?} dark_colors={:?} light_colors={:?}",
+        assets.desktop_file,
+        assets.dark_colors_file,
+        assets.light_colors_file
+    );
+    assets
 }
 
 /// Extract the underlying X11 window ID when running on X11/XWayland. Returns `None` on Wayland.
@@ -349,9 +393,24 @@ fn cached_net_wm_icon() -> &'static [u32] {
 
 /// Write multi-size `_NET_WM_ICON` and (when `full`) ICCCM/EWMH taskbar identity properties.
 pub fn apply_x11_window_properties(win_id: u32, assets: &DesktopAssets, full: bool) {
-    let Ok((conn, screen_num)) = x11rb::connect(None) else {
-        return;
+    let (conn, screen_num) = match x11rb::connect(None) {
+        Ok(c) => c,
+        Err(e) => {
+            log_warn!(
+                "linux_desktop",
+                "x11rb::connect failed for apply_x11_window_properties(0x{:x}): {}",
+                win_id,
+                e
+            );
+            return;
+        }
     };
+    log_debug!(
+        "linux_desktop",
+        "apply_x11_window_properties win_id=0x{:x} full={}",
+        win_id,
+        full
+    );
 
     if let Some(net_wm_icon) = intern(&conn, b"_NET_WM_ICON") {
         let _ = conn.change_property32(
@@ -438,15 +497,25 @@ pub fn apply_x11_window_properties(win_id: u32, assets: &DesktopAssets, full: bo
 /// Apply dark/light titlebar hints for both GTK-based WMs (`_GTK_THEME_VARIANT`)
 /// and KDE/KWin/UKUI-KWin (`_KDE_NET_WM_COLOR_SCHEME`).
 pub fn apply_x11_titlebar_theme(win_id: u32, mode: i32, is_dark: bool, assets: &DesktopAssets) {
-    let Ok((conn, _)) = x11rb::connect(None) else {
-        return;
+    let (conn, _) = match x11rb::connect(None) {
+        Ok(c) => c,
+        Err(e) => {
+            log_warn!(
+                "linux_desktop",
+                "x11rb::connect failed for apply_x11_titlebar_theme(0x{:x}): {}",
+                win_id,
+                e
+            );
+            return;
+        }
     };
 
+    let variant = if is_dark { b"dark".as_slice() } else { b"light".as_slice() };
     if let (Some(utf8), Some(gtk_var)) = (intern(&conn, b"UTF8_STRING"), intern(&conn, b"_GTK_THEME_VARIANT")) {
-        let variant = if is_dark { b"dark".as_slice() } else { b"light".as_slice() };
         let _ = conn.change_property8(PropMode::REPLACE, win_id, gtk_var, utf8, variant);
     }
 
+    let mut applied_scheme = "<deleted>";
     if let Some(kde_scheme) = intern(&conn, b"_KDE_NET_WM_COLOR_SCHEME") {
         let target_file = match mode {
             1 => assets.light_colors_file.as_deref(),
@@ -454,6 +523,7 @@ pub fn apply_x11_titlebar_theme(win_id: u32, mode: i32, is_dark: bool, assets: &
             _ => None, // Follow System: let KWin track the desktop theme natively
         };
         if let Some(path) = target_file {
+            applied_scheme = path.to_str().unwrap_or("<non-utf8>");
             let _ = conn.change_property8(
                 PropMode::REPLACE,
                 win_id,
@@ -465,6 +535,15 @@ pub fn apply_x11_titlebar_theme(win_id: u32, mode: i32, is_dark: bool, assets: &
             let _ = conn.delete_property(win_id, kde_scheme);
         }
     }
+
+    log_debug!(
+        "linux_desktop",
+        "apply_x11_titlebar_theme win_id=0x{:x} mode={} _GTK_THEME_VARIANT={} _KDE_NET_WM_COLOR_SCHEME={}",
+        win_id,
+        mode,
+        if is_dark { "dark" } else { "light" },
+        applied_scheme
+    );
 
     let _ = conn.sync();
 }

@@ -2245,6 +2245,7 @@ pub(crate) fn build_pdf_from_cebx(doc: &CebxLoadedDoc, opts: &PdfOptions) -> Res
         flate_verified,
         jpeg_verified,
         stamps_embedded: 0,
+        stamp_placements: Vec::new(),
         toc_entries_embedded: toc_embedded,
         fonts: font_display_names,
     };

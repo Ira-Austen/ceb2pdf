@@ -33,11 +33,11 @@ impl Default for AppConfig {
     }
 }
 
-pub fn config_path() -> Option<PathBuf> {
+pub fn portable_dir() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
     let mut dir = exe.parent()?.to_path_buf();
 
-    // On macOS, keep ceb2pdf.ini beside ceb2pdf.app rather than inside the signed bundle.
+    // On macOS, keep ceb2pdf.ini / logs beside ceb2pdf.app rather than inside the signed bundle.
     if cfg!(target_os = "macos")
         && dir.file_name().and_then(|n| n.to_str()) == Some("MacOS")
     {
@@ -58,7 +58,20 @@ pub fn config_path() -> Option<PathBuf> {
         }
     }
 
-    Some(dir.join("ceb2pdf.ini"))
+    // On Linux portable archives (<pkg>/bin/ceb2pdf + <pkg>/run.sh), place config & logs at <pkg>/.
+    if cfg!(target_os = "linux") && dir.file_name().and_then(|n| n.to_str()) == Some("bin") {
+        if let Some(pkg_root) = dir.parent() {
+            if pkg_root.join("run.sh").exists() {
+                dir = pkg_root.to_path_buf();
+            }
+        }
+    }
+
+    Some(dir)
+}
+
+pub fn config_path() -> Option<PathBuf> {
+    portable_dir().map(|d| d.join("ceb2pdf.ini"))
 }
 
 impl AppConfig {

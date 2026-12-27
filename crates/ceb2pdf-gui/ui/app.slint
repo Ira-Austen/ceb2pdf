@@ -82,6 +82,7 @@ export component AppWindow inherits Window {
     in property <string> platform-info: "Rust + Slint Native";
     in property <string> renderer-info: "GPU / Software 自适应";
     in property <string> config-path-info: "";
+    in property <string> log-path-info: "";
 
     // Queue State
     in property <[TaskItem]> visible-tasks: [];
@@ -128,6 +129,8 @@ export component AppWindow inherits Window {
     callback set-theme-mode(int);
     callback set-worker-threads(int);
     callback settings-changed();
+    callback open-log-file();
+    callback reveal-log-file();
 
     HorizontalLayout {
         spacing: 0px;
@@ -1702,8 +1705,42 @@ export component AppWindow inherits Window {
                                 color: Theme.text-secondary;
                                 wrap: word-wrap;
                             }
+                            if root.log-path-info != "" : HorizontalLayout {
+                                spacing: 8px;
+                                alignment: space-between;
+                                Text {
+                                    text: "诊断日志：" + root.log-path-info;
+                                    font-size: 12px;
+                                    color: Theme.text-secondary;
+                                    wrap: word-wrap;
+                                    vertical-alignment: center;
+                                    horizontal-stretch: 1;
+                                }
+                                HorizontalLayout {
+                                    spacing: 6px;
+                                    alignment: end;
+                                    VerticalLayout {
+                                        alignment: center;
+                                        SoftButton {
+                                            label: "打开日志";
+                                            height: 26px;
+                                            min-width: 72px;
+                                            clicked => { root.open-log-file(); }
+                                        }
+                                    }
+                                    VerticalLayout {
+                                        alignment: center;
+                                        SoftButton {
+                                            label: "所在目录";
+                                            height: 26px;
+                                            min-width: 72px;
+                                            clicked => { root.reveal-log-file(); }
+                                        }
+                                    }
+                                }
+                            }
                             Text {
-                                text: "Linux（含 UOS 20 / 银河麒麟 V10 SP1 及各类国产显卡）与 Windows 默认均直接使用纯 CPU 软件渲染（零 OpenGL/GPU 驱动依赖）；如需尝鲜 GPU 渲染可传 --gpu-render。";
+                                text: "Linux（含 UOS 20 / 银河麒麟 V10 SP1 及各类国产显卡）与 Windows 默认均直接使用纯 CPU 软件渲染（零 OpenGL/GPU 驱动依赖）；如需尝鲜 GPU 渲染可传 --gpu-render，排查问题可传 --debug 或设置环境变量 CEB2PDF_LOG=debug。";
                                 font-size: 11px;
                                 color: Theme.text-muted;
                                 wrap: word-wrap;

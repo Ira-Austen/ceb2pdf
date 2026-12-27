@@ -1,5 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+#[macro_use]
+mod logger;
 mod config;
 mod dialog;
 mod icon;
@@ -111,6 +113,17 @@ fn apply_theme(
     if x11_win_id != 0 {
         linux_desktop::apply_x11_titlebar_theme(x11_win_id, mode, is_dark, linux_assets);
     }
+    #[cfg(target_os = "linux")]
+    log_debug!(
+        "theme",
+        "apply_theme mode={} system_dark={} is_dark={} x11_win_id=0x{:x}",
+        mode,
+        system_dark,
+        is_dark,
+        x11_win_id
+    );
+    #[cfg(not(target_os = "linux"))]
+    log_debug!("theme", "apply_theme mode={} system_dark={} is_dark={}", mode, system_dark, is_dark);
 }
 
 fn platform_ui_font() -> &'static str {
@@ -134,21 +147,107 @@ fn main() -> Result<()> {
     let mut force_software = false;
     let mut force_gpu = false;
     let mut force_wayland = false;
+    let mut cli_verbose = false;
 
-    for arg in args {
+    for arg in &args {
         if arg == "--software-render" {
             force_software = true;
         } else if arg == "--gpu-render" {
             force_gpu = true;
         } else if arg == "--wayland" {
             force_wayland = true;
+        } else if arg == "--debug" || arg == "--verbose" || arg == "-v" {
+            cli_verbose = true;
         } else {
-            let p = PathBuf::from(&arg);
+            let p = PathBuf::from(arg);
             if p.exists() {
                 initial_files.push(p);
             }
         }
     }
+
+    let log_path = logger::init(cli_verbose);
+    logger::install_panic_hook();
+
+    if let Err(err) = run_app(
+        initial_files,
+        force_software,
+        force_gpu,
+        force_wayland,
+        log_path,
+    ) {
+        logger::record_fatal_error("main", &err);
+        return Err(err);
+    }
+    Ok(())
+}
+
+fn log_startup_env(
+    force_software: bool,
+    force_gpu: bool,
+    force_wayland: bool,
+    initial_file_count: usize,
+    log_path: Option<&Path>,
+    cfg_path: Option<&Path>,
+) {
+    let exe = std::env::current_exe()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|_| "<unknown>".to_string());
+    let cwd = std::env::current_dir()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|_| "<unknown>".to_string());
+    log_info!(
+        "startup",
+        "ceb2pdf v{} ({}/{}) exe={} cwd={} flags=[software={}, gpu={}, wayland={}, verbose={}] initial_files={}",
+        env!("CARGO_PKG_VERSION"),
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        exe,
+        cwd,
+        force_software,
+        force_gpu,
+        force_wayland,
+        logger::is_verbose(),
+        initial_file_count
+    );
+    log_info!(
+        "startup",
+        "paths: log={} config={}",
+        log_path
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "<unavailable>".to_string()),
+        cfg_path
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "<unavailable>".to_string())
+    );
+    #[cfg(target_os = "linux")]
+    {
+        let vars = [
+            "XDG_SESSION_TYPE",
+            "XDG_CURRENT_DESKTOP",
+            "XDG_SESSION_DESKTOP",
+            "DESKTOP_SESSION",
+            "DISPLAY",
+            "WAYLAND_DISPLAY",
+            "SLINT_BACKEND",
+            "WINIT_UNIX_BACKEND",
+            "LANG",
+        ];
+        let summary: Vec<String> = vars
+            .iter()
+            .map(|k| format!("{}={}", k, std::env::var(k).unwrap_or_default()))
+            .collect();
+        log_info!("startup", "linux env: {}", summary.join(" "));
+    }
+}
+
+fn run_app(
+    initial_files: Vec<PathBuf>,
+    force_software: bool,
+    force_gpu: bool,
+    force_wayland: bool,
+    log_path: Option<PathBuf>,
+) -> Result<()> {
 
     // On Windows and Linux (especially domestic UOS 20 / Kylin V10 SP1 GPUs), Slint's
     // Software renderer yields crisper CJK text and eliminates OpenGL driver quirks.
@@ -234,6 +333,21 @@ fn main() -> Result<()> {
             .unwrap_or_else(|| "当前目录不可写（未启用持久化）".to_string())
             .into(),
     );
+    ui.set_log_path_info(
+        log_path
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_default()
+            .into(),
+    );
+    log_startup_env(
+        force_software,
+        force_gpu,
+        force_wayland,
+        initial_files.len(),
+        log_path.as_deref(),
+        cfg_path.as_deref(),
+    );
     ui.set_app_version(format!("v{}", env!("CARGO_PKG_VERSION")).into());
     ui.set_platform_info(
         format!(
@@ -281,6 +395,7 @@ fn main() -> Result<()> {
             }
 
             let mut added: Vec<(i32, PathBuf)> = Vec::new();
+            let mut skipped = 0usize;
             {
                 let mut st = state.lock().unwrap();
                 for path in expanded {
@@ -291,9 +406,11 @@ fn main() -> Result<()> {
                             e.eq_ignore_ascii_case("ceb") || e.eq_ignore_ascii_case("cebx")
                         })
                     {
+                        skipped += 1;
                         continue;
                     }
                     if st.tasks.iter().any(|t| t.path == path) {
+                        skipped += 1;
                         continue;
                     }
                     let id = st.next_id;
@@ -323,6 +440,12 @@ fn main() -> Result<()> {
                     added.push((id, path));
                 }
             }
+            log_info!(
+                "queue",
+                "enqueue_paths: added={} skipped={}",
+                added.len(),
+                skipped
+            );
 
             if let Some(ui) = ui_weak.upgrade() {
                 sync_ui(&ui, &state.lock().unwrap());
@@ -333,7 +456,72 @@ fn main() -> Result<()> {
                 let st_bg = Arc::clone(&state);
                 let weak_bg = ui_weak.clone();
                 thread::spawn(move || {
-                    let inspected = fs::read(&path).ok().and_then(|b| inspect_bytes(&b).ok());
+                    let inspected = match fs::read(&path) {
+                        Ok(b) => match inspect_bytes(&b) {
+                            Ok(info) => {
+                                let pages = info.pdf.as_ref().map(|p| p.page_count).unwrap_or(0);
+                                let filter = info
+                                    .pdf
+                                    .as_ref()
+                                    .and_then(|p| p.encrypt_filter.as_deref())
+                                    .unwrap_or("None");
+                                log_info!(
+                                    "inspect",
+                                    "id={} file={} format={:?} v{}.{:02} pages={} filter={} stamps={} toc={}",
+                                    id,
+                                    path.display(),
+                                    info.format,
+                                    info.version_major,
+                                    info.version_minor,
+                                    pages,
+                                    filter,
+                                    info.stamps.len(),
+                                    info.toc_entries.len()
+                                );
+                                for (si, s) in info.stamps.iter().enumerate() {
+                                    let w = s.rect.right - s.rect.left;
+                                    let h = s.rect.bottom - s.rect.top;
+                                    log_debug!(
+                                        "inspect",
+                                        "  seal[{}] id={} page={} signer={:?} bmp={}x{} rect=({:.1}, {:.1})-({:.1}, {:.1}) size={:.1}x{:.1}pt",
+                                        si,
+                                        id,
+                                        s.page,
+                                        s.signer,
+                                        s.width,
+                                        s.height,
+                                        s.rect.left,
+                                        s.rect.top,
+                                        s.rect.right,
+                                        s.rect.bottom,
+                                        w,
+                                        h
+                                    );
+                                }
+                                Some(info)
+                            }
+                            Err(e) => {
+                                log_warn!(
+                                    "inspect",
+                                    "id={} file={} inspect failed: {:#}",
+                                    id,
+                                    path.display(),
+                                    e
+                                );
+                                None
+                            }
+                        },
+                        Err(e) => {
+                            log_warn!(
+                                "inspect",
+                                "id={} file={} read failed: {}",
+                                id,
+                                path.display(),
+                                e
+                            );
+                            None
+                        }
+                    };
                     let _ = slint::invoke_from_event_loop(move || {
                         let mut st = st_bg.lock().unwrap();
                         if let Some(task) = st.tasks.iter_mut().find(|t| t.id == id) {
@@ -362,17 +550,20 @@ fn main() -> Result<()> {
         );
         ui.window().on_winit_window_event(move |_win, event| {
             match event {
-                WindowEvent::HoveredFile(_) => {
+                WindowEvent::HoveredFile(path) => {
+                    log_debug!("dnd", "HoveredFile: {}", path.display());
                     if let Some(ui) = ui_weak.upgrade() {
                         ui.set_is_dragging_file(true);
                     }
                 }
                 WindowEvent::HoveredFileCancelled => {
+                    log_debug!("dnd", "HoveredFileCancelled");
                     if let Some(ui) = ui_weak.upgrade() {
                         ui.set_is_dragging_file(false);
                     }
                 }
                 WindowEvent::DroppedFile(path) => {
+                    log_info!("dnd", "DroppedFile: {}", path.display());
                     if let Some(ui) = ui_weak.upgrade() {
                         ui.set_is_dragging_file(false);
                         ui.set_active_tab(0);
@@ -381,6 +572,7 @@ fn main() -> Result<()> {
                 }
                 WindowEvent::ThemeChanged(winit_theme) => {
                     let is_dark = matches!(winit_theme, WinitTheme::Dark);
+                    log_info!("theme", "OS ThemeChanged: {:?}", winit_theme);
                     let mode = {
                         let mut st = state_ev.lock().unwrap();
                         st.system_dark = is_dark;
@@ -745,6 +937,18 @@ fn main() -> Result<()> {
             }
         });
     }
+    ui.on_open_log_file(|| {
+        if let Some(path) = logger::log_file_path() {
+            log_info!("ui", "opening log file: {}", path.display());
+            dialog::open_file(&path);
+        }
+    });
+    ui.on_reveal_log_file(|| {
+        if let Some(path) = logger::log_file_path() {
+            log_info!("ui", "revealing log file: {}", path.display());
+            dialog::reveal_in_file_manager(&path);
+        }
+    });
 
     // Pause / Resume batch
     {
@@ -793,9 +997,19 @@ fn main() -> Result<()> {
             if let Ok(win) = ui.window().winit_window().await {
                 #[cfg(target_os = "linux")]
                 let is_dark = match win.theme() {
-                    Some(WinitTheme::Dark) => true,
-                    Some(WinitTheme::Light) => false,
-                    None => linux_desktop::detect_system_dark(),
+                    Some(WinitTheme::Dark) => {
+                        log_info!("window", "initial winit theme: Dark");
+                        true
+                    }
+                    Some(WinitTheme::Light) => {
+                        log_info!("window", "initial winit theme: Light");
+                        false
+                    }
+                    None => {
+                        let d = linux_desktop::detect_system_dark();
+                        log_info!("window", "initial winit theme: None -> fallback detect_system_dark={}", d);
+                        d
+                    }
                 };
                 #[cfg(not(target_os = "linux"))]
                 let is_dark = matches!(win.theme(), Some(WinitTheme::Dark));
@@ -804,6 +1018,7 @@ fn main() -> Result<()> {
                 let xid = {
                     let id = linux_desktop::x11_window_id(&win).unwrap_or(0);
                     x11_init.store(id, Ordering::Relaxed);
+                    log_info!("window", "underlying x11_window_id=0x{:x}", id);
                     if id != 0 {
                         linux_desktop::apply_x11_window_properties(id, &assets_init, true);
                     }
@@ -1183,13 +1398,23 @@ fn sync_ui(ui: &AppWindow, st: &AppState) {
             if let Some(stamp) = info.stamps.first() {
                 ui.set_detail_has_stamp(true);
                 ui.set_detail_stamp_image(stamp_to_slint_image(stamp));
+                let count_suffix = if info.stamps.len() > 1 {
+                    format!("（共 {} 枚）", info.stamps.len())
+                } else {
+                    String::new()
+                };
+                let w_pt = (stamp.rect.right - stamp.rect.left).max(0.0);
+                let h_pt = (stamp.rect.bottom - stamp.rect.top).max(0.0);
                 ui.set_detail_stamp_meta(
                     format!(
-                        "签章人：{} · 第 {} 页 · 原始尺寸 {}×{} · 坐标 ({:.0}, {:.0})–({:.0}, {:.0})",
+                        "签章人：{}{} · 第 {} 页 · 位图 {}×{} · 物理尺寸 {:.0}×{:.0} pt · 坐标 ({:.0}, {:.0})–({:.0}, {:.0})",
                         stamp.signer.as_deref().unwrap_or("未标注"),
+                        count_suffix,
                         stamp.page,
                         stamp.width,
                         stamp.height,
+                        w_pt,
+                        h_pt,
                         stamp.rect.left,
                         stamp.rect.top,
                         stamp.rect.right,
