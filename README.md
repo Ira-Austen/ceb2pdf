@@ -26,6 +26,7 @@
 
 - [CEB 文件逆向分析与解析实战指南](docs/ceb-format-and-parsing-guide.md)：涵盖 Apabi Reader 逆向定位、容器二进制结构、双层解密算法（变体 RC4 + 3DES/IDEA/RC5 × OFB/CFB/CBC-CTS）、电子签章/目录书签解析、字体与转曲踩坑及通用 DOCX 布局重建经验。
 - [CEBX 文件逆向分析与解析实战指南](docs/cebx-format-and-parsing-guide.md)：涵盖 `XEKrnl.dll` 逆向分析、`@XDA` / ZIP 物理容器与多级过滤器链、`@CEBX` `.bsg` Schema 与 `??SXC` 二进制 XML、`!IFC`/`!EFC` 资源簇、`<LocalSecurity>` 口令保护解密（v1.0/v1.1/v1.2+ 与分段密钥）及 PDF 1.5 重建经验。
+- [国产 Linux 桌面（银河麒麟 / 统信 UOS）适配实战经验指南](docs/domestic-linux-adaptation-guide.md)：涵盖 `winit 0.30` X11/XWayland 拖拽修复、任务栏/窗口图标、运行时 `dlopen` GTK3 与 6 级文件选择器回退、`ukui-kwin` 暗色一体式标题栏与 Slint `no-frame` 双标题栏修复、切回窗口主题热同步、诊断日志与 `GLIBC <= 2.28` 便携打包经验。
 
 ## 工作空间结构
 
