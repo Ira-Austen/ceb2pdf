@@ -2,6 +2,13 @@
 
 本项目的所有重要变更都将记录在此文件中。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 
+## [v0.3.4] - 2026-12-27
+
+### 🐛 修复
+- **Linux 文件选择器取消后连环弹窗修复**：`run_picker_cmd` 新增 `strict_exit_codes` 参数与无害 GTK/GLib/Qt/Fontconfig 警告识别（`is_benign_gui_stderr`）。自带严格退出码契约的 `gtk3-dlopen` / `python3` 助手只要退出码为 `1` 即视为用户取消（忽略无害 `stderr` 警告）；外部 CLI 选择器（`kdialog` / `zenity` / `qarma` / `yad`）在退出码为 `1` 且 `stderr` 为空、耗时 `>= 250ms` 或均为无害警告时也直接终止回退，不再连续弹出多个文件选择器。
+
+---
+
 ## [v0.3.3] - 2026-12-27
 
 ### 🐛 修复
