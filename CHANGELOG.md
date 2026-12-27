@@ -2,6 +2,13 @@
 
 本项目的所有重要变更都将记录在此文件中。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 
+## [v0.3.6] - 2026-12-27
+
+### 🐛 修复
+- **银河麒麟 / UOS 双标题栏修复**：在 `AppWindow` 上显式绑定 `no-frame: root.use-custom-titlebar;`，防止 Slint `update_window_properties` 以 `!window_item.no_frame()` 覆盖 `with_decorations(false)` 而重复显示系统原生标题栏。
+
+---
+
 ## [v0.3.5] - 2026-12-27
 
 ### 🐛 修复
