@@ -2,6 +2,17 @@
 
 本项目的所有重要变更都将记录在此文件中。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 
+## [v0.3.2] - 2026-12-27
+
+### 🐛 修复
+- **银河麒麟 V10 SP1 / 统信 UOS 桌面兼容性修复**：补齐多尺寸任务栏/标题栏应用图标与 `.desktop` 绝对 PNG 路径（绕过运行中 `ukui-panel` 缓存）；在存在 `DISPLAY` 时默认启用 X11/XWayland 以恢复 `winit` 文件拖拽与 `_NET_WM_ICON`；修复 `zenity` 3.32 因 `--no-markup` 导致文件/文件夹选择按钮无反应的问题，优先调用 `kdialog` / `zenity`；补齐 KWin `_KDE_NET_WM_COLOR_SCHEME` 与 `_GTK_THEME_VARIANT` 实现暗色模式标题栏同步变暗。
+- **电子签章异常偏大与多章遗漏修复**：修正 Section 255 签章矩形字段顺序为 `[left, right, top, bottom]`，按 `[version, block_id, stamp_count, rec_len]` 帧循环解析全部签章；PDF 叠加签章前以 `q ... Q` 包裹原页面 `/Contents` 隔离残余 CTM/裁剪状态，并沿 `/Parent` 链路继承 `/MediaBox`（兼容非零原点）。同步更新 CEB 解析指南 §5.1。
+
+### ✨ 增强
+- **跨平台诊断日志与崩溃捕获**：新增纯 Rust 便携日志（`ceb2pdf.log`，2 MiB 自动轮转，Linux 便携包与 `run.sh` 同级）与 panic/致命错误记录（`ceb2pdf-last-error.log`），绝不记录口令明文；记录桌面环境、X11 属性、主题切换、文件选择器退出码/`stderr` 及签章绘制坐标。GUI 支持 `--debug` / `CEB2PDF_LOG=debug` 并在「性能设置」页提供「打开日志」「所在目录」按钮；CLI 新增 `-v / --verbose` 输出耗时与签章坐标详情，`--info` 展示签章物理尺寸。
+
+---
+
 ## [v0.3.1] - 2026-12-26
 
 ### 🖥️ 桌面主程序（`ceb2pdf`）
