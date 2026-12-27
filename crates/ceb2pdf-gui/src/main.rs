@@ -1393,10 +1393,6 @@ fn run_app(
                 return;
             };
             if let Ok(win) = ui.window().winit_window().await {
-                #[cfg(not(target_os = "linux"))]
-                if use_custom_titlebar {
-                    win.set_decorations(false);
-                }
                 ui.set_is_maximized(win.is_maximized());
                 #[cfg(target_os = "linux")]
                 let is_dark = match win.theme() {

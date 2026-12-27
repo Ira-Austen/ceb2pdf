@@ -48,6 +48,7 @@ export struct FileBrowserEntry {
 
 export component AppWindow inherits Window {
     title: "ceb2pdf";
+    no-frame: root.use-custom-titlebar;
     icon: root.window-icon;
     default-font-family: root.ui-font-family;
     preferred-width: 1040px;
