@@ -18,13 +18,25 @@ use crate::pdf_crypto::{
 use crate::stamp::SealStamp;
 use crate::toc::{TocNode, build_pdf_outlines};
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct PdfOptions {
     pub normalize_fonts: bool,
     pub verify_streams: bool,
     pub embed_stamps: bool,
     pub embed_toc: bool,
     pub password: Option<String>,
+}
+
+impl std::fmt::Debug for PdfOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PdfOptions")
+            .field("normalize_fonts", &self.normalize_fonts)
+            .field("verify_streams", &self.verify_streams)
+            .field("embed_stamps", &self.embed_stamps)
+            .field("embed_toc", &self.embed_toc)
+            .field("password", &self.password.as_ref().map(|_| "[REDACTED]"))
+            .finish()
+    }
 }
 
 impl Default for PdfOptions {
@@ -218,9 +230,11 @@ pub fn transform_pdf(
             if let Some(ref enc_dict) = enc_dict_bytes {
                 verify_security_ceb_password(enc_dict, opts.password.as_deref())?;
             } else if opts.password.as_deref().is_none_or(str::is_empty) {
-                bail!(
+                return Err(crate::PasswordError::Required(
                     "该 CEB 文件受口令保护（SECURITY_CEB），请通过 -p/--password 或界面口令框提供打开口令"
-                );
+                        .to_string(),
+                )
+                .into());
             }
             ActiveDecrypt::Founder(cipher.unwrap())
         }
@@ -1953,9 +1967,11 @@ fn verify_security_ceb_password(enc_dict: &[u8], password: Option<&str>) -> Resu
     }
 
     let Some(pwd) = password.filter(|s| !s.is_empty()) else {
-        bail!(
+        return Err(crate::PasswordError::Required(
             "该 CEB 文件受口令保护（SECURITY_CEB），请通过 -p/--password 或界面口令框提供打开口令"
-        );
+                .to_string(),
+        )
+        .into());
     };
 
     let mut cands = vec![pwd.as_bytes().to_vec()];
@@ -1974,7 +1990,10 @@ fn verify_security_ceb_password(enc_dict: &[u8], password: Option<&str>) -> Resu
         }
     }
 
-    bail!("口令错误：无法解锁该 SECURITY_CEB 文档")
+    Err(crate::PasswordError::Incorrect(
+        "口令错误：无法解锁该 SECURITY_CEB 文档".to_string(),
+    )
+    .into())
 }
 
 fn trim_trailing_nul(bytes: &[u8]) -> Vec<u8> {

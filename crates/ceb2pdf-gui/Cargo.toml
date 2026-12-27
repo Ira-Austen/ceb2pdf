@@ -12,7 +12,13 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow.workspace = true
+arboard = { version = "3", default-features = false }
 ceb2pdf-core = { path = "../ceb2pdf-core" }
+# Pure-Rust PDF rasterizer (default features include embed-fonts and embed-cmaps).
+hayro = "0.10"
+# System font enumeration & fallback for non-embedded CJK PDF fonts.
+# Linux overlays `fontconfig-dlopen` below so no compile-time fontconfig-dev is needed.
+fontique = { version = "0.12", default-features = false, features = ["system"] }
 # Pure-Rust Slint stack (Winit + FemtoVG GPU + Software CPU fallback + winit-030 file drag-drop hook).
 # Excludes Skia C++ & Qt for fast compile times and rock-solid UOS 20 / Kylin V10 SP1 compatibility.
 slint = { version = "1", default-features = false, features = [
@@ -27,16 +33,35 @@ slint = { version = "1", default-features = false, features = [
 # with automatic runtime fallback to kdialog / zenity in dialog.rs.
 rfd = "0.15"
 
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_Pipes",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
+] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", default-features = false, features = ["NSApplication", "NSResponder"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["alloc", "NSArray", "NSObject", "NSString", "NSURL"] }
+
+[target.'cfg(unix)'.dependencies]
+# Used for `libc::geteuid()` in single_instance.rs and dlopen in Linux GTK helper.
+libc = "0.2"
+
 [target.'cfg(target_os = "linux")'.dependencies]
 # Enable runtime dlopen for libfontconfig.so.1 inside Slint's fontique dependency so
 # Linux x86_64/aarch64 builds (including cargo-zigbuild glibc 2.28) need no fontconfig-dev sysroot.
-fontique = { version = "0.12", default-features = false, features = ["fontconfig-dlopen"] }
+fontique = { version = "0.12", default-features = false, features = ["system", "fontconfig-dlopen"] }
 # Pure-Rust X11 bindings (zero libxcb/libX11 link deps) for Kylin/UOS taskbar icons,
 # WM_CLASS/WM_HINTS, and KWin/GTK dark titlebar hints.
 raw-window-handle = "0.6"
 x11rb = { version = "0.13", default-features = false }
-# Runtime dlopen("libgtk-3.so.0") for zero-link-dependency native file chooser helper.
-libc = "0.2"
 
 [build-dependencies]
 slint-build = "1"

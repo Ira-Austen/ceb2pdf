@@ -1049,9 +1049,16 @@ impl StandardSecurityHandler {
         }
 
         if password.map_or(true, str::is_empty) {
-            bail!("该文档受 PDF 标准口令保护（Standard），请通过 -p/--password 或界面口令框提供打开口令");
+            return Err(crate::PasswordError::Required(
+                "该文档受 PDF 标准口令保护（Standard），请通过 -p/--password 或界面口令框提供打开口令"
+                    .to_string(),
+            )
+            .into());
         }
-        bail!("口令错误：无法解锁该 PDF 标准加密文档")
+        Err(crate::PasswordError::Incorrect(
+            "口令错误：无法解锁该 PDF 标准加密文档".to_string(),
+        )
+        .into())
     }
 
     fn object_key(&self, obj_num: u32, gen_num: u16, is_aes: bool) -> Vec<u8> {

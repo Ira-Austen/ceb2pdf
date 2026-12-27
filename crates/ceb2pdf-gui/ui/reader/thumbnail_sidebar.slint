@@ -1,0 +1,154 @@
+import { Theme } from "../theme.slint";
+import { InteractiveVScrollbar } from "../components/scrollbar.slint";
+import { ReaderThumbItem } from "types.slint";
+
+export component ThumbnailSidebarPane inherits Rectangle {
+    in property <[ReaderThumbItem]> thumbs: [];
+    in property <int> doc-status: 1;
+    in property <int> current-page: 1;
+    in property <int> active-tab-id: -1;
+    in property <int> eye-care-mode: 0;
+    callback goto-page(int);
+
+    private property <bool> pending-sync: true;
+    private property <int> thumb-count: root.thumbs.length;
+    private property <length> item-stride: 234px;
+    private property <length> item-height: 224px;
+    private property <length> total-content-height: root.thumbs.length > 0 ? root.thumbs.length * root.item-stride - 2px : 0px;
+    private property <length> active-item-top: max(0, root.current-page - 1) * root.item-stride;
+    private property <length> active-item-bottom: root.active-item-top + root.item-height;
+    private property <length> max-scroll-y: max(0px, root.total-content-height - thumb-flick.height);
+    private property <color> placeholder-ink: root.eye-care-mode == 2
+        ? #9AA1B2
+        : (root.eye-care-mode == 1 ? #6B6252 : #59606E);
+
+    clip: true;
+
+    function sync-thumb-in-view() {
+        if (root.thumbs.length <= 0 || root.current-page < 1) {
+            return;
+        }
+        if (thumb-flick.height <= 0px) {
+            root.pending-sync = true;
+            return;
+        }
+        root.pending-sync = false;
+        if (root.active-item-top < -thumb-flick.content-y) {
+            thumb-flick.content-y = -clamp(root.active-item-top - 8px, 0px, root.max-scroll-y);
+        } else if (root.active-item-bottom > -thumb-flick.content-y + thumb-flick.height) {
+            thumb-flick.content-y = -clamp(root.active-item-bottom - thumb-flick.height + 8px, 0px, root.max-scroll-y);
+        }
+    }
+
+    changed current-page => {
+        root.sync-thumb-in-view();
+    }
+
+    changed active-tab-id => {
+        thumb-flick.content-y = 0px;
+        root.pending-sync = true;
+        root.sync-thumb-in-view();
+    }
+
+    changed thumb-count => {
+        if (root.pending-sync && root.thumb-count > 0) {
+            root.sync-thumb-in-view();
+        }
+    }
+
+    if root.doc-status != 1 : VerticalLayout {
+        width: 100%;
+        height: 100%;
+        alignment: center;
+        padding: 12px;
+        Text {
+            text: root.doc-status == 0 ? "正在加载缩略图..." : "文档解锁或加载后显示缩略图";
+            font-size: 11px;
+            color: Theme.text-muted;
+            horizontal-alignment: center;
+            wrap: word-wrap;
+        }
+    }
+
+    thumb-flick := Flickable {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        height: parent.height;
+        visible: root.doc-status == 1;
+        content-width: self.width;
+        content-height: root.total-content-height;
+
+        changed height => {
+            if (root.pending-sync && self.height > 0px) {
+                root.sync-thumb-in-view();
+            }
+        }
+
+        thumb-col := VerticalLayout {
+            width: parent.width;
+            padding-right: 10px;
+            spacing: 10px;
+            alignment: start;
+
+            for th in root.thumbs : VerticalLayout {
+                height: root.item-height;
+                spacing: 4px;
+
+                HorizontalLayout {
+                    alignment: center;
+                    Rectangle {
+                        width: 152px;
+                        height: 204px;
+                        border-radius: 5px;
+                        background: root.eye-care-mode == 1 ? #F9F3E3 : (root.eye-care-mode == 2 ? #1E2026 : #FFFFFF);
+                        border-width: th.page-number == root.current-page ? 2px : 1px;
+                        border-color: th.page-number == root.current-page ? Theme.accent : Theme.card-border;
+                        clip: true;
+
+                        if th.has-image : Image {
+                            x: 2px;
+                            y: 2px;
+                            width: parent.width - 4px;
+                            height: parent.height - 4px;
+                            source: th.thumb-image;
+                            image-fit: contain;
+                        }
+
+                        if !th.has-image : Text {
+                            text: th.page-number + "";
+                            font-size: 16px;
+                            color: root.placeholder-ink;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+
+                        TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => { root.goto-page(th.page-number); }
+                        }
+                    }
+                }
+
+                Text {
+                    height: 16px;
+                    text: "第 " + th.page-number + " 页";
+                    font-size: 11px;
+                    font-weight: th.page-number == root.current-page ? 600 : 400;
+                    color: th.page-number == root.current-page ? Theme.accent : Theme.text-secondary;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+            }
+        }
+    }
+
+    if root.doc-status == 1 && thumb-flick.content-height > thumb-flick.height : InteractiveVScrollbar {
+        x: parent.width - self.width;
+        y: 0px;
+        height: parent.height;
+        content-height: thumb-flick.content-height;
+        viewport-height: thumb-flick.height;
+        content-y <=> thumb-flick.content-y;
+    }
+}

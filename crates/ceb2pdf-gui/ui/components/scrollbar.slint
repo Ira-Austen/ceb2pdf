@@ -1,0 +1,153 @@
+import { Theme } from "../theme.slint";
+
+// Interactive overlay vertical scrollbar supporting click-to-jump and drag scrubbing.
+// Uses a contrasting hairline border so the pill stays visible on white, sepia, and dark paper.
+export component InteractiveVScrollbar inherits Rectangle {
+    in property <length> content-height: 1px;
+    in property <length> viewport-height: 1px;
+    in-out property <length> content-y: 0px;
+
+    private property <bool> dragging: false;
+    private property <length> grab-offset: 0px;
+    private property <length> max-scroll: max(0px, root.content-height - root.viewport-height);
+    private property <length> track-h: max(1px, root.height - 8px);
+    private property <length> thumb-h: clamp(
+        root.track-h * (root.viewport-height / max(1px, root.content-height)),
+        32px,
+        root.track-h
+    );
+    private property <length> travel: max(1px, root.track-h - root.thumb-h);
+    private property <float> scroll-ratio: root.max-scroll > 0px
+        ? clamp(-root.content-y / root.max-scroll, 0.0, 1.0)
+        : 0.0;
+    private property <length> thumb-y: 4px + root.scroll-ratio * root.travel;
+
+    width: 14px;
+    background: (ta.has-hover || root.dragging)
+        ? (Theme.dark-mode ? #00000038 : #00000010)
+        : transparent;
+
+    Rectangle {
+        x: parent.width - self.width - 3px;
+        y: root.thumb-y;
+        width: (ta.has-hover || root.dragging) ? 8px : 6px;
+        height: root.thumb-h;
+        border-radius: self.width / 2;
+        background: root.dragging
+            ? #525B6B
+            : (ta.has-hover ? #667085 : #7D8799B8);
+        border-width: 1px;
+        border-color: #FFFFFF88;
+
+        animate width { duration: 100ms; }
+        animate background { duration: 100ms; }
+    }
+
+    ta := TouchArea {
+        mouse-cursor: pointer;
+
+        pointer-event(ev) => {
+            if (ev.kind == PointerEventKind.cancel) {
+                root.dragging = false;
+                return;
+            }
+            if (ev.button == PointerEventButton.left) {
+                if (ev.kind == PointerEventKind.down) {
+                    if (self.mouse-y >= root.thumb-y && self.mouse-y <= root.thumb-y + root.thumb-h) {
+                        root.grab-offset = self.mouse-y - root.thumb-y;
+                    } else {
+                        // Click on track jumps thumb toward pointer and anchors grab-offset accurately.
+                        let ratio = clamp((self.mouse-y - root.thumb-h / 2 - 4px) / root.travel, 0.0, 1.0);
+                        root.content-y = -ratio * root.max-scroll;
+                        root.grab-offset = clamp(self.mouse-y - root.thumb-y, 0px, root.thumb-h);
+                    }
+                    root.dragging = true;
+                } else if (ev.kind == PointerEventKind.up) {
+                    root.dragging = false;
+                }
+            }
+        }
+
+        moved => {
+            if (root.dragging && self.pressed) {
+                let ratio = clamp((self.mouse-y - root.grab-offset - 4px) / root.travel, 0.0, 1.0);
+                root.content-y = -ratio * root.max-scroll;
+            }
+        }
+    }
+}
+
+// Interactive overlay horizontal scrollbar supporting click-to-jump and drag scrubbing.
+export component InteractiveHScrollbar inherits Rectangle {
+    in property <length> content-width: 1px;
+    in property <length> viewport-width: 1px;
+    in-out property <length> content-x: 0px;
+
+    private property <bool> dragging: false;
+    private property <length> grab-offset: 0px;
+    private property <length> max-scroll: max(0px, root.content-width - root.viewport-width);
+    private property <length> track-w: max(1px, root.width - 8px);
+    private property <length> thumb-w: clamp(
+        root.track-w * (root.viewport-width / max(1px, root.content-width)),
+        32px,
+        root.track-w
+    );
+    private property <length> travel: max(1px, root.track-w - root.thumb-w);
+    private property <float> scroll-ratio: root.max-scroll > 0px
+        ? clamp(-root.content-x / root.max-scroll, 0.0, 1.0)
+        : 0.0;
+    private property <length> thumb-x: 4px + root.scroll-ratio * root.travel;
+
+    height: 14px;
+    background: (ta.has-hover || root.dragging)
+        ? (Theme.dark-mode ? #00000038 : #00000010)
+        : transparent;
+
+    Rectangle {
+        x: root.thumb-x;
+        y: parent.height - self.height - 3px;
+        width: root.thumb-w;
+        height: (ta.has-hover || root.dragging) ? 8px : 6px;
+        border-radius: self.height / 2;
+        background: root.dragging
+            ? #525B6B
+            : (ta.has-hover ? #667085 : #7D8799B8);
+        border-width: 1px;
+        border-color: #FFFFFF88;
+
+        animate height { duration: 100ms; }
+        animate background { duration: 100ms; }
+    }
+
+    ta := TouchArea {
+        mouse-cursor: pointer;
+
+        pointer-event(ev) => {
+            if (ev.kind == PointerEventKind.cancel) {
+                root.dragging = false;
+                return;
+            }
+            if (ev.button == PointerEventButton.left) {
+                if (ev.kind == PointerEventKind.down) {
+                    if (self.mouse-x >= root.thumb-x && self.mouse-x <= root.thumb-x + root.thumb-w) {
+                        root.grab-offset = self.mouse-x - root.thumb-x;
+                    } else {
+                        let ratio = clamp((self.mouse-x - root.thumb-w / 2 - 4px) / root.travel, 0.0, 1.0);
+                        root.content-x = -ratio * root.max-scroll;
+                        root.grab-offset = clamp(self.mouse-x - root.thumb-x, 0px, root.thumb-w);
+                    }
+                    root.dragging = true;
+                } else if (ev.kind == PointerEventKind.up) {
+                    root.dragging = false;
+                }
+            }
+        }
+
+        moved => {
+            if (root.dragging && self.pressed) {
+                let ratio = clamp((self.mouse-x - root.grab-offset - 4px) / root.travel, 0.0, 1.0);
+                root.content-x = -ratio * root.max-scroll;
+            }
+        }
+    }
+}

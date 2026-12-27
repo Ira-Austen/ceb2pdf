@@ -25,6 +25,24 @@ use crate::pdf::{PdfOptions, PdfStats, inspect_pdf, transform_pdf};
 use crate::stamp::{SealStamp, extract_stamps};
 use crate::toc::{TocEntry, TocNode, build_toc_tree, parse_toc_section};
 
+/// Typed password error allowing callers to distinguish missing/incorrect passwords
+/// from unsupported encryption schemes or corrupted streams without string matching.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PasswordError {
+    Required(String),
+    Incorrect(String),
+}
+
+impl std::fmt::Display for PasswordError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            PasswordError::Required(msg) | PasswordError::Incorrect(msg) => f.write_str(msg),
+        }
+    }
+}
+
+impl std::error::Error for PasswordError {}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OutputFormat {
     Pdf,
@@ -234,6 +252,18 @@ pub fn convert_file_with_options(
                 fs::create_dir_all(parent)
                     .with_context(|| format!("Failed to create directory {}", parent.display()))?;
             }
+        }
+        let tmp_name = match path.file_name().and_then(|n| n.to_str()) {
+            Some(name) => format!("{}.ceb2pdf.tmp.{}", name, std::process::id()),
+            None => format!("output.ceb2pdf.tmp.{}", std::process::id()),
+        };
+        let tmp_path = path.with_file_name(tmp_name);
+        if fs::write(&tmp_path, data).is_ok() {
+            if fs::rename(&tmp_path, &path).is_ok() {
+                list.push(path);
+                return Ok(());
+            }
+            let _ = fs::remove_file(&tmp_path);
         }
         fs::write(&path, data).with_context(|| format!("Failed to write {}", path.display()))?;
         list.push(path);

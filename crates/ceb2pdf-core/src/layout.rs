@@ -238,6 +238,61 @@ pub struct DocumentLayout {
     pub pages: Vec<PageLayout>,
 }
 
+impl DocumentLayout {
+    /// Extract plain UTF-8 text from a single page (0-based index) in reading order.
+    /// Returns an empty string when `page_index_0based` is out of bounds or contains no text.
+    pub fn page_plain_text(&self, page_index_0based: usize) -> String {
+        let Some(page) = self.pages.get(page_index_0based) else {
+            return String::new();
+        };
+
+        let mut lines: Vec<String> = Vec::new();
+        let push_para = |dst: &mut Vec<String>, para: &ParagraphBlock| {
+            let text: String = para.runs.iter().map(|r| r.text.as_str()).collect();
+            let trimmed = text.trim();
+            if !trimmed.is_empty() {
+                dst.push(trimmed.replace('\t', "    "));
+            }
+        };
+
+        for elem in &page.elements {
+            match elem {
+                PageElement::Paragraph(para) => push_para(&mut lines, para),
+                PageElement::Table(tbl) => {
+                    for row in &tbl.rows {
+                        let mut cell_texts: Vec<String> = Vec::with_capacity(row.cells.len());
+                        for cell in &row.cells {
+                            let mut parts = Vec::new();
+                            for para in &cell.paragraphs {
+                                push_para(&mut parts, para);
+                            }
+                            cell_texts.push(parts.join(" "));
+                        }
+                        let row_line = cell_texts.join("\t");
+                        if !row_line.trim().is_empty() {
+                            lines.push(row_line);
+                        }
+                    }
+                }
+                PageElement::BottomRuledBox(box_blk) => {
+                    for row_paras in &box_blk.rows {
+                        let mut parts = Vec::new();
+                        for para in row_paras {
+                            push_para(&mut parts, para);
+                        }
+                        if !parts.is_empty() {
+                            lines.push(parts.join("    "));
+                        }
+                    }
+                }
+                PageElement::Image(_) | PageElement::HorizontalRule(_) => {}
+            }
+        }
+
+        lines.join("\n")
+    }
+}
+
 #[derive(Debug, Clone)]
 struct FooterHit {
     page_number: usize,
@@ -381,6 +436,22 @@ pub fn extract_document_layout(
     decrypted_pdf: &[u8],
     stamps: &[SealStamp],
     include_stamps: bool,
+) -> Result<DocumentLayout> {
+    extract_document_layout_impl(decrypted_pdf, stamps, include_stamps, true)
+}
+
+/// Extract plain UTF-8 text from a single page without cross-page paragraph merging
+/// so copied text matches what is visually displayed on that page.
+pub fn extract_page_plain_text(decrypted_pdf: &[u8], page_index_0based: usize) -> Result<String> {
+    let layout = extract_document_layout_impl(decrypted_pdf, &[], false, false)?;
+    Ok(layout.page_plain_text(page_index_0based))
+}
+
+fn extract_document_layout_impl(
+    decrypted_pdf: &[u8],
+    stamps: &[SealStamp],
+    include_stamps: bool,
+    merge_cross_page_paragraphs: bool,
 ) -> Result<DocumentLayout> {
     let (objects, page_ids) = parse_decrypted_pdf_objects(decrypted_pdf)?;
 
@@ -660,6 +731,7 @@ pub fn extract_document_layout(
     }
 
     // Merge paragraphs split mid-sentence across continuous flowing page boundaries.
+    if merge_cross_page_paragraphs {
     for i in 0..page_count.saturating_sub(1) {
         if pages[i].explicit_break_after {
             continue;
@@ -700,6 +772,7 @@ pub fn extract_document_layout(
                 }
             }
         }
+    }
     }
 
     // Purely geometric detection of a trailing rule-bounded block flush to the bottom page margin.
@@ -3878,5 +3951,145 @@ BT /F1 12 Tf 1 0 0 1 180 680 Tm [(3.0)-11000(1.0)] TJ ET";
         assert_eq!(layout.diagnostics.content_kind, ContentKind::VectorOutlines);
         assert!(layout.diagnostics.curved_paths >= 80);
         assert!(layout.diagnostics.warning.is_some());
+    }
+
+    #[test]
+    fn page_plain_text_extracts_paragraphs_tables_and_handles_oob() {
+        let layout = DocumentLayout {
+            margins: PageMargins {
+                top_pt: 72.0,
+                bottom_pt: 72.0,
+                left_pt: 72.0,
+                right_pt: 72.0,
+            },
+            has_page_numbers: false,
+            footer: FooterConfig::default(),
+            body_font_name: "SimSun".to_string(),
+            body_font_size_pt: 12.0,
+            char_scale_pct: 100,
+            diagnostics: LayoutDiagnostics::default(),
+            pages: vec![PageLayout {
+                page_number: 1,
+                width_pt: 595.0,
+                height_pt: 842.0,
+                elements: vec![
+                    PageElement::Paragraph(ParagraphBlock {
+                        runs: vec![TextRun {
+                            text: "  标题一\t副标题  ".to_string(),
+                            font_name: "SimHei".to_string(),
+                            font_size_pt: 16.0,
+                            color_rgb: [0, 0, 0],
+                            bold: true,
+                        }],
+                        align: TextAlign::Center,
+                        left_indent_pt: 0.0,
+                        hanging_indent_pt: 0.0,
+                        first_line_indent_chars: 0,
+                        heading_level: Some(1),
+                        space_before_pt: 0.0,
+                        line_spacing_pt: 20.0,
+                        has_right_tab: false,
+                        right_tab_pos_pt: 0.0,
+                    }),
+                    PageElement::Table(TableBlock {
+                        col_widths_pt: vec![100.0, 100.0],
+                        rows: vec![TableRow {
+                            cells: vec![
+                                TableCell {
+                                    paragraphs: vec![ParagraphBlock {
+                                        runs: vec![TextRun {
+                                            text: "项目".to_string(),
+                                            font_name: "SimSun".to_string(),
+                                            font_size_pt: 12.0,
+                                            color_rgb: [0, 0, 0],
+                                            bold: false,
+                                        }],
+                                        align: TextAlign::Left,
+                                        left_indent_pt: 0.0,
+                                        hanging_indent_pt: 0.0,
+                                        first_line_indent_chars: 0,
+                                        heading_level: None,
+                                        space_before_pt: 0.0,
+                                        line_spacing_pt: 14.0,
+                                        has_right_tab: false,
+                                        right_tab_pos_pt: 0.0,
+                                    }],
+                                    col_span: 1,
+                                    row_span: 1,
+                                    v_merge_restart: false,
+                                    v_merge_continue: false,
+                                    top_border_pt: 0.5,
+                                    bottom_border_pt: 0.5,
+                                    left_border_pt: 0.5,
+                                    right_border_pt: 0.5,
+                                },
+                                TableCell {
+                                    paragraphs: vec![ParagraphBlock {
+                                        runs: vec![TextRun {
+                                            text: "数值".to_string(),
+                                            font_name: "SimSun".to_string(),
+                                            font_size_pt: 12.0,
+                                            color_rgb: [0, 0, 0],
+                                            bold: false,
+                                        }],
+                                        align: TextAlign::Left,
+                                        left_indent_pt: 0.0,
+                                        hanging_indent_pt: 0.0,
+                                        first_line_indent_chars: 0,
+                                        heading_level: None,
+                                        space_before_pt: 0.0,
+                                        line_spacing_pt: 14.0,
+                                        has_right_tab: false,
+                                        right_tab_pos_pt: 0.0,
+                                    }],
+                                    col_span: 1,
+                                    row_span: 1,
+                                    v_merge_restart: false,
+                                    v_merge_continue: false,
+                                    top_border_pt: 0.5,
+                                    bottom_border_pt: 0.5,
+                                    left_border_pt: 0.5,
+                                    right_border_pt: 0.5,
+                                },
+                            ],
+                            height_pt: 20.0,
+                        }],
+                        space_before_pt: 8.0,
+                    }),
+                ],
+                floating_seals: Vec::new(),
+                footer_text: None,
+                explicit_break_after: false,
+            }],
+        };
+
+        assert_eq!(layout.page_plain_text(0), "标题一    副标题\n项目\t数值");
+        assert_eq!(layout.page_plain_text(1), "");
+    }
+
+    #[test]
+    fn extract_page_plain_text_preserves_page_boundary() {
+        let p1 = b"BT /F1 12 Tf 90 100 Td (First page line) Tj ET";
+        let p2 = b"BT /F1 12 Tf 90 740 Td (Second page line) Tj ET";
+        let pdf = format!(
+            "%PDF-1.4\n\
+1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n\
+2 0 obj << /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >> endobj\n\
+3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 5 0 R >> >> /Contents 6 0 R >> endobj\n\
+4 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 5 0 R >> >> /Contents 7 0 R >> endobj\n\
+5 0 obj << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> endobj\n\
+6 0 obj << /Length {} >> stream\n{}\nendstream endobj\n\
+7 0 obj << /Length {} >> stream\n{}\nendstream endobj\n\
+%%EOF\n",
+            p1.len(),
+            std::str::from_utf8(p1).unwrap(),
+            p2.len(),
+            std::str::from_utf8(p2).unwrap(),
+        );
+        let t0 = extract_page_plain_text(pdf.as_bytes(), 0).unwrap();
+        let t1 = extract_page_plain_text(pdf.as_bytes(), 1).unwrap();
+        assert!(t0.contains("First page line"), "page 0 was: {t0:?}");
+        assert!(!t0.contains("Second page line"), "page 0 stole page 1: {t0:?}");
+        assert!(t1.contains("Second page line"), "page 1 lost its line: {t1:?}");
     }
 }

@@ -407,11 +407,16 @@ impl CebxLocalSecurity {
 
         let Some(role) = role else {
             if password.map_or(true, str::is_empty) {
-                bail!(
+                return Err(crate::PasswordError::Required(
                     "该 CEBX 文档受口令保护（CEBX_LOCAL_SECURITY），请通过 -p/--password 或界面口令框提供打开口令"
-                );
+                        .to_string(),
+                )
+                .into());
             }
-            bail!("口令错误：无法解锁该 CEBX 口令保护文档（CEBX_LOCAL_SECURITY）");
+            return Err(crate::PasswordError::Incorrect(
+                "口令错误：无法解锁该 CEBX 口令保护文档（CEBX_LOCAL_SECURITY）".to_string(),
+            )
+            .into());
         };
 
         let eck_b64 = match self.eck.split_once('|') {

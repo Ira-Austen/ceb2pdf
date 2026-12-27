@@ -1,6 +1,14 @@
 import { Theme } from "theme.slint";
 import { AppleSwitch, SoftButton } from "components/switch.slint";
 import { TaskItem, TaskCard } from "components/task_card.slint";
+import { ReaderView } from "reader/reader_view.slint";
+import {
+    ReaderPageSlot,
+    ReaderSealItem,
+    ReaderTabItem,
+    ReaderThumbItem,
+    TocPreviewItem,
+} from "reader/types.slint";
 import {
     IconFile,
     IconRefresh,
@@ -24,19 +32,14 @@ import {
     IconEyeOff,
     IconClose,
     IconCheck,
+    IconBookOpen,
     IconWinMinimize,
     IconWinMaximize,
     IconWinRestore,
     DocTypeGlyph,
 } from "components/icons.slint";
 
-export { Theme, TaskItem }
-
-export struct TocPreviewItem {
-    indent: int,
-    title: string,
-    page: int,
-}
+export { Theme, TaskItem, ReaderTabItem, ReaderPageSlot, ReaderThumbItem, ReaderSealItem, TocPreviewItem }
 
 export struct FileBrowserEntry {
     name: string,
@@ -65,10 +68,48 @@ export component AppWindow inherits Window {
     in-out property <bool> is-maximized: false;
 
     // Navigation & Filter State
+    in-out property <int> app-mode: 0;        // 0=批量转换工作台, 1=文档阅读器
     in-out property <int> active-tab: 0;      // 0=转换任务, 1=文档详情, 2=性能设置
     in-out property <int> active-filter: 0;   // 0=全部, 1=正在转换, 2=已完成, 3=等待中
     in-out property <int> selected-task-id: -1;
     in-out property <bool> is-dragging-file: false;
+
+    // Reader Properties (synced by ReaderManager)
+    in property <[ReaderTabItem]> reader-tabs: [];
+    in property <int> reader-tab-count: 0;
+    in property <int> reader-active-tab-id: -1;
+    in property <bool> reader-has-doc: false;
+    in property <int> reader-doc-status: 0;
+    in property <string> reader-doc-title: "";
+    in property <string> reader-doc-error: "";
+    in property <string> reader-doc-version: "";
+    in property <string> reader-doc-cipher: "";
+    in property <string> reader-doc-fonts: "";
+    in property <int> reader-current-page: 1;
+    in property <int> reader-page-count: 0;
+    in property <int> reader-zoom-percent: 100;
+    in property <int> reader-fit-mode: 0;
+    in property <int> reader-eye-care-mode: 0;
+    in property <bool> reader-sidebar-open: true;
+    in property <int> reader-sidebar-tab: 0;
+    in property <[ReaderPageSlot]> reader-pages: [];
+    in property <[ReaderThumbItem]> reader-thumbs: [];
+    in property <[TocPreviewItem]> reader-toc-items: [];
+    in property <[ReaderSealItem]> reader-seals: [];
+    in property <float> reader-max-page-width: 0;
+    in property <int> reader-scroll-request-seq: 0;
+    in property <float> reader-scroll-target-x: 0;
+    in property <float> reader-scroll-target-y: 0;
+    in property <string> reader-toast-text: "";
+    in-out property <bool> reader-toast-visible: false;
+    in property <bool> reader-toast-has-output: false;
+
+    // File Association & Single Instance Settings
+    in property <bool> assoc-supported: false;
+    in property <bool> assoc-registered: false;
+    in property <bool> assoc-needs-update: false;
+    in property <string> assoc-detail: "";
+    in-out property <bool> opt-single-instance: true;
 
     // Sidebar Counters
     in property <int> count-all: 0;
@@ -142,6 +183,7 @@ export component AppWindow inherits Window {
     callback reset-output-dir();
     callback filter-changed(int);
     callback select-task(int);
+    callback preview-task(int);
     callback remove-task(int);
     callback cancel-task(int);
     callback retry-task(int);
@@ -169,6 +211,30 @@ export component AppWindow inherits Window {
     callback minimize-window();
     callback toggle-maximize-window();
     callback close-window();
+
+    // Reader & File Association Callbacks
+    callback reader-open-file();
+    callback reader-drain-pending-opens();
+    callback reader-switch-tab(int);
+    callback reader-close-tab(int);
+    callback reader-toggle-sidebar();
+    callback reader-set-sidebar-tab(int);
+    callback reader-goto-page(int);
+    callback reader-zoom-in();
+    callback reader-zoom-out();
+    callback reader-set-zoom-percent(int);
+    callback reader-set-fit-mode(int);
+    callback reader-rotate-cw();
+    callback reader-set-eye-care-mode(int);
+    callback reader-viewport-changed(float, float, float);
+    callback reader-unlock-document(string);
+    callback reader-copy-current-page();
+    callback reader-export-pdf();
+    callback reader-export-docx();
+    callback reader-toast-open-output();
+    callback reader-toast-reveal-output();
+    callback register-file-assoc();
+    callback unregister-file-assoc();
 
     VerticalLayout {
         spacing: 0px;
@@ -246,10 +312,10 @@ export component AppWindow inherits Window {
                             border-radius: 6px;
                             background: min-ta.has-hover ? Theme.sidebar-item-hover : transparent;
                             IconWinMinimize {
-                                width: 12px;
-                                height: 12px;
-                                x: 11px;
-                                y: 7px;
+                                width: 13px;
+                                height: 13px;
+                                x: 10.5px;
+                                y: 6.5px;
                                 color: Theme.text-primary;
                             }
                             min-ta := TouchArea {
@@ -267,17 +333,17 @@ export component AppWindow inherits Window {
                             border-radius: 6px;
                             background: max-ta.has-hover ? Theme.sidebar-item-hover : transparent;
                             if !root.is-maximized : IconWinMaximize {
-                                width: 11px;
-                                height: 11px;
-                                x: 11.5px;
-                                y: 7.5px;
+                                width: 13px;
+                                height: 13px;
+                                x: 10.5px;
+                                y: 6.5px;
                                 color: Theme.text-primary;
                             }
                             if root.is-maximized : IconWinRestore {
-                                width: 12px;
-                                height: 12px;
-                                x: 11px;
-                                y: 7px;
+                                width: 13px;
+                                height: 13px;
+                                x: 10.5px;
+                                y: 6.5px;
                                 color: Theme.text-primary;
                             }
                             max-ta := TouchArea {
@@ -295,10 +361,10 @@ export component AppWindow inherits Window {
                             border-radius: 6px;
                             background: cls-ta.has-hover ? #E5484D : transparent;
                             IconClose {
-                                width: 12px;
-                                height: 12px;
-                                x: 11px;
-                                y: 7px;
+                                width: 13px;
+                                height: 13px;
+                                x: 10.5px;
+                                y: 6.5px;
                                 color: cls-ta.has-hover ? #FFFFFF : Theme.text-primary;
                             }
                             cls-ta := TouchArea {
@@ -311,8 +377,79 @@ export component AppWindow inherits Window {
             }
         }
 
-        HorizontalLayout {
+        // Persistent view stack so switching Converter <-> Reader preserves Reader scroll & page.
+        Rectangle {
             vertical-stretch: 1;
+
+        ReaderView {
+            x: 0px;
+            y: 0px;
+            width: 100%;
+            height: 100%;
+            visible: root.app-mode == 1;
+            shortcuts-enabled: root.app-mode == 1 && !root.file-browser-open;
+            theme-mode: root.theme-mode;
+            batch-count: root.count-all;
+            tabs: root.reader-tabs;
+            active-tab-id: root.reader-active-tab-id;
+            has-doc: root.reader-has-doc;
+            doc-status: root.reader-doc-status;
+            doc-title: root.reader-doc-title;
+            doc-error: root.reader-doc-error;
+            doc-version: root.reader-doc-version;
+            doc-cipher: root.reader-doc-cipher;
+            doc-fonts: root.reader-doc-fonts;
+            current-page: root.reader-current-page;
+            page-count: root.reader-page-count;
+            zoom-percent: root.reader-zoom-percent;
+            fit-mode: root.reader-fit-mode;
+            eye-care-mode: root.reader-eye-care-mode;
+            sidebar-open: root.reader-sidebar-open;
+            sidebar-tab: root.reader-sidebar-tab;
+            pages: root.reader-pages;
+            thumbs: root.reader-thumbs;
+            toc-items: root.reader-toc-items;
+            seals: root.reader-seals;
+            max-page-width: root.reader-max-page-width;
+            scroll-request-seq: root.reader-scroll-request-seq;
+            scroll-target-x: root.reader-scroll-target-x;
+            scroll-target-y: root.reader-scroll-target-y;
+            toast-text: root.reader-toast-text;
+            toast-visible: root.reader-toast-visible;
+            toast-has-output: root.reader-toast-has-output;
+
+            switch-to-converter => { root.app-mode = 0; }
+            cycle-theme-mode => {
+                root.set-theme-mode(root.theme-mode == 0 ? 1 : (root.theme-mode == 1 ? 2 : 0));
+            }
+            open-file-dialog => { root.reader-open-file(); }
+            switch-tab(id) => { root.reader-switch-tab(id); }
+            close-tab(id) => { root.reader-close-tab(id); }
+            toggle-sidebar => { root.reader-toggle-sidebar(); }
+            set-sidebar-tab(idx) => { root.reader-set-sidebar-tab(idx); }
+            goto-page(p) => { root.reader-goto-page(p); }
+            zoom-in => { root.reader-zoom-in(); }
+            zoom-out => { root.reader-zoom-out(); }
+            set-zoom-percent(p) => { root.reader-set-zoom-percent(p); }
+            set-fit-mode(m) => { root.reader-set-fit-mode(m); }
+            rotate-cw => { root.reader-rotate-cw(); }
+            set-eye-care-mode(m) => { root.reader-set-eye-care-mode(m); }
+            viewport-changed(sy, vh, vw) => { root.reader-viewport-changed(sy, vh, vw); }
+            unlock-document(pw) => { root.reader-unlock-document(pw); }
+            copy-current-page => { root.reader-copy-current-page(); }
+            export-pdf => { root.reader-export-pdf(); }
+            export-docx => { root.reader-export-docx(); }
+            toast-open-output => { root.reader-toast-open-output(); }
+            toast-reveal-output => { root.reader-toast-reveal-output(); }
+            dismiss-toast => { root.reader-toast-visible = false; }
+        }
+
+        HorizontalLayout {
+            x: 0px;
+            y: 0px;
+            width: 100%;
+            height: 100%;
+            visible: root.app-mode == 0;
             spacing: 0px;
 
         // ============================================================
@@ -398,8 +535,8 @@ export component AppWindow inherits Window {
                             VerticalLayout {
                                 alignment: center;
                                 IconFile {
-                                    width: 15px;
-                                    height: 15px;
+                                    width: 17px;
+                                    height: 17px;
                                     color: root.active-filter == 0 ? Theme.accent : Theme.text-secondary;
                                 }
                             }
@@ -435,8 +572,8 @@ export component AppWindow inherits Window {
                             VerticalLayout {
                                 alignment: center;
                                 IconRefresh {
-                                    width: 15px;
-                                    height: 15px;
+                                    width: 17px;
+                                    height: 17px;
                                     color: root.active-filter == 1 ? Theme.accent : Theme.text-secondary;
                                 }
                             }
@@ -472,8 +609,8 @@ export component AppWindow inherits Window {
                             VerticalLayout {
                                 alignment: center;
                                 IconCheckCircle {
-                                    width: 15px;
-                                    height: 15px;
+                                    width: 17px;
+                                    height: 17px;
                                     bg: Theme.success-dot;
                                 }
                             }
@@ -509,8 +646,8 @@ export component AppWindow inherits Window {
                             VerticalLayout {
                                 alignment: center;
                                 IconClock {
-                                    width: 15px;
-                                    height: 15px;
+                                    width: 17px;
+                                    height: 17px;
                                     color: root.active-filter == 3 ? Theme.accent : Theme.text-secondary;
                                 }
                             }
@@ -546,8 +683,8 @@ export component AppWindow inherits Window {
                             VerticalLayout {
                                 alignment: center;
                                 IconAlertCircle {
-                                    width: 15px;
-                                    height: 15px;
+                                    width: 17px;
+                                    height: 17px;
                                     color: Theme.error-text;
                                 }
                             }
@@ -679,8 +816,8 @@ export component AppWindow inherits Window {
                                 VerticalLayout {
                                     alignment: center;
                                     IconChevronUpDown {
-                                        width: 14px;
-                                        height: 14px;
+                                        width: 15px;
+                                        height: 15px;
                                         color: Theme.text-muted;
                                     }
                                 }
@@ -807,21 +944,21 @@ export component AppWindow inherits Window {
                                 VerticalLayout {
                                     alignment: center;
                                     Rectangle {
-                                        width: 24px;
-                                        height: 24px;
+                                        width: 26px;
+                                        height: 26px;
                                         border-radius: 5px;
                                         background: pwd-eye-ta.has-hover ? Theme.sidebar-item-hover : transparent;
 
                                         if !root.show-password : IconEye {
-                                            width: 14px;
-                                            height: 14px;
+                                            width: 16px;
+                                            height: 16px;
                                             x: 5px;
                                             y: 5px;
                                             color: pwd-eye-ta.has-hover ? Theme.text-primary : Theme.text-secondary;
                                         }
                                         if root.show-password : IconEyeOff {
-                                            width: 14px;
-                                            height: 14px;
+                                            width: 16px;
+                                            height: 16px;
                                             x: 5px;
                                             y: 5px;
                                             color: pwd-eye-ta.has-hover ? Theme.text-primary : Theme.text-secondary;
@@ -901,8 +1038,8 @@ export component AppWindow inherits Window {
                         VerticalLayout {
                             alignment: center;
                             IconRust {
-                                width: 14px;
-                                height: 14px;
+                                width: 15px;
+                                height: 15px;
                                 fg: Theme.text-primary;
                             }
                         }
@@ -923,8 +1060,8 @@ export component AppWindow inherits Window {
                         VerticalLayout {
                             alignment: center;
                             IconSlint {
-                                width: 13px;
-                                height: 13px;
+                                width: 15px;
+                                height: 15px;
                                 color: Theme.dark-mode ? #7C73FF : #5B50EC;
                             }
                         }
@@ -962,8 +1099,9 @@ export component AppWindow inherits Window {
                 }
 
                 HorizontalLayout {
-                    padding-left: 20px;
-                    padding-right: 20px;
+                    padding-left: root.width < 960px ? 10px : 20px;
+                    padding-right: root.width < 960px ? 10px : 20px;
+                    spacing: 6px;
                     alignment: space-between;
 
                     // Left: Discoverable 3-mode Theme Switcher (跟随系统 / 亮色 / 暗色)
@@ -981,31 +1119,31 @@ export component AppWindow inherits Window {
                                 background: theme-btn-ta.has-hover ? Theme.sidebar-item-hover : Theme.control-bg;
 
                                 HorizontalLayout {
-                                    padding-left: 9px;
-                                    padding-right: 10px;
-                                    spacing: 5px;
+                                    padding-left: root.width < 960px ? 7px : 9px;
+                                    padding-right: root.width < 960px ? 7px : 10px;
+                                    spacing: 6px;
                                     alignment: center;
 
                                     VerticalLayout {
                                         alignment: center;
                                         if root.theme-mode == 0 : IconMonitor {
-                                            width: 14px;
-                                            height: 14px;
+                                            width: 16px;
+                                            height: 16px;
                                             color: Theme.text-secondary;
                                         }
                                         if root.theme-mode == 1 : IconSun {
-                                            width: 14px;
-                                            height: 14px;
+                                            width: 16px;
+                                            height: 16px;
                                             color: Theme.warning-text;
                                         }
                                         if root.theme-mode == 2 : IconMoon {
-                                            width: 14px;
-                                            height: 14px;
+                                            width: 16px;
+                                            height: 16px;
                                             color: Theme.accent;
                                         }
                                     }
 
-                                    Text {
+                                    if root.width >= 960px : Text {
                                         text: root.theme-mode == 0 ? "跟随系统"
                                             : (root.theme-mode == 1 ? "亮色" : "暗色");
                                         font-size: 12px;
@@ -1044,7 +1182,7 @@ export component AppWindow inherits Window {
                                     { idx: 1, title: "文档详情" },
                                     { idx: 2, title: "性能设置" },
                                 ] : Rectangle {
-                                    width: 82px;
+                                    width: root.width < 960px ? 64px : 82px;
                                     border-radius: 6px;
                                     background: root.active-tab == tab.idx ? Theme.segment-active-bg : transparent;
                                     drop-shadow-blur: root.active-tab == tab.idx ? 3px : 0px;
@@ -1072,8 +1210,47 @@ export component AppWindow inherits Window {
                     // Right Toolbar Actions with crisp vector icons
                     HorizontalLayout {
                         horizontal-stretch: 1;
-                        spacing: 8px;
+                        spacing: root.width < 960px ? 4px : 8px;
                         alignment: end;
+
+                        VerticalLayout {
+                            alignment: center;
+                            if root.width >= 960px : SoftButton {
+                                label: root.reader-tab-count > 0
+                                    ? ("阅读器 (" + root.reader-tab-count + ")")
+                                    : "阅读器";
+                                height: 30px;
+                                min-width: 74px;
+                                clicked => { root.app-mode = 1; }
+                                VerticalLayout {
+                                    alignment: center;
+                                    IconBookOpen {
+                                        width: 16px;
+                                        height: 16px;
+                                        color: root.reader-tab-count > 0 ? Theme.accent : Theme.text-secondary;
+                                    }
+                                }
+                            }
+                            if root.width < 960px : Rectangle {
+                                width: 32px;
+                                height: 30px;
+                                border-radius: 7px;
+                                border-width: 1px;
+                                border-color: Theme.control-border;
+                                background: rdr-c-ta.has-hover ? Theme.sidebar-item-hover : Theme.control-bg;
+                                IconBookOpen {
+                                    width: 16px;
+                                    height: 16px;
+                                    x: 8px;
+                                    y: 7px;
+                                    color: root.reader-tab-count > 0 ? Theme.accent : Theme.text-secondary;
+                                }
+                                rdr-c-ta := TouchArea {
+                                    mouse-cursor: pointer;
+                                    clicked => { root.app-mode = 1; }
+                                }
+                            }
+                        }
 
                         VerticalLayout {
                             alignment: center;
@@ -1085,8 +1262,8 @@ export component AppWindow inherits Window {
                                 VerticalLayout {
                                     alignment: center;
                                     IconPlus {
-                                        width: 14px;
-                                        height: 14px;
+                                        width: 15px;
+                                        height: 15px;
                                         color: Theme.accent-soft-text;
                                     }
                                 }
@@ -1102,8 +1279,8 @@ export component AppWindow inherits Window {
                                 VerticalLayout {
                                     alignment: center;
                                     IconFolder {
-                                        width: 14px;
-                                        height: 14px;
+                                        width: 16px;
+                                        height: 16px;
                                         color: Theme.text-secondary;
                                     }
                                 }
@@ -1120,8 +1297,8 @@ export component AppWindow inherits Window {
                                 VerticalLayout {
                                     alignment: center;
                                     IconTrash {
-                                        width: 14px;
-                                        height: 14px;
+                                        width: 16px;
+                                        height: 16px;
                                         color: Theme.text-secondary;
                                     }
                                 }
@@ -1284,6 +1461,7 @@ export component AppWindow inherits Window {
                                     busy: root.is-converting;
                                     has-password: root.opt-password != "";
                                     select-item(id) => { root.select-task(id); }
+                                    preview-item(id) => { root.preview-task(id); }
                                     remove-item(id) => { root.remove-task(id); }
                                     cancel-item(id) => { root.cancel-task(id); }
                                     retry-item(id) => { root.retry-task(id); }
@@ -1687,8 +1865,8 @@ export component AppWindow inherits Window {
                                         VerticalLayout {
                                             alignment: center;
                                             IconMinus {
-                                                width: 12px;
-                                                height: 12px;
+                                                width: 15px;
+                                                height: 15px;
                                                 color: Theme.text-primary;
                                             }
                                         }
@@ -1710,8 +1888,8 @@ export component AppWindow inherits Window {
                                         VerticalLayout {
                                             alignment: center;
                                             IconPlus {
-                                                width: 12px;
-                                                height: 12px;
+                                                width: 15px;
+                                                height: 15px;
                                                 color: Theme.text-primary;
                                             }
                                         }
@@ -1817,18 +1995,18 @@ export component AppWindow inherits Window {
                                                     VerticalLayout {
                                                         alignment: center;
                                                         if opt.mode == 0 : IconMonitor {
-                                                            width: 13px;
-                                                            height: 13px;
+                                                            width: 15px;
+                                                            height: 15px;
                                                             color: root.theme-mode == opt.mode ? Theme.text-primary : Theme.text-secondary;
                                                         }
                                                         if opt.mode == 1 : IconSun {
-                                                            width: 13px;
-                                                            height: 13px;
+                                                            width: 15px;
+                                                            height: 15px;
                                                             color: root.theme-mode == opt.mode ? Theme.warning-text : Theme.text-secondary;
                                                         }
                                                         if opt.mode == 2 : IconMoon {
-                                                            width: 13px;
-                                                            height: 13px;
+                                                            width: 15px;
+                                                            height: 15px;
                                                             color: root.theme-mode == opt.mode ? Theme.accent : Theme.text-secondary;
                                                         }
                                                     }
@@ -1911,6 +2089,102 @@ export component AppWindow inherits Window {
                                                 }
                                             }
                                         }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    Rectangle {
+                        border-radius: 12px;
+                        background: Theme.card-bg;
+                        border-width: 1px;
+                        border-color: Theme.card-border;
+
+                        VerticalLayout {
+                            padding: 18px;
+                            spacing: 12px;
+                            Text {
+                                text: "文件关联与阅读器设置";
+                                font-size: 14px;
+                                font-weight: 600;
+                                color: Theme.text-primary;
+                            }
+
+                            HorizontalLayout {
+                                alignment: space-between;
+                                spacing: 12px;
+                                VerticalLayout {
+                                    spacing: 2px;
+                                    horizontal-stretch: 1;
+                                    Text {
+                                        text: "右键「打开方式」关联 (.ceb / .cebx)";
+                                        font-size: 13px;
+                                        font-weight: 400;
+                                        color: Theme.text-primary;
+                                    }
+                                    Text {
+                                        text: root.assoc-detail;
+                                        font-size: 11px;
+                                        color: root.assoc-needs-update
+                                            ? Theme.warning-text
+                                            : (root.assoc-registered ? Theme.success-text : Theme.text-muted);
+                                        wrap: word-wrap;
+                                    }
+                                }
+                                HorizontalLayout {
+                                    spacing: 6px;
+                                    alignment: end;
+                                    if root.assoc-supported : VerticalLayout {
+                                        alignment: center;
+                                        SoftButton {
+                                            label: !root.assoc-registered
+                                                ? "注册打开方式"
+                                                : (root.assoc-needs-update ? "更新关联路径" : "刷新关联");
+                                            soft-accent: !root.assoc-registered || root.assoc-needs-update;
+                                            height: 28px;
+                                            min-width: 96px;
+                                            clicked => { root.register-file-assoc(); }
+                                        }
+                                    }
+                                    if root.assoc-supported && root.assoc-registered : VerticalLayout {
+                                        alignment: center;
+                                        SoftButton {
+                                            label: "取消注册";
+                                            height: 28px;
+                                            min-width: 72px;
+                                            clicked => { root.unregister-file-assoc(); }
+                                        }
+                                    }
+                                }
+                            }
+
+                            Rectangle { height: 1px; background: Theme.card-border; }
+
+                            HorizontalLayout {
+                                spacing: 12px;
+                                alignment: space-between;
+                                VerticalLayout {
+                                    horizontal-stretch: 1;
+                                    spacing: 2px;
+                                    Text {
+                                        text: "单窗口多标签模式";
+                                        font-size: 13px;
+                                        font-weight: 400;
+                                        color: Theme.text-primary;
+                                    }
+                                    Text {
+                                        text: "再次从右键「打开方式」打开文件时，合并为当前窗口的新标签页（重启生效；可传 --new-window 强制新开）";
+                                        font-size: 11px;
+                                        color: Theme.text-muted;
+                                        wrap: word-wrap;
+                                    }
+                                }
+                                VerticalLayout {
+                                    alignment: center;
+                                    AppleSwitch {
+                                        checked <=> root.opt-single-instance;
+                                        toggled(_) => { root.settings-changed(); }
                                     }
                                 }
                             }
@@ -2042,8 +2316,8 @@ export component AppWindow inherits Window {
                                 VerticalLayout {
                                     alignment: center;
                                     IconRefresh {
-                                        width: 14px;
-                                        height: 14px;
+                                        width: 16px;
+                                        height: 16px;
                                         color: #FFFFFF;
                                     }
                                 }
@@ -2061,13 +2335,13 @@ export component AppWindow inherits Window {
                                 VerticalLayout {
                                     alignment: center;
                                     if !root.is-paused : IconPause {
-                                        width: 12px;
-                                        height: 12px;
+                                        width: 14px;
+                                        height: 14px;
                                         color: Theme.text-primary;
                                     }
                                     if root.is-paused : IconPlay {
-                                        width: 12px;
-                                        height: 12px;
+                                        width: 14px;
+                                        height: 14px;
                                         color: Theme.text-primary;
                                     }
                                 }
@@ -2076,6 +2350,7 @@ export component AppWindow inherits Window {
                     }
                 }
             }
+        }
         }
     }
     }
@@ -2203,14 +2478,18 @@ export component AppWindow inherits Window {
                     }
                 }
                 Text {
-                    text: "松开鼠标即可导入 CEB / CEBX 文件或文件夹";
+                    text: root.app-mode == 1
+                        ? "松开鼠标即可在阅读器打开 CEB / CEBX 文档"
+                        : "松开鼠标即可导入 CEB / CEBX 文件或文件夹";
                     font-size: 15px;
                     font-weight: 600;
                     color: Theme.text-primary;
                     horizontal-alignment: center;
                 }
                 Text {
-                    text: "支持单个或多个 .ceb / .cebx 文档及目录递归导入";
+                    text: root.app-mode == 1
+                        ? "拖入单个 .ceb / .cebx 文件将新增阅读标签；拖入文件夹将切至批量转换"
+                        : "支持单个或多个 .ceb / .cebx 文档及目录递归导入";
                     font-size: 12px;
                     color: Theme.text-secondary;
                     horizontal-alignment: center;
@@ -2405,10 +2684,10 @@ export component AppWindow inherits Window {
                                             border-width: 1px;
                                             border-color: entry.selected ? Theme.accent : Theme.control-border;
                                             if entry.selected : IconCheck {
-                                                width: 11px;
-                                                height: 11px;
-                                                x: 2.5px;
-                                                y: 2.5px;
+                                                width: 12px;
+                                                height: 12px;
+                                                x: 2px;
+                                                y: 2px;
                                                 color: #FFFFFF;
                                             }
                                         }
@@ -2417,13 +2696,13 @@ export component AppWindow inherits Window {
                                     VerticalLayout {
                                         alignment: center;
                                         if entry.is-dir : IconFolder {
-                                            width: 15px;
-                                            height: 15px;
+                                            width: 17px;
+                                            height: 17px;
                                             color: Theme.accent;
                                         }
                                         if !entry.is-dir : IconFile {
-                                            width: 15px;
-                                            height: 15px;
+                                            width: 17px;
+                                            height: 17px;
                                             color: Theme.text-secondary;
                                         }
                                     }

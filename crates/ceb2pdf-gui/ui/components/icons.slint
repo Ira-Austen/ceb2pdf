@@ -1,167 +1,168 @@
 // Pure-vector SVG Path icon library (24x24 viewBox, zero system-font symbol glyphs).
 // Guarantees identical crisp rendering on Windows, macOS, UOS 20, and Kylin V10 SP1.
 // NOTE: Slint Path stroke-width is in logical pixels (NOT scaled by viewbox-width),
-// so strokes for 12-16px icons are calibrated around 1.15px-1.7px to avoid bloating.
+// so paths span [2..22] (~83% optical fill) with strokes calibrated around 1.4px-1.7px
+// for crisp, uncluttered rendering at 15-18px.
 
 export component IconFile inherits Path {
     in property <color> color: #6E6E73;
-    width: 16px;
-    height: 16px;
+    width: 17px;
+    height: 17px;
     viewbox-width: 24;
     viewbox-height: 24;
     stroke: color;
-    stroke-width: 1.2px;
+    stroke-width: 1.45px;
     stroke-line-cap: round;
     stroke-line-join: round;
     fill: transparent;
-    commands: "M 14 2 H 6 C 4.9 2 4 2.9 4 4 V 20 C 4 21.1 4.9 22 6 22 H 18 C 19.1 22 20 21.1 20 20 V 8 Z M 14 2 V 8 H 20 M 8 13.5 H 16 M 8 17.5 H 13";
+    commands: "M 14 2 H 5.5 C 4.4 2 3.5 2.9 3.5 4 V 20 C 3.5 21.1 4.4 22 5.5 22 H 18.5 C 19.6 22 20.5 21.1 20.5 20 V 8.5 Z M 14 2 V 8.5 H 20.5 M 7.5 13.5 H 16.5 M 7.5 17.5 H 13.5";
 }
 
 export component IconRefresh inherits Path {
     in property <color> color: #6E6E73;
-    width: 16px;
-    height: 16px;
+    width: 17px;
+    height: 17px;
     viewbox-width: 24;
     viewbox-height: 24;
     stroke: color;
-    stroke-width: 1.25px;
+    stroke-width: 1.5px;
     stroke-line-cap: round;
     stroke-line-join: round;
     fill: transparent;
-    commands: "M 20 11 A 8 8 0 0 0 6.3 5.3 L 4 8 M 4 4 V 8 H 8 M 4 13 A 8 8 0 0 0 17.7 18.7 L 20 16 M 20 20 V 16 H 16";
+    commands: "M 20.5 11 A 8.5 8.5 0 0 0 5.9 5 L 3.5 7.8 M 3.5 3.2 V 7.8 H 8.1 M 3.5 13 A 8.5 8.5 0 0 0 18.1 19 L 20.5 16.2 M 20.5 20.8 V 16.2 H 15.9";
 }
 
 export component IconCheckCircle inherits Rectangle {
     in property <color> bg: #28C840;
     in property <color> check-color: #FFFFFF;
-    width: 16px;
-    height: 16px;
-    border-radius: 8px;
+    width: 17px;
+    height: 17px;
+    border-radius: self.width / 2;
     background: bg;
 
     Path {
-        width: 10px;
-        height: 10px;
-        x: 3px;
-        y: 3px;
+        width: parent.width * 0.62;
+        height: parent.height * 0.62;
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
         viewbox-width: 24;
         viewbox-height: 24;
         stroke: root.check-color;
-        stroke-width: 1.7px;
+        stroke-width: 1.8px;
         stroke-line-cap: round;
         stroke-line-join: round;
         fill: transparent;
-        commands: "M 4 12.5 L 9.5 18 L 20 6.5";
+        commands: "M 3.5 12.5 L 9.5 18.5 L 20.5 6";
     }
 }
 
 export component IconClock inherits Path {
     in property <color> color: #6E6E73;
+    width: 17px;
+    height: 17px;
+    viewbox-width: 24;
+    viewbox-height: 24;
+    stroke: color;
+    stroke-width: 1.45px;
+    stroke-line-cap: round;
+    stroke-line-join: round;
+    fill: transparent;
+    commands: "M 12 21.5 A 9.5 9.5 0 1 0 12 2.5 A 9.5 9.5 0 1 0 12 21.5 Z M 12 6.8 V 12 L 16 14.3";
+}
+
+export component IconAlertCircle inherits Path {
+    in property <color> color: #C92A2A;
+    width: 17px;
+    height: 17px;
+    viewbox-width: 24;
+    viewbox-height: 24;
+    stroke: color;
+    stroke-width: 1.45px;
+    stroke-line-cap: round;
+    stroke-line-join: round;
+    fill: transparent;
+    commands: "M 12 21.5 A 9.5 9.5 0 1 0 12 2.5 A 9.5 9.5 0 1 0 12 21.5 Z M 12 7.5 V 12.5 M 12 16.5 H 12.01";
+}
+
+export component IconCheck inherits Path {
+    in property <color> color: #1B7F42;
+    width: 13px;
+    height: 13px;
+    viewbox-width: 24;
+    viewbox-height: 24;
+    stroke: color;
+    stroke-width: 1.65px;
+    stroke-line-cap: round;
+    stroke-line-join: round;
+    fill: transparent;
+    commands: "M 3.5 12.5 L 9.5 18.5 L 20.5 6";
+}
+
+export component IconClose inherits Path {
+    in property <color> color: #6E6E73;
+    width: 13px;
+    height: 13px;
+    viewbox-width: 24;
+    viewbox-height: 24;
+    stroke: color;
+    stroke-width: 1.65px;
+    stroke-line-cap: round;
+    fill: transparent;
+    commands: "M 5 5 L 19 19 M 19 5 L 5 19";
+}
+
+export component IconPlus inherits Path {
+    in property <color> color: #0066E5;
     width: 16px;
     height: 16px;
     viewbox-width: 24;
     viewbox-height: 24;
     stroke: color;
-    stroke-width: 1.2px;
-    stroke-line-cap: round;
-    stroke-line-join: round;
-    fill: transparent;
-    commands: "M 12 21 A 9 9 0 1 0 12 3 A 9 9 0 1 0 12 21 Z M 12 7 V 12 L 15.5 14";
-}
-
-export component IconAlertCircle inherits Path {
-    in property <color> color: #C92A2A;
-    width: 15px;
-    height: 15px;
-    viewbox-width: 24;
-    viewbox-height: 24;
-    stroke: color;
-    stroke-width: 1.25px;
-    stroke-line-cap: round;
-    stroke-line-join: round;
-    fill: transparent;
-    commands: "M 12 21 A 9 9 0 1 0 12 3 A 9 9 0 1 0 12 21 Z M 12 8 V 12.5 M 12 16 H 12.01";
-}
-
-export component IconCheck inherits Path {
-    in property <color> color: #1B7F42;
-    width: 12px;
-    height: 12px;
-    viewbox-width: 24;
-    viewbox-height: 24;
-    stroke: color;
-    stroke-width: 1.7px;
-    stroke-line-cap: round;
-    stroke-line-join: round;
-    fill: transparent;
-    commands: "M 4 12.5 L 9.5 18 L 20 6.5";
-}
-
-export component IconClose inherits Path {
-    in property <color> color: #6E6E73;
-    width: 12px;
-    height: 12px;
-    viewbox-width: 24;
-    viewbox-height: 24;
-    stroke: color;
-    stroke-width: 1.5px;
+    stroke-width: 1.65px;
     stroke-line-cap: round;
     fill: transparent;
-    commands: "M 6 6 L 18 18 M 18 6 L 6 18";
-}
-
-export component IconPlus inherits Path {
-    in property <color> color: #0066E5;
-    width: 14px;
-    height: 14px;
-    viewbox-width: 24;
-    viewbox-height: 24;
-    stroke: color;
-    stroke-width: 1.5px;
-    stroke-line-cap: round;
-    fill: transparent;
-    commands: "M 12 5 V 19 M 5 12 H 19";
+    commands: "M 12 4 V 20 M 4 12 H 20";
 }
 
 export component IconMinus inherits Path {
     in property <color> color: #1D1D1F;
-    width: 14px;
-    height: 14px;
+    width: 16px;
+    height: 16px;
     viewbox-width: 24;
     viewbox-height: 24;
     stroke: color;
-    stroke-width: 1.5px;
+    stroke-width: 1.65px;
     stroke-line-cap: round;
     fill: transparent;
-    commands: "M 5 12 H 19";
+    commands: "M 4 12 H 20";
 }
 
 export component IconFolder inherits Path {
     in property <color> color: #1D1D1F;
-    width: 14px;
-    height: 14px;
+    width: 16px;
+    height: 16px;
     viewbox-width: 24;
     viewbox-height: 24;
     stroke: color;
-    stroke-width: 1.2px;
+    stroke-width: 1.45px;
     stroke-line-cap: round;
     stroke-line-join: round;
     fill: transparent;
-    commands: "M 3 7 C 3 5.9 3.9 5 5 5 H 9.5 L 11.5 7.5 H 19 C 20.1 7.5 21 8.4 21 9.5 V 18 C 21 19.1 20.1 20 19 20 H 5 C 3.9 20 3 19.1 3 18 Z";
+    commands: "M 2.5 6.5 C 2.5 5.4 3.4 4.5 4.5 4.5 H 9.5 L 11.8 7 H 19.5 C 20.6 7 21.5 7.9 21.5 9 V 18.5 C 21.5 19.6 20.6 20.5 19.5 20.5 H 4.5 C 3.4 20.5 2.5 19.6 2.5 18.5 Z";
 }
 
 export component IconTrash inherits Path {
     in property <color> color: #1D1D1F;
-    width: 14px;
-    height: 14px;
+    width: 16px;
+    height: 16px;
     viewbox-width: 24;
     viewbox-height: 24;
     stroke: color;
-    stroke-width: 1.15px;
+    stroke-width: 1.4px;
     stroke-line-cap: round;
     stroke-line-join: round;
     fill: transparent;
-    commands: "M 3 6 H 21 M 8.5 6 V 4 C 8.5 3.4 9 3 9.5 3 H 14.5 C 15 3 15.5 3.4 15.5 4 V 6 M 5 6 L 6 19.5 C 6.1 20.4 6.8 21 7.7 21 H 16.3 C 17.2 21 17.9 20.4 18 19.5 L 19 6 M 9.5 10 V 17 M 14.5 10 V 17";
+    commands: "M 2.5 6 H 21.5 M 8.5 6 V 3.8 C 8.5 3.1 9.1 2.5 9.8 2.5 H 14.2 C 14.9 2.5 15.5 3.1 15.5 3.8 V 6 M 4.8 6 L 5.8 20 C 5.9 20.8 6.6 21.5 7.5 21.5 H 16.5 C 17.4 21.5 18.1 20.8 18.2 20 L 19.2 6 M 9.5 10 V 17.5 M 14.5 10 V 17.5";
 }
 
 export component IconArrowRight inherits Path {
@@ -180,36 +181,36 @@ export component IconArrowRight inherits Path {
 
 export component IconChevronUpDown inherits Path {
     in property <color> color: #8E95A2;
-    width: 14px;
-    height: 14px;
+    width: 16px;
+    height: 16px;
     viewbox-width: 24;
     viewbox-height: 24;
     stroke: color;
-    stroke-width: 1.35px;
+    stroke-width: 1.5px;
     stroke-line-cap: round;
     stroke-line-join: round;
     fill: transparent;
-    commands: "M 8 9 L 12 5 L 16 9 M 8 15 L 12 19 L 16 15";
+    commands: "M 7.5 9 L 12 4.5 L 16.5 9 M 7.5 15 L 12 19.5 L 16.5 15";
 }
 
 export component IconPause inherits Path {
     in property <color> color: #1D1D1F;
-    width: 13px;
-    height: 13px;
+    width: 16px;
+    height: 16px;
     viewbox-width: 24;
     viewbox-height: 24;
     fill: color;
-    commands: "M 6 4 H 10 V 20 H 6 Z M 14 4 H 18 V 20 H 14 Z";
+    commands: "M 5.5 3.5 H 10 V 20.5 H 5.5 Z M 14 3.5 H 18.5 V 20.5 H 14 Z";
 }
 
 export component IconPlay inherits Path {
     in property <color> color: #1D1D1F;
-    width: 13px;
-    height: 13px;
+    width: 16px;
+    height: 16px;
     viewbox-width: 24;
     viewbox-height: 24;
     fill: color;
-    commands: "M 6 4 L 20 12 L 6 20 Z";
+    commands: "M 5.5 3.5 L 20.5 12 L 5.5 20.5 Z";
 }
 
 export component IconBolt inherits Path {
@@ -263,26 +264,26 @@ export component IconSlint inherits Path {
 
 export component IconMonitor inherits Path {
     in property <color> color: #6E6E73;
-    width: 14px;
-    height: 14px;
+    width: 16px;
+    height: 16px;
     viewbox-width: 24;
     viewbox-height: 24;
     stroke: color;
-    stroke-width: 1.2px;
+    stroke-width: 1.45px;
     stroke-line-cap: round;
     stroke-line-join: round;
     fill: transparent;
-    commands: "M 3 5 C 3 3.9 3.9 3 5 3 H 19 C 20.1 3 21 3.9 21 5 V 15 C 21 16.1 20.1 17 19 17 H 5 C 3.9 17 3 16.1 3 15 Z M 8 21 H 16 M 12 17 V 21";
+    commands: "M 2.5 5 C 2.5 3.9 3.4 3 4.5 3 H 19.5 C 20.6 3 21.5 3.9 21.5 5 V 15 C 21.5 16.1 20.6 17 19.5 17 H 4.5 C 3.4 17 2.5 16.1 2.5 15 Z M 8 21 H 16 M 12 17 V 21";
 }
 
 export component IconSun inherits Path {
     in property <color> color: #6E6E73;
-    width: 14px;
-    height: 14px;
+    width: 16px;
+    height: 16px;
     viewbox-width: 24;
     viewbox-height: 24;
     stroke: color;
-    stroke-width: 1.2px;
+    stroke-width: 1.45px;
     stroke-line-cap: round;
     stroke-line-join: round;
     fill: transparent;
@@ -291,44 +292,59 @@ export component IconSun inherits Path {
 
 export component IconMoon inherits Path {
     in property <color> color: #6E6E73;
-    width: 14px;
-    height: 14px;
+    width: 16px;
+    height: 16px;
     viewbox-width: 24;
     viewbox-height: 24;
     stroke: color;
-    stroke-width: 1.2px;
+    stroke-width: 1.45px;
     stroke-line-cap: round;
     stroke-line-join: round;
     fill: transparent;
-    commands: "M 20.5 14.5 A 8.5 8.5 0 1 1 9.5 3.5 A 6.8 6.8 0 0 0 20.5 14.5 Z";
+    commands: "M 20.8 14.6 A 8.8 8.8 0 1 1 9.4 3.2 A 7 7 0 0 0 20.8 14.6 Z";
 }
 
-export component IconEye inherits Path {
+export component IconEye {
     in property <color> color: #6E6E73;
-    width: 14px;
-    height: 14px;
-    viewbox-width: 24;
-    viewbox-height: 24;
-    stroke: color;
-    stroke-width: 1.25px;
-    stroke-line-cap: round;
-    stroke-line-join: round;
-    fill: transparent;
-    commands: "M 2 12 C 4.5 7 8 5 12 5 C 16 5 19.5 7 22 12 C 19.5 17 16 19 12 19 C 8 19 4.5 17 2 12 Z M 12 15 A 3 3 0 1 0 12 9 A 3 3 0 1 0 12 15 Z";
+    width: 16px;
+    height: 16px;
+
+    Path {
+        width: parent.width;
+        height: parent.height;
+        viewbox-width: 24;
+        viewbox-height: 24;
+        stroke: root.color;
+        stroke-width: 1.5px;
+        stroke-line-cap: round;
+        stroke-line-join: round;
+        fill: transparent;
+        commands: "M 1.5 12 C 4.2 6.5 7.8 4.5 12 4.5 C 16.2 4.5 19.8 6.5 22.5 12 C 19.8 17.5 16.2 19.5 12 19.5 C 7.8 19.5 4.2 17.5 1.5 12 Z";
+    }
+
+    Path {
+        width: parent.width;
+        height: parent.height;
+        viewbox-width: 24;
+        viewbox-height: 24;
+        fill: root.color;
+        stroke: transparent;
+        commands: "M 12 14.7 A 2.7 2.7 0 1 0 12 9.3 A 2.7 2.7 0 1 0 12 14.7 Z";
+    }
 }
 
 export component IconEyeOff inherits Path {
     in property <color> color: #6E6E73;
-    width: 14px;
-    height: 14px;
+    width: 16px;
+    height: 16px;
     viewbox-width: 24;
     viewbox-height: 24;
     stroke: color;
-    stroke-width: 1.25px;
+    stroke-width: 1.5px;
     stroke-line-cap: round;
     stroke-line-join: round;
     fill: transparent;
-    commands: "M 10.6 5.1 C 11.1 5 11.5 5 12 5 C 16 5 19.5 7 22 12 C 21.1 13.8 19.9 15.3 18.5 16.4 M 14.1 14.1 A 3 3 0 0 1 9.9 9.9 M 6.2 7.2 C 4.5 8.4 3.1 10 2 12 C 4.5 17 8 19 12 19 C 13.7 19 15.2 18.6 16.6 17.8 M 3 3 L 21 21";
+    commands: "M 10.5 4.7 C 11 4.6 11.5 4.5 12 4.5 C 16.2 4.5 19.8 6.5 22.5 12 C 21.6 13.9 20.3 15.6 18.8 16.8 M 14.2 14.2 A 3.1 3.1 0 0 1 9.8 9.8 M 5.8 6.9 C 4.1 8.2 2.7 9.9 1.5 12 C 4.2 17.5 7.8 19.5 12 19.5 C 13.8 19.5 15.4 19.1 16.9 18.2 M 2.5 2.5 L 21.5 21.5";
 }
 
 // Folded-corner document badge used in Drop Zone and Task Cards
@@ -404,40 +420,260 @@ export component DocTypeGlyph inherits Rectangle {
 
 export component IconWinMinimize inherits Path {
     in property <color> color: #6E6E73;
-    width: 12px;
-    height: 12px;
+    width: 13px;
+    height: 13px;
+    viewbox-width: 24;
+    viewbox-height: 24;
+    stroke: color;
+    stroke-width: 1.55px;
+    stroke-line-cap: round;
+    fill: transparent;
+    commands: "M 4.5 12 H 19.5";
+}
+
+export component IconWinMaximize inherits Path {
+    in property <color> color: #6E6E73;
+    width: 13px;
+    height: 13px;
+    viewbox-width: 24;
+    viewbox-height: 24;
+    stroke: color;
+    stroke-width: 1.5px;
+    stroke-line-join: round;
+    fill: transparent;
+    commands: "M 5 5 H 19 V 19 H 5 Z";
+}
+
+export component IconWinRestore inherits Path {
+    in property <color> color: #6E6E73;
+    width: 13px;
+    height: 13px;
+    viewbox-width: 24;
+    viewbox-height: 24;
+    stroke: color;
+    stroke-width: 1.45px;
+    stroke-line-join: round;
+    stroke-line-cap: round;
+    fill: transparent;
+    commands: "M 8.5 5 H 19 V 15.5 H 15.5 M 5 8.5 H 15.5 V 19 H 5 Z";
+}
+
+export component IconSidebar inherits Path {
+    in property <color> color: #6E6E73;
+    width: 18px;
+    height: 18px;
     viewbox-width: 24;
     viewbox-height: 24;
     stroke: color;
     stroke-width: 1.5px;
     stroke-line-cap: round;
+    stroke-line-join: round;
     fill: transparent;
-    commands: "M 5 12 H 19";
+    commands: "M 2.5 4.5 C 2.5 3.4 3.4 2.5 4.5 2.5 H 19.5 C 20.6 2.5 21.5 3.4 21.5 4.5 V 19.5 C 21.5 20.6 20.6 21.5 19.5 21.5 H 4.5 C 3.4 21.5 2.5 20.6 2.5 19.5 Z M 8.5 2.5 V 21.5";
 }
 
-export component IconWinMaximize inherits Path {
+export component IconChevronLeft inherits Path {
     in property <color> color: #6E6E73;
-    width: 12px;
-    height: 12px;
+    width: 17px;
+    height: 17px;
+    viewbox-width: 24;
+    viewbox-height: 24;
+    stroke: color;
+    stroke-width: 1.7px;
+    stroke-line-cap: round;
+    stroke-line-join: round;
+    fill: transparent;
+    commands: "M 15 5 L 8.5 12 L 15 19";
+}
+
+export component IconChevronRight inherits Path {
+    in property <color> color: #6E6E73;
+    width: 17px;
+    height: 17px;
+    viewbox-width: 24;
+    viewbox-height: 24;
+    stroke: color;
+    stroke-width: 1.7px;
+    stroke-line-cap: round;
+    stroke-line-join: round;
+    fill: transparent;
+    commands: "M 9 5 L 15.5 12 L 9 19";
+}
+
+export component IconZoomIn inherits Path {
+    in property <color> color: #6E6E73;
+    width: 18px;
+    height: 18px;
+    viewbox-width: 24;
+    viewbox-height: 24;
+    stroke: color;
+    stroke-width: 1.55px;
+    stroke-line-cap: round;
+    fill: transparent;
+    commands: "M 10.5 18 A 7.5 7.5 0 1 0 10.5 3 A 7.5 7.5 0 1 0 10.5 18 Z M 16.2 16.2 L 21.5 21.5 M 10.5 7.2 V 13.8 M 7.2 10.5 H 13.8";
+}
+
+export component IconZoomOut inherits Path {
+    in property <color> color: #6E6E73;
+    width: 18px;
+    height: 18px;
+    viewbox-width: 24;
+    viewbox-height: 24;
+    stroke: color;
+    stroke-width: 1.55px;
+    stroke-line-cap: round;
+    fill: transparent;
+    commands: "M 10.5 18 A 7.5 7.5 0 1 0 10.5 3 A 7.5 7.5 0 1 0 10.5 18 Z M 16.2 16.2 L 21.5 21.5 M 7.2 10.5 H 13.8";
+}
+
+export component IconFitWidth inherits Path {
+    in property <color> color: #6E6E73;
+    width: 18px;
+    height: 18px;
+    viewbox-width: 24;
+    viewbox-height: 24;
+    stroke: color;
+    stroke-width: 1.5px;
+    stroke-line-cap: round;
+    stroke-line-join: round;
+    fill: transparent;
+    commands: "M 2.5 5 V 19 M 21.5 5 V 19 M 6.5 12 H 17.5 M 9.5 9 L 6.5 12 L 9.5 15 M 14.5 9 L 17.5 12 L 14.5 15";
+}
+
+export component IconFitPage inherits Path {
+    in property <color> color: #6E6E73;
+    width: 18px;
+    height: 18px;
+    viewbox-width: 24;
+    viewbox-height: 24;
+    stroke: color;
+    stroke-width: 1.55px;
+    stroke-line-cap: round;
+    stroke-line-join: round;
+    fill: transparent;
+    commands: "M 3 9 V 4.5 C 3 3.7 3.7 3 4.5 3 H 9 M 15 3 H 19.5 C 20.3 3 21 3.7 21 4.5 V 9 M 21 15 V 19.5 C 21 20.3 20.3 21 19.5 21 H 15 M 9 21 H 4.5 C 3.7 21 3 20.3 3 19.5 V 15";
+}
+
+export component IconRotateCw inherits Path {
+    in property <color> color: #6E6E73;
+    width: 18px;
+    height: 18px;
+    viewbox-width: 24;
+    viewbox-height: 24;
+    stroke: color;
+    stroke-width: 1.55px;
+    stroke-line-cap: round;
+    stroke-line-join: round;
+    fill: transparent;
+    commands: "M 20.5 12.5 A 8.5 8.5 0 1 1 17.8 6.2 L 20.5 8.8 M 20.5 3.5 V 8.8 H 15.2";
+}
+
+export component IconCopy inherits Path {
+    in property <color> color: #6E6E73;
+    width: 16px;
+    height: 16px;
+    viewbox-width: 24;
+    viewbox-height: 24;
+    stroke: color;
+    stroke-width: 1.45px;
+    stroke-line-cap: round;
+    stroke-line-join: round;
+    fill: transparent;
+    commands: "M 8.5 8.5 H 19.5 C 20.6 8.5 21.5 9.4 21.5 10.5 V 19.5 C 21.5 20.6 20.6 21.5 19.5 21.5 H 10.5 C 9.4 21.5 8.5 20.6 8.5 19.5 Z M 5 15.5 H 4 C 3.2 15.5 2.5 14.8 2.5 14 V 4.5 C 2.5 3.4 3.4 2.5 4.5 2.5 H 14 C 14.8 2.5 15.5 3.2 15.5 4 V 5";
+}
+
+export component IconBookOpen inherits Path {
+    in property <color> color: #6E6E73;
+    in property <length> stroke-w: 1.45px;
+    width: 16px;
+    height: 16px;
+    viewbox-width: 24;
+    viewbox-height: 24;
+    stroke: color;
+    stroke-width: root.stroke-w;
+    stroke-line-cap: round;
+    stroke-line-join: round;
+    fill: transparent;
+    commands: "M 2 4.5 H 8 C 10.2 4.5 12 6.3 12 8.5 V 20 C 12 18.8 10.8 17.8 9.4 17.8 H 2 Z M 22 4.5 H 16 C 13.8 4.5 12 6.3 12 8.5 V 20 C 12 18.8 13.2 17.8 14.6 17.8 H 22 Z";
+}
+
+export component IconGrid inherits Path {
+    in property <color> color: #6E6E73;
+    width: 15px;
+    height: 15px;
     viewbox-width: 24;
     viewbox-height: 24;
     stroke: color;
     stroke-width: 1.45px;
     stroke-line-join: round;
     fill: transparent;
-    commands: "M 5.5 5.5 H 18.5 V 18.5 H 5.5 Z";
+    commands: "M 3 3 H 10 V 10 H 3 Z M 14 3 H 21 V 10 H 14 Z M 3 14 H 10 V 21 H 3 Z M 14 14 H 21 V 21 H 14 Z";
 }
 
-export component IconWinRestore inherits Path {
+export component IconList inherits Path {
+    in property <color> color: #6E6E73;
+    width: 15px;
+    height: 15px;
+    viewbox-width: 24;
+    viewbox-height: 24;
+    stroke: color;
+    stroke-width: 1.65px;
+    stroke-line-cap: round;
+    fill: transparent;
+    commands: "M 8.5 5.5 H 21 M 8.5 12 H 21 M 8.5 18.5 H 21 M 3.5 5.5 H 4.2 M 3.5 12 H 4.2 M 3.5 18.5 H 4.2";
+}
+
+export component IconStamp {
+    in property <color> color: #6E6E73;
+    width: 15px;
+    height: 15px;
+
+    Path {
+        width: parent.width;
+        height: parent.height;
+        viewbox-width: 24;
+        viewbox-height: 24;
+        stroke: root.color;
+        stroke-width: 1.5px;
+        fill: transparent;
+        commands: "M 12 21.5 A 9.5 9.5 0 1 0 12 2.5 A 9.5 9.5 0 1 0 12 21.5 Z";
+    }
+
+    Path {
+        width: parent.width;
+        height: parent.height;
+        viewbox-width: 24;
+        viewbox-height: 24;
+        fill: root.color;
+        stroke: transparent;
+        commands: "M 12 6.8 L 13.5 10.1 L 17.1 10.5 L 14.4 12.9 L 15.1 16.5 L 12 14.7 L 8.9 16.5 L 9.6 12.9 L 6.9 10.5 L 10.5 10.1 Z";
+    }
+}
+
+export component IconExport inherits Path {
+    in property <color> color: #6E6E73;
+    width: 16px;
+    height: 16px;
+    viewbox-width: 24;
+    viewbox-height: 24;
+    stroke: color;
+    stroke-width: 1.55px;
+    stroke-line-cap: round;
+    stroke-line-join: round;
+    fill: transparent;
+    commands: "M 12 3 V 15.5 M 6.5 10.5 L 12 15.8 L 17.5 10.5 M 3.5 17.5 V 20.5 H 20.5 V 17.5";
+}
+
+export component IconChevronDown inherits Path {
     in property <color> color: #6E6E73;
     width: 12px;
     height: 12px;
     viewbox-width: 24;
     viewbox-height: 24;
     stroke: color;
-    stroke-width: 1.4px;
-    stroke-line-join: round;
+    stroke-width: 1.8px;
     stroke-line-cap: round;
+    stroke-line-join: round;
     fill: transparent;
-    commands: "M 8.5 5.5 H 18.5 V 15.5 H 15.5 M 5.5 8.5 H 15.5 V 18.5 H 5.5 Z";
+    commands: "M 5.5 9 L 12 15.5 L 18.5 9";
 }

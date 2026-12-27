@@ -1,0 +1,1519 @@
+import { Theme } from "../theme.slint";
+import { SoftButton } from "../components/switch.slint";
+import { InteractiveVScrollbar, InteractiveHScrollbar } from "../components/scrollbar.slint";
+import {
+    IconBookOpen,
+    IconChevronDown,
+    IconChevronLeft,
+    IconChevronRight,
+    IconClose,
+    IconCopy,
+    IconExport,
+    IconEye,
+    IconEyeOff,
+    IconFitPage,
+    IconFitWidth,
+    IconGrid,
+    IconList,
+    IconMoon,
+    IconPlus,
+    IconRotateCw,
+    IconSidebar,
+    IconStamp,
+    IconSun,
+    IconMonitor,
+    IconZoomIn,
+    IconZoomOut,
+} from "../components/icons.slint";
+import {
+    ReaderPageSlot,
+    ReaderSealItem,
+    ReaderTabItem,
+    ReaderThumbItem,
+    TocPreviewItem,
+} from "types.slint";
+import { ThumbnailSidebarPane } from "thumbnail_sidebar.slint";
+import { ZoomDropdownMenu } from "zoom_menu.slint";
+
+component ToolIconBtn inherits Rectangle {
+    in property <bool> active: false;
+    in property <bool> enabled: true;
+    callback clicked();
+
+    width: 32px;
+    height: 32px;
+    border-radius: 7px;
+    background: active
+        ? Theme.accent-soft-bg
+        : (ta.has-hover && enabled ? Theme.sidebar-item-hover : transparent);
+    opacity: enabled ? 1.0 : 0.45;
+
+    HorizontalLayout {
+        alignment: center;
+        VerticalLayout {
+            alignment: center;
+            @children
+        }
+    }
+
+    ta := TouchArea {
+        width: 100%;
+        height: 100%;
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => { root.clicked(); }
+    }
+}
+
+export component ReaderView inherits Rectangle {
+    // Theme & Batch Cross-Links
+    in property <int> theme-mode: 0;
+    in property <int> batch-count: 0;
+    in property <bool> shortcuts-enabled: true;
+
+    // Tab State
+    in property <[ReaderTabItem]> tabs: [];
+    in property <int> active-tab-id: -1;
+    in property <bool> has-doc: false;
+    // 0=loading, 1=ready, 2=password_required, 3=drm, 4=error
+    in property <int> doc-status: 0;
+    in property <string> doc-title: "";
+    in property <string> doc-error: "";
+    in property <string> doc-version: "";
+    in property <string> doc-cipher: "";
+    in property <string> doc-fonts: "";
+
+    // View Controls
+    in property <int> current-page: 1;
+    in property <int> page-count: 0;
+    in property <int> zoom-percent: 100;
+    in property <int> fit-mode: 0; // 0=FitWidth, 1=FitPage, 2=Custom
+    in property <int> eye-care-mode: 0; // 0=White, 1=Sepia, 2=Dark
+    in property <bool> sidebar-open: true;
+    in property <int> sidebar-tab: 0; // 0=Thumbs, 1=Toc, 2=Seals
+
+    // Content Models
+    in property <[ReaderPageSlot]> pages: [];
+    in property <[ReaderThumbItem]> thumbs: [];
+    in property <[TocPreviewItem]> toc-items: [];
+    in property <[ReaderSealItem]> seals: [];
+    in property <float> max-page-width: 0;
+
+    // Scroll Sync (Rust bumps `scroll-request-seq` to jump Flickable cleanly)
+    in property <int> scroll-request-seq: 0;
+    in property <float> scroll-target-x: 0;
+    in property <float> scroll-target-y: 0;
+
+    // Toast Notification
+    in property <string> toast-text: "";
+    in property <bool> toast-visible: false;
+    in property <bool> toast-has-output: false;
+
+    // Password Unlock Input (local transient state)
+    property <string> unlock-password: "";
+    property <bool> show-unlock-password: false;
+    property <string> page-input-text: "1";
+    property <bool> page-input-focused: false;
+    property <bool> zoom-menu-open: false;
+    private property <color> page-placeholder-ink: root.eye-care-mode == 2
+        ? #9AA1B2
+        : (root.eye-care-mode == 1 ? #6B6252 : #59606E);
+
+    // Callbacks
+    callback switch-to-converter();
+    callback cycle-theme-mode();
+    callback open-file-dialog();
+    callback switch-tab(int);
+    callback close-tab(int);
+    callback toggle-sidebar();
+    callback set-sidebar-tab(int);
+    callback goto-page(int);
+    callback zoom-in();
+    callback zoom-out();
+    callback set-zoom-percent(int);
+    callback set-fit-mode(int);
+    callback rotate-cw();
+    callback set-eye-care-mode(int);
+    callback viewport-changed(float, float, float);
+    callback unlock-document(string);
+    callback copy-current-page();
+    callback export-pdf();
+    callback export-docx();
+    callback toast-open-output();
+    callback toast-reveal-output();
+    callback dismiss-toast();
+
+    init => {
+        if (root.shortcuts-enabled) {
+            focus-scope.focus();
+        }
+    }
+
+    changed shortcuts-enabled => {
+        if (root.shortcuts-enabled && root.doc-status == 1) {
+            focus-scope.focus();
+        } else if (!root.shortcuts-enabled) {
+            root.zoom-menu-open = false;
+        }
+    }
+
+    changed scroll-request-seq => {
+        canvas-flick.content-x = -clamp(
+            root.scroll-target-x * 1px,
+            0px,
+            max(0px, canvas-flick.content-width - canvas-flick.width)
+        );
+        canvas-flick.content-y = -clamp(
+            root.scroll-target-y * 1px,
+            0px,
+            max(0px, canvas-flick.content-height - canvas-flick.height)
+        );
+    }
+
+    changed current-page => {
+        if (!root.page-input-focused) {
+            root.page-input-text = root.current-page + "";
+        }
+    }
+
+    changed active-tab-id => {
+        root.unlock-password = "";
+        root.show-unlock-password = false;
+        root.page-input-text = root.current-page + "";
+        root.zoom-menu-open = false;
+        if (root.shortcuts-enabled && root.doc-status == 1) {
+            focus-scope.focus();
+        }
+    }
+
+    changed doc-status => {
+        if (root.doc-status != 1) {
+            root.zoom-menu-open = false;
+        } else {
+            root.unlock-password = "";
+            root.show-unlock-password = false;
+            if (root.shortcuts-enabled) {
+                focus-scope.focus();
+            }
+        }
+    }
+
+    background: Theme.dark-mode ? #14161B : #E8ECF2;
+
+    focus-scope := FocusScope {
+        x: 0px;
+        y: 0px;
+        width: 100%;
+        height: 100%;
+
+        key-pressed(ev) => {
+            if (!root.shortcuts-enabled) {
+                return reject;
+            }
+            if (ev.text == Key.Escape) {
+                if (root.zoom-menu-open) {
+                    root.zoom-menu-open = false;
+                    return accept;
+                }
+                if (root.page-input-focused) {
+                    root.page-input-text = root.current-page + "";
+                    focus-scope.focus();
+                    return accept;
+                }
+                if (root.toast-visible) {
+                    root.dismiss-toast();
+                    return accept;
+                }
+                return reject;
+            }
+            if (root.doc-status != 1 || root.page-input-focused) {
+                return reject;
+            }
+            if (ev.modifiers.control && (ev.text == "=" || ev.text == "+")) {
+                root.zoom-in();
+                return accept;
+            }
+            if (ev.modifiers.control && ev.text == "-") {
+                root.zoom-out();
+                return accept;
+            }
+            if (ev.modifiers.control && ev.text == "0") {
+                root.set-fit-mode(0);
+                return accept;
+            }
+            if (ev.text == Key.PageDown || ev.text == Key.RightArrow) {
+                root.goto-page(root.current-page + 1);
+                return accept;
+            }
+            if (ev.text == Key.PageUp || ev.text == Key.LeftArrow) {
+                root.goto-page(root.current-page - 1);
+                return accept;
+            }
+            if (ev.text == Key.Home) {
+                root.goto-page(1);
+                return accept;
+            }
+            if (ev.text == Key.End) {
+                root.goto-page(root.page-count);
+                return accept;
+            }
+            return reject;
+        }
+
+        VerticalLayout {
+            spacing: 0px;
+
+            // ============================================================
+            // 1. TOP MULTI-DOCUMENT TAB BAR (40px, WPS PDF style)
+            // ============================================================
+            Rectangle {
+                height: 40px;
+                vertical-stretch: 0;
+                background: Theme.sidebar-bg;
+
+                Rectangle {
+                    x: 0px;
+                    y: parent.height - 1px;
+                    width: parent.width;
+                    height: 1px;
+                    background: Theme.sidebar-divider;
+                }
+
+                HorizontalLayout {
+                    padding-left: 10px;
+                    padding-right: 10px;
+                    spacing: 6px;
+
+                    // Scrollable tab strip + pinned "+" button
+                    HorizontalLayout {
+                        horizontal-stretch: 1;
+                        min-width: 0px;
+                        spacing: 4px;
+
+                        Rectangle {
+                            horizontal-stretch: 1;
+                            min-width: 0px;
+                            clip: true;
+
+                            tab-flick := Flickable {
+                                x: 0px;
+                                y: 0px;
+                                width: parent.width;
+                                height: parent.height;
+                                content-width: max(self.width, tab-row.preferred-width);
+                                content-height: self.height;
+
+                                tab-row := HorizontalLayout {
+                                    padding-top: 8px;
+                                    spacing: 4px;
+                                    alignment: start;
+
+                                    for tab in root.tabs : Rectangle {
+                                        height: 32px;
+                                        min-width: 112px;
+                                        max-width: 210px;
+                                        border-top-left-radius: 7px;
+                                        border-top-right-radius: 7px;
+                                        background: tab.id == root.active-tab-id
+                                            ? Theme.window-bg
+                                            : (tab-ta.has-hover ? Theme.sidebar-item-hover : transparent);
+                                        border-width: tab.id == root.active-tab-id ? 1px : 0px;
+                                        border-color: Theme.sidebar-divider;
+
+                                        tab-ta := TouchArea {
+                                            mouse-cursor: pointer;
+                                            clicked => { root.switch-tab(tab.id); }
+                                        }
+
+                                        HorizontalLayout {
+                                            padding-left: 9px;
+                                            padding-right: 6px;
+                                            spacing: 6px;
+
+                                            VerticalLayout {
+                                                alignment: center;
+                                                Rectangle {
+                                                    height: 16px;
+                                                    border-radius: 3px;
+                                                    background: tab.format-badge == "CEBX"
+                                                        ? (Theme.dark-mode ? #4E55B0 : #5258C4)
+                                                        : (Theme.dark-mode ? #4A5264 : #6B7587);
+                                                    HorizontalLayout {
+                                                        padding-left: 4px;
+                                                        padding-right: 4px;
+                                                        Text {
+                                                            text: tab.format-badge;
+                                                            font-size: 9px;
+                                                            font-weight: 600;
+                                                            color: #FFFFFF;
+                                                            vertical-alignment: center;
+                                                        }
+                                                    }
+                                                }
+                                            }
+
+                                            Text {
+                                                text: tab.title;
+                                                font-size: 12px;
+                                                font-weight: tab.id == root.active-tab-id ? 500 : 400;
+                                                color: tab.id == root.active-tab-id ? Theme.text-primary : Theme.text-secondary;
+                                                horizontal-stretch: 1;
+                                                min-width: 0px;
+                                                overflow: elide;
+                                                vertical-alignment: center;
+                                            }
+
+                                            VerticalLayout {
+                                                alignment: center;
+                                                Rectangle {
+                                                    width: 20px;
+                                                    height: 20px;
+                                                    border-radius: 4px;
+                                                    background: close-ta.has-hover ? Theme.sidebar-item-active : transparent;
+                                                    IconClose {
+                                                        width: 12px;
+                                                        height: 12px;
+                                                        x: 4px;
+                                                        y: 4px;
+                                                        color: Theme.text-muted;
+                                                    }
+                                                    close-ta := TouchArea {
+                                                        mouse-cursor: pointer;
+                                                        clicked => { root.close-tab(tab.id); }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // "+" open new document button (pinned right of tab strip)
+                        VerticalLayout {
+                            alignment: center;
+                            ToolIconBtn {
+                                clicked => { root.open-file-dialog(); }
+                                IconPlus {
+                                    width: 17px;
+                                    height: 17px;
+                                    color: Theme.text-secondary;
+                                }
+                            }
+                        }
+                    }
+
+                    // Right controls: Theme Toggle + Switch to Batch Converter
+                    HorizontalLayout {
+                        horizontal-stretch: 0;
+                        spacing: 6px;
+                        alignment: end;
+
+                        VerticalLayout {
+                            alignment: center;
+                            ToolIconBtn {
+                                clicked => { root.cycle-theme-mode(); }
+                                if root.theme-mode == 0 : IconMonitor {
+                                    width: 17px; height: 17px;
+                                    color: Theme.text-secondary;
+                                }
+                                if root.theme-mode == 1 : IconSun {
+                                    width: 17px; height: 17px;
+                                    color: Theme.warning-text;
+                                }
+                                if root.theme-mode == 2 : IconMoon {
+                                    width: 17px; height: 17px;
+                                    color: Theme.accent;
+                                }
+                            }
+                        }
+
+                        VerticalLayout {
+                            alignment: center;
+                            SoftButton {
+                                label: root.batch-count > 0
+                                    ? ("批量转换 (" + root.batch-count + ")")
+                                    : "批量转换";
+                                height: 28px;
+                                min-width: 82px;
+                                clicked => { root.switch-to-converter(); }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // ============================================================
+            // 2. READER TOOLBAR (48px)
+            // ============================================================
+            Rectangle {
+                height: 48px;
+                vertical-stretch: 0;
+                background: Theme.window-bg;
+
+                Rectangle {
+                    x: 0px;
+                    y: parent.height - 1px;
+                    width: parent.width;
+                    height: 1px;
+                    background: Theme.sidebar-divider;
+                }
+
+                HorizontalLayout {
+                    padding-left: 10px;
+                    padding-right: 10px;
+                    spacing: 4px;
+
+                    // Left: Sidebar toggle + Page stepper
+                    HorizontalLayout {
+                        spacing: 4px;
+                        alignment: start;
+
+                        VerticalLayout {
+                            alignment: center;
+                            ToolIconBtn {
+                                enabled: root.has-doc;
+                                active: root.sidebar-open && root.has-doc;
+                                clicked => {
+                                    focus-scope.focus();
+                                    root.toggle-sidebar();
+                                }
+                                IconSidebar {
+                                    width: 18px; height: 18px;
+                                    color: (root.sidebar-open && root.has-doc) ? Theme.accent : Theme.text-secondary;
+                                }
+                            }
+                        }
+
+                        VerticalLayout {
+                            alignment: center;
+                            Rectangle { width: 1px; height: 20px; background: Theme.sidebar-divider; }
+                        }
+
+                        VerticalLayout {
+                            alignment: center;
+                            ToolIconBtn {
+                                enabled: root.doc-status == 1 && root.current-page > 1;
+                                clicked => {
+                                    focus-scope.focus();
+                                    root.goto-page(root.current-page - 1);
+                                }
+                                IconChevronLeft {
+                                    width: 17px; height: 17px;
+                                    color: Theme.text-primary;
+                                }
+                            }
+                        }
+
+                        VerticalLayout {
+                            alignment: center;
+                            Rectangle {
+                                width: 44px;
+                                height: 28px;
+                                border-radius: 5px;
+                                background: Theme.control-bg;
+                                border-width: 1px;
+                                border-color: page-ti.has-focus ? Theme.accent : Theme.control-border;
+
+                                page-ti := TextInput {
+                                    text <=> root.page-input-text;
+                                    font-size: 12px;
+                                    color: Theme.text-primary;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                    single-line: true;
+                                    enabled: root.doc-status == 1;
+                                    changed has-focus => {
+                                        root.page-input-focused = self.has-focus;
+                                        if (!self.has-focus) {
+                                            root.page-input-text = root.current-page + "";
+                                        }
+                                    }
+                                    accepted => {
+                                        let parsed = self.text.to-float();
+                                        if (parsed >= 1) {
+                                            root.goto-page(round(parsed));
+                                        }
+                                        root.page-input-text = root.current-page + "";
+                                        focus-scope.focus();
+                                    }
+                                }
+                            }
+                        }
+
+                        Text {
+                            text: "/ " + root.page-count;
+                            font-size: 12px;
+                            color: Theme.text-secondary;
+                            vertical-alignment: center;
+                        }
+
+                        VerticalLayout {
+                            alignment: center;
+                            ToolIconBtn {
+                                enabled: root.doc-status == 1 && root.current-page < root.page-count;
+                                clicked => {
+                                    focus-scope.focus();
+                                    root.goto-page(root.current-page + 1);
+                                }
+                                IconChevronRight {
+                                    width: 17px; height: 17px;
+                                    color: Theme.text-primary;
+                                }
+                            }
+                        }
+                    }
+
+                    Rectangle { horizontal-stretch: 1; }
+
+                    // Center: Zoom / Fit / Rotate / Eye-Care
+                    HorizontalLayout {
+                        spacing: 4px;
+                        alignment: center;
+
+                        VerticalLayout {
+                            alignment: center;
+                            ToolIconBtn {
+                                enabled: root.doc-status == 1;
+                                clicked => { root.zoom-out(); }
+                                IconZoomOut {
+                                    width: 18px; height: 18px;
+                                    color: Theme.text-primary;
+                                }
+                            }
+                        }
+
+                        VerticalLayout {
+                            alignment: center;
+                            zoom-btn := Rectangle {
+                                width: 66px;
+                                height: 28px;
+                                border-radius: 6px;
+                                background: root.zoom-menu-open
+                                    ? Theme.accent-soft-bg
+                                    : (zoom-btn-ta.has-hover && root.doc-status == 1 ? Theme.sidebar-item-hover : Theme.control-bg);
+                                border-width: 1px;
+                                border-color: root.zoom-menu-open ? Theme.accent : Theme.control-border;
+                                opacity: root.doc-status == 1 ? 1.0 : 0.45;
+
+                                HorizontalLayout {
+                                    padding-left: 6px;
+                                    padding-right: 5px;
+                                    spacing: 2px;
+                                    alignment: center;
+
+                                    Text {
+                                        text: root.zoom-percent + "%";
+                                        font-size: 12px;
+                                        font-weight: 500;
+                                        color: root.zoom-menu-open ? Theme.accent : Theme.text-primary;
+                                        vertical-alignment: center;
+                                    }
+
+                                    VerticalLayout {
+                                        alignment: center;
+                                        IconChevronDown {
+                                            width: 12px;
+                                            height: 12px;
+                                            color: root.zoom-menu-open ? Theme.accent : Theme.text-secondary;
+                                        }
+                                    }
+                                }
+
+                                zoom-btn-ta := TouchArea {
+                                    width: 100%;
+                                    height: 100%;
+                                    enabled: root.doc-status == 1;
+                                    mouse-cursor: root.doc-status == 1 ? pointer : default;
+                                    clicked => {
+                                        focus-scope.focus();
+                                        root.zoom-menu-open = !root.zoom-menu-open;
+                                    }
+                                }
+                            }
+                        }
+
+                        VerticalLayout {
+                            alignment: center;
+                            ToolIconBtn {
+                                enabled: root.doc-status == 1;
+                                clicked => { root.zoom-in(); }
+                                IconZoomIn {
+                                    width: 18px; height: 18px;
+                                    color: Theme.text-primary;
+                                }
+                            }
+                        }
+
+                        VerticalLayout {
+                            alignment: center;
+                            ToolIconBtn {
+                                enabled: root.doc-status == 1;
+                                active: root.fit-mode == 0;
+                                clicked => { root.set-fit-mode(0); }
+                                IconFitWidth {
+                                    width: 18px; height: 18px;
+                                    color: root.fit-mode == 0 ? Theme.accent : Theme.text-secondary;
+                                }
+                            }
+                        }
+
+                        VerticalLayout {
+                            alignment: center;
+                            ToolIconBtn {
+                                enabled: root.doc-status == 1;
+                                active: root.fit-mode == 1;
+                                clicked => { root.set-fit-mode(1); }
+                                IconFitPage {
+                                    width: 18px; height: 18px;
+                                    color: root.fit-mode == 1 ? Theme.accent : Theme.text-secondary;
+                                }
+                            }
+                        }
+
+                        VerticalLayout {
+                            alignment: center;
+                            ToolIconBtn {
+                                enabled: root.doc-status == 1;
+                                clicked => { root.rotate-cw(); }
+                                IconRotateCw {
+                                    width: 18px; height: 18px;
+                                    color: Theme.text-secondary;
+                                }
+                            }
+                        }
+
+                        VerticalLayout {
+                            alignment: center;
+                            Rectangle { width: 1px; height: 20px; background: Theme.sidebar-divider; }
+                        }
+
+                        // Paper mode pill: 白纸 / 护眼 / 夜间
+                        VerticalLayout {
+                            alignment: center;
+                            Rectangle {
+                                height: 30px;
+                                border-radius: 7px;
+                                background: Theme.segment-bg;
+                                border-width: 1px;
+                                border-color: Theme.card-border;
+                                opacity: root.doc-status == 1 ? 1.0 : 0.45;
+                                HorizontalLayout {
+                                    padding: 2px;
+                                    spacing: 2px;
+                                    for pm in [
+                                        { id: 0, label: "白纸" },
+                                        { id: 1, label: "护眼" },
+                                        { id: 2, label: "夜间" },
+                                    ] : Rectangle {
+                                        width: 36px;
+                                        border-radius: 5px;
+                                        background: root.eye-care-mode == pm.id ? Theme.segment-active-bg : transparent;
+                                        Text {
+                                            text: pm.label;
+                                            font-size: 12px;
+                                            font-weight: root.eye-care-mode == pm.id ? 500 : 400;
+                                            color: root.eye-care-mode == pm.id ? Theme.text-primary : Theme.text-secondary;
+                                            horizontal-alignment: center;
+                                            vertical-alignment: center;
+                                        }
+                                        TouchArea {
+                                            enabled: root.doc-status == 1;
+                                            mouse-cursor: root.doc-status == 1 ? pointer : default;
+                                            clicked => {
+                                                focus-scope.focus();
+                                                root.set-eye-care-mode(pm.id);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    Rectangle { horizontal-stretch: 1; }
+
+                    // Right: Copy page text + One-click Export PDF & Word
+                    HorizontalLayout {
+                        spacing: 6px;
+                        alignment: end;
+
+                        VerticalLayout {
+                            alignment: center;
+                            if root.width >= 920px : SoftButton {
+                                label: "复制本页";
+                                height: 30px;
+                                min-width: 76px;
+                                enabled: root.doc-status == 1;
+                                clicked => { root.copy-current-page(); }
+                                VerticalLayout {
+                                    alignment: center;
+                                    IconCopy { width: 15px; height: 15px; color: Theme.text-secondary; }
+                                }
+                            }
+                            if root.width < 920px : ToolIconBtn {
+                                enabled: root.doc-status == 1;
+                                clicked => { root.copy-current-page(); }
+                                IconCopy { width: 16px; height: 16px; color: Theme.text-secondary; }
+                            }
+                        }
+
+                        VerticalLayout {
+                            alignment: center;
+                            SoftButton {
+                                label: "转 PDF";
+                                soft-accent: true;
+                                height: 30px;
+                                min-width: 70px;
+                                enabled: root.doc-status == 1;
+                                clicked => { root.export-pdf(); }
+                                VerticalLayout {
+                                    alignment: center;
+                                    IconExport { width: 15px; height: 15px; color: Theme.accent-soft-text; }
+                                }
+                            }
+                        }
+
+                        VerticalLayout {
+                            alignment: center;
+                            SoftButton {
+                                label: "转 Word";
+                                primary: true;
+                                height: 30px;
+                                min-width: 76px;
+                                enabled: root.doc-status == 1;
+                                clicked => { root.export-docx(); }
+                                VerticalLayout {
+                                    alignment: center;
+                                    IconExport { width: 15px; height: 15px; color: #FFFFFF; }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // ============================================================
+            // 3. MAIN SPLIT BODY (Collapsible Left Panel + Canvas)
+            // ============================================================
+            HorizontalLayout {
+                vertical-stretch: 1;
+                spacing: 0px;
+
+                // Left Navigation Panel (244px)
+                if root.sidebar-open && root.has-doc : Rectangle {
+                    width: 244px;
+                    horizontal-stretch: 0;
+                    background: Theme.sidebar-bg;
+
+                    Rectangle {
+                        x: parent.width - 1px;
+                        y: 0px;
+                        width: 1px;
+                        height: parent.height;
+                        background: Theme.sidebar-divider;
+                    }
+
+                    VerticalLayout {
+                        padding: 10px;
+                        spacing: 10px;
+
+                        // Sidebar sub-tabs: 缩略图 / 目录 / 签章
+                        Rectangle {
+                            height: 34px;
+                            border-radius: 7px;
+                            background: Theme.segment-bg;
+                            border-width: 1px;
+                            border-color: Theme.card-border;
+                            HorizontalLayout {
+                                padding: 2px;
+                                spacing: 2px;
+                                for st in [
+                                    { idx: 0, label: "缩略图" },
+                                    { idx: 1, label: "目录" },
+                                    { idx: 2, label: "签章" },
+                                ] : Rectangle {
+                                    horizontal-stretch: 1;
+                                    border-radius: 5px;
+                                    background: root.sidebar-tab == st.idx ? Theme.segment-active-bg : transparent;
+                                    HorizontalLayout {
+                                        alignment: center;
+                                        spacing: 4px;
+                                        VerticalLayout {
+                                            alignment: center;
+                                            if st.idx == 0 : IconGrid {
+                                                width: 15px; height: 15px;
+                                                color: root.sidebar-tab == 0 ? Theme.accent : Theme.text-muted;
+                                            }
+                                            if st.idx == 1 : IconList {
+                                                width: 15px; height: 15px;
+                                                color: root.sidebar-tab == 1 ? Theme.accent : Theme.text-muted;
+                                            }
+                                            if st.idx == 2 : IconStamp {
+                                                width: 15px; height: 15px;
+                                                color: root.sidebar-tab == 2 ? Theme.seal-text : Theme.text-muted;
+                                            }
+                                        }
+                                        Text {
+                                            text: st.label;
+                                            font-size: 12px;
+                                            font-weight: root.sidebar-tab == st.idx ? 500 : 400;
+                                            color: root.sidebar-tab == st.idx ? Theme.text-primary : Theme.text-secondary;
+                                            vertical-alignment: center;
+                                        }
+                                    }
+                                    TouchArea {
+                                        mouse-cursor: pointer;
+                                        clicked => { root.set-sidebar-tab(st.idx); }
+                                    }
+                                }
+                            }
+                        }
+
+                        // Sub-tab 0: Thumbnails (with draggable scrollbar & auto-follow)
+                        if root.sidebar-tab == 0 : ThumbnailSidebarPane {
+                            vertical-stretch: 1;
+                            thumbs: root.thumbs;
+                            doc-status: root.doc-status;
+                            current-page: root.current-page;
+                            active-tab-id: root.active-tab-id;
+                            eye-care-mode: root.eye-care-mode;
+                            goto-page(p) => {
+                                focus-scope.focus();
+                                root.goto-page(p);
+                            }
+                        }
+
+                        // Sub-tab 1: TOC Bookmarks
+                        if root.sidebar-tab == 1 : Rectangle {
+                            vertical-stretch: 1;
+                            clip: true;
+
+                            toc-flick := Flickable {
+                                x: 0px;
+                                y: 0px;
+                                width: parent.width;
+                                height: parent.height;
+                                content-width: self.width;
+                                content-height: toc-col.preferred-height + 8px;
+
+                                toc-col := VerticalLayout {
+                                    width: parent.width;
+                                    padding-right: 10px;
+                                    spacing: 3px;
+
+                                    if root.doc-status != 1 : Text {
+                                        text: root.doc-status == 0 ? "正在解析目录..." : "文档解锁或加载后显示目录";
+                                        font-size: 12px;
+                                        color: Theme.text-muted;
+                                        horizontal-alignment: center;
+                                        wrap: word-wrap;
+                                    }
+
+                                    if root.doc-status == 1 && root.toc-items.length == 0 : Text {
+                                        text: "该文档未包含内置目录书签";
+                                        font-size: 12px;
+                                        color: Theme.text-muted;
+                                        horizontal-alignment: center;
+                                    }
+
+                                    for item in root.toc-items : Rectangle {
+                                        height: 30px;
+                                        border-radius: 6px;
+                                        background: toc-ta.has-hover ? Theme.sidebar-item-hover : transparent;
+                                        HorizontalLayout {
+                                            padding-left: 8px + item.indent * 12px;
+                                            padding-right: 8px;
+                                            spacing: 6px;
+                                            Text {
+                                                text: item.title;
+                                                font-size: 12px;
+                                                color: Theme.text-primary;
+                                                horizontal-stretch: 1;
+                                                overflow: elide;
+                                                vertical-alignment: center;
+                                            }
+                                            Text {
+                                                text: item.page + "";
+                                                font-size: 11px;
+                                                color: Theme.text-muted;
+                                                vertical-alignment: center;
+                                            }
+                                        }
+                                        toc-ta := TouchArea {
+                                            mouse-cursor: pointer;
+                                            clicked => {
+                                                focus-scope.focus();
+                                                root.goto-page(item.page);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            if toc-flick.content-height > toc-flick.height : InteractiveVScrollbar {
+                                x: parent.width - self.width;
+                                y: 0px;
+                                height: parent.height;
+                                content-height: toc-flick.content-height;
+                                viewport-height: toc-flick.height;
+                                content-y <=> toc-flick.content-y;
+                            }
+                        }
+
+                        // Sub-tab 2: Seals & Document Info
+                        if root.sidebar-tab == 2 : Rectangle {
+                            vertical-stretch: 1;
+                            clip: true;
+
+                            seal-flick := Flickable {
+                                x: 0px;
+                                y: 0px;
+                                width: parent.width;
+                                height: parent.height;
+                                content-width: self.width;
+                                content-height: seal-col.preferred-height + 8px;
+
+                                seal-col := VerticalLayout {
+                                    width: parent.width;
+                                    padding-right: 10px;
+                                    spacing: 10px;
+
+                                    for s in root.seals : Rectangle {
+                                        border-radius: 8px;
+                                        background: Theme.card-bg;
+                                        border-width: 1px;
+                                        border-color: seal-ta.has-hover ? Theme.accent : Theme.card-border;
+                                        seal-ta := TouchArea {
+                                            mouse-cursor: pointer;
+                                            clicked => {
+                                                focus-scope.focus();
+                                                root.goto-page(s.page);
+                                            }
+                                        }
+                                        VerticalLayout {
+                                            padding: 10px;
+                                            spacing: 6px;
+                                            Rectangle {
+                                                height: 76px;
+                                                border-radius: 6px;
+                                                background: #FFFFFF;
+                                                border-width: 1px;
+                                                border-color: #E5E8EF;
+                                                Image {
+                                                    width: 140px;
+                                                    height: 64px;
+                                                    x: (parent.width - self.width) / 2;
+                                                    y: 6px;
+                                                    source: s.seal-image;
+                                                    image-fit: contain;
+                                                }
+                                            }
+                                            Text {
+                                                text: s.signer;
+                                                font-size: 12px;
+                                                font-weight: 500;
+                                                color: Theme.text-primary;
+                                            }
+                                            Text {
+                                                text: s.meta-text + "（点击跳转）";
+                                                font-size: 10px;
+                                                color: Theme.text-muted;
+                                                wrap: word-wrap;
+                                            }
+                                        }
+                                    }
+
+                                    if root.doc-status != 1 : Text {
+                                        text: root.doc-status == 0 ? "正在解析签章信息..." : "文档解锁或加载后显示签章";
+                                        font-size: 11px;
+                                        color: Theme.text-muted;
+                                        horizontal-alignment: center;
+                                        wrap: word-wrap;
+                                    }
+
+                                    if root.doc-status == 1 && root.seals.length == 0 : Text {
+                                        text: "未检测到 Section 255 电子签章";
+                                        font-size: 11px;
+                                        color: Theme.text-muted;
+                                        horizontal-alignment: center;
+                                    }
+
+                                    Rectangle { height: 1px; background: Theme.sidebar-divider; }
+
+                                    VerticalLayout {
+                                        spacing: 4px;
+                                        Text {
+                                            text: "文档信息";
+                                            font-size: 11px;
+                                            font-weight: 600;
+                                            color: Theme.text-secondary;
+                                        }
+                                        if root.doc-version != "" : Text {
+                                            text: "版本：" + root.doc-version;
+                                            font-size: 11px;
+                                            color: Theme.text-muted;
+                                        }
+                                        if root.doc-cipher != "" : Text {
+                                            text: "加密：" + root.doc-cipher;
+                                            font-size: 11px;
+                                            color: Theme.text-muted;
+                                        }
+                                        if root.doc-fonts != "" : Text {
+                                            text: "字体：" + root.doc-fonts;
+                                            font-size: 11px;
+                                            color: Theme.text-muted;
+                                            wrap: word-wrap;
+                                        }
+                                    }
+                                }
+                            }
+
+                            if seal-flick.content-height > seal-flick.height : InteractiveVScrollbar {
+                                x: parent.width - self.width;
+                                y: 0px;
+                                height: parent.height;
+                                content-height: seal-flick.content-height;
+                                viewport-height: seal-flick.height;
+                                content-y <=> seal-flick.content-y;
+                            }
+                        }
+                    }
+                }
+
+                // Right Main Reading Canvas
+                canvas-host := Rectangle {
+                    horizontal-stretch: 1;
+                    clip: true;
+                    background: Theme.dark-mode ? #14161B : #E8ECF2;
+
+                    changed width => {
+                        root.viewport-changed(
+                            max(0.0, -canvas-flick.content-y / 1px),
+                            self.height / 1px,
+                            self.width / 1px
+                        );
+                    }
+                    changed height => {
+                        root.viewport-changed(
+                            max(0.0, -canvas-flick.content-y / 1px),
+                            self.height / 1px,
+                            self.width / 1px
+                        );
+                    }
+
+                    // Continuous virtualized document canvas (unconditional so its id stays in scope)
+                    canvas-flick := Flickable {
+                        x: 0px;
+                        y: 0px;
+                        width: 100%;
+                        height: 100%;
+                        visible: root.has-doc && root.doc-status == 1;
+                        content-width: max(self.width, root.max-page-width * 1px + 48px);
+                        content-height: page-stack.preferred-height;
+
+                        changed content-y => {
+                            if (root.has-doc && root.doc-status == 1) {
+                                root.viewport-changed(
+                                    max(0.0, -self.content-y / 1px),
+                                    self.height / 1px,
+                                    self.width / 1px
+                                );
+                            }
+                        }
+
+                        page-stack := VerticalLayout {
+                            width: max(canvas-flick.width, root.max-page-width * 1px + 48px);
+                            padding-top: 20px;
+                            padding-bottom: 36px;
+                            padding-left: 24px;
+                            padding-right: 24px;
+                            spacing: 16px;
+                            alignment: start;
+
+                            for slot in root.pages : HorizontalLayout {
+                                alignment: center;
+
+                                Rectangle {
+                                    width: slot.display-width * 1px;
+                                    height: slot.display-height * 1px;
+                                    horizontal-stretch: 0;
+                                    border-radius: 3px;
+                                    background: root.eye-care-mode == 1 ? #F9F3E3 : (root.eye-care-mode == 2 ? #1E2026 : #FFFFFF);
+                                    border-width: 1px;
+                                    border-color: Theme.dark-mode ? #2C303A : #CFD6E2;
+                                    drop-shadow-blur: 14px;
+                                    drop-shadow-offset-y: 4px;
+                                    drop-shadow-color: Theme.dark-mode ? #00000060 : #0F172A1C;
+                                    clip: true;
+
+                                    if slot.has-image : Image {
+                                        x: 0px;
+                                        y: 0px;
+                                        width: parent.width;
+                                        height: parent.height;
+                                        source: slot.page-image;
+                                        image-fit: fill;
+                                    }
+
+                                    if !slot.has-image : Text {
+                                        text: slot.render-failed
+                                            ? ("第 " + slot.page-number + " 页渲染失败")
+                                            : (slot.is-rendering
+                                                ? ("正在渲染第 " + slot.page-number + " 页...")
+                                                : ("第 " + slot.page-number + " 页"));
+                                        font-size: 13px;
+                                        color: slot.render-failed ? Theme.error-text : root.page-placeholder-ink;
+                                        horizontal-alignment: center;
+                                        vertical-alignment: center;
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Empty state (no open tabs)
+                    if !root.has-doc : VerticalLayout {
+                        alignment: center;
+                        spacing: 12px;
+                        HorizontalLayout {
+                            alignment: center;
+                            IconBookOpen {
+                                width: 48px;
+                                height: 48px;
+                                stroke-w: 2.2px;
+                                color: Theme.text-muted;
+                            }
+                        }
+                        Text {
+                            text: "拖拽 .ceb / .cebx 文件到此阅读，或点击打开";
+                            font-size: 15px;
+                            font-weight: 500;
+                            color: Theme.text-primary;
+                            horizontal-alignment: center;
+                        }
+                        HorizontalLayout {
+                            alignment: center;
+                            spacing: 10px;
+                            SoftButton {
+                                label: "打开文档";
+                                primary: true;
+                                height: 34px;
+                                min-width: 108px;
+                                clicked => { root.open-file-dialog(); }
+                            }
+                            SoftButton {
+                                label: "返回批量转换";
+                                height: 34px;
+                                min-width: 112px;
+                                clicked => { root.switch-to-converter(); }
+                            }
+                        }
+                    }
+
+                    // Loading state
+                    if root.has-doc && root.doc-status == 0 : VerticalLayout {
+                        alignment: center;
+                        spacing: 8px;
+                        Text {
+                            text: "正在解析并加载「" + root.doc-title + "」...";
+                            font-size: 14px;
+                            font-weight: 500;
+                            color: Theme.text-primary;
+                            horizontal-alignment: center;
+                        }
+                        Text {
+                            text: "纯内存解码与版式重建，不会修改或生成临时文件";
+                            font-size: 12px;
+                            color: Theme.text-secondary;
+                            horizontal-alignment: center;
+                        }
+                    }
+
+                    // Password unlock inline card (dynamic height so long errors never clip)
+                    if root.has-doc && root.doc-status == 2 : Rectangle {
+                        width: min(400px, parent.width - 48px);
+                        height: clamp(unlock-col.preferred-height, 200px, parent.height - 48px);
+                        x: (parent.width - self.width) / 2;
+                        y: (parent.height - self.height) / 2;
+                        border-radius: 14px;
+                        background: Theme.card-bg;
+                        border-width: 1px;
+                        border-color: Theme.card-border;
+                        drop-shadow-blur: 24px;
+                        drop-shadow-offset-y: 8px;
+                        drop-shadow-color: #00000024;
+                        clip: true;
+
+                        unlock-col := VerticalLayout {
+                            padding: 22px;
+                            spacing: 12px;
+                            Text {
+                                text: "需要打开口令";
+                                font-size: 16px;
+                                font-weight: 600;
+                                color: Theme.text-primary;
+                            }
+                            Text {
+                                text: root.doc-error != ""
+                                    ? root.doc-error
+                                    : "「" + root.doc-title + "」受口令保护，请输入口令解锁阅读：";
+                                font-size: 12px;
+                                color: root.doc-error != "" ? Theme.error-text : Theme.text-secondary;
+                                wrap: word-wrap;
+                            }
+                            Rectangle {
+                                height: 34px;
+                                border-radius: 7px;
+                                background: Theme.control-bg;
+                                border-width: 1px;
+                                border-color: unlock-input.has-focus ? Theme.accent : Theme.control-border;
+                                HorizontalLayout {
+                                    padding-left: 10px;
+                                    padding-right: 6px;
+                                    spacing: 4px;
+                                    unlock-input := TextInput {
+                                        horizontal-stretch: 1;
+                                        text <=> root.unlock-password;
+                                        font-size: 13px;
+                                        color: Theme.text-primary;
+                                        input-type: root.show-unlock-password ? InputType.text : InputType.password;
+                                        vertical-alignment: center;
+                                        single-line: true;
+                                        init => {
+                                            if (root.shortcuts-enabled) {
+                                                self.focus();
+                                            }
+                                        }
+                                        accepted => { root.unlock-document(root.unlock-password); }
+                                    }
+                                    VerticalLayout {
+                                        alignment: center;
+                                        ToolIconBtn {
+                                            width: 28px;
+                                            height: 28px;
+                                            clicked => { root.show-unlock-password = !root.show-unlock-password; }
+                                            if !root.show-unlock-password : IconEye {
+                                                width: 16px; height: 16px; color: Theme.text-secondary;
+                                            }
+                                            if root.show-unlock-password : IconEyeOff {
+                                                width: 16px; height: 16px; color: Theme.text-secondary;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            HorizontalLayout {
+                                alignment: end;
+                                spacing: 8px;
+                                SoftButton {
+                                    label: "关闭标签";
+                                    height: 30px;
+                                    min-width: 80px;
+                                    clicked => { root.close-tab(root.active-tab-id); }
+                                }
+                                SoftButton {
+                                    label: "解锁并阅读";
+                                    primary: true;
+                                    height: 30px;
+                                    min-width: 104px;
+                                    clicked => { root.unlock-document(root.unlock-password); }
+                                }
+                            }
+                        }
+                    }
+
+                    // DRM or error state card (dynamic height with clipping)
+                    if root.has-doc && (root.doc-status == 3 || root.doc-status == 4) : Rectangle {
+                        width: min(440px, parent.width - 48px);
+                        height: clamp(err-col.preferred-height, 168px, parent.height - 48px);
+                        x: (parent.width - self.width) / 2;
+                        y: (parent.height - self.height) / 2;
+                        border-radius: 14px;
+                        background: Theme.card-bg;
+                        border-width: 1px;
+                        border-color: Theme.card-border;
+                        clip: true;
+
+                        err-col := VerticalLayout {
+                            padding: 22px;
+                            spacing: 10px;
+                            Text {
+                                text: root.doc-status == 3 ? "不支持 DRM 保护文档" : "无法打开此文档";
+                                font-size: 16px;
+                                font-weight: 600;
+                                color: Theme.error-text;
+                            }
+                            Text {
+                                text: root.doc-error;
+                                font-size: 12px;
+                                color: Theme.text-secondary;
+                                wrap: word-wrap;
+                            }
+                            HorizontalLayout {
+                                alignment: end;
+                                spacing: 8px;
+                                SoftButton {
+                                    label: "返回批量转换";
+                                    height: 30px;
+                                    min-width: 104px;
+                                    clicked => { root.switch-to-converter(); }
+                                }
+                                SoftButton {
+                                    label: "关闭标签";
+                                    height: 30px;
+                                    min-width: 80px;
+                                    clicked => { root.close-tab(root.active-tab-id); }
+                                }
+                            }
+                        }
+                    }
+
+                    // Ctrl+Wheel zoom & left-drag pan overlay (passes regular wheel scrolling to Flickable)
+                    if root.has-doc && root.doc-status == 1 : TouchArea {
+                        x: 0px;
+                        y: 0px;
+                        width: 100%;
+                        height: 100%;
+                        property <float> drag-start-x: 0.0;
+                        property <float> drag-start-y: 0.0;
+                        property <bool> panning: false;
+
+                        scroll-event(ev) => {
+                            if (ev.modifiers.control) {
+                                if (ev.delta-y > 0px) {
+                                    root.zoom-in();
+                                } else if (ev.delta-y < 0px) {
+                                    root.zoom-out();
+                                }
+                                return accept;
+                            }
+                            return reject;
+                        }
+                        pointer-event(ev) => {
+                            if (ev.kind == PointerEventKind.cancel) {
+                                self.panning = false;
+                                return;
+                            }
+                            if (ev.button == PointerEventButton.left) {
+                                if (ev.kind == PointerEventKind.down) {
+                                    focus-scope.focus();
+                                    self.panning = true;
+                                    self.drag-start-x = canvas-flick.content-x / 1px;
+                                    self.drag-start-y = canvas-flick.content-y / 1px;
+                                } else if (ev.kind == PointerEventKind.up) {
+                                    self.panning = false;
+                                }
+                            }
+                        }
+                        moved => {
+                            if (self.panning && self.pressed) {
+                                let max-x = max(0.0, (canvas-flick.content-width - canvas-flick.width) / 1px);
+                                let max-y = max(0.0, (canvas-flick.content-height - canvas-flick.height) / 1px);
+                                let next-x = clamp(self.drag-start-x + (self.mouse-x - self.pressed-x) / 1px, -max-x, 0.0);
+                                let next-y = clamp(self.drag-start-y + (self.mouse-y - self.pressed-y) / 1px, -max-y, 0.0);
+                                canvas-flick.content-x = next-x * 1px;
+                                canvas-flick.content-y = next-y * 1px;
+                            }
+                        }
+                    }
+
+                    // Interactive vertical & horizontal scrollbars (above pan overlay so hits win)
+                    if root.has-doc && root.doc-status == 1 && canvas-flick.content-height > canvas-flick.height : InteractiveVScrollbar {
+                        x: parent.width - self.width;
+                        y: 0px;
+                        height: (canvas-flick.content-width > canvas-flick.width) ? parent.height - 14px : parent.height;
+                        content-height: canvas-flick.content-height;
+                        viewport-height: canvas-flick.height;
+                        content-y <=> canvas-flick.content-y;
+                    }
+
+                    if root.has-doc && root.doc-status == 1 && canvas-flick.content-width > canvas-flick.width : InteractiveHScrollbar {
+                        x: 0px;
+                        y: parent.height - self.height;
+                        width: (canvas-flick.content-height > canvas-flick.height) ? parent.width - 14px : parent.width;
+                        content-width: canvas-flick.content-width;
+                        viewport-width: canvas-flick.width;
+                        content-x <=> canvas-flick.content-x;
+                    }
+
+                    // Bottom Toast bar
+                    if root.toast-visible : Rectangle {
+                        height: 40px;
+                        width: min(560px, parent.width - 40px);
+                        x: (parent.width - self.width) / 2;
+                        y: parent.height - 56px;
+                        border-radius: 10px;
+                        background: Theme.card-bg;
+                        border-width: 1px;
+                        border-color: Theme.card-border;
+                        drop-shadow-blur: 18px;
+                        drop-shadow-offset-y: 6px;
+                        drop-shadow-color: #00000028;
+
+                        // Swallow clicks on the toast card so they don't pan the canvas behind it.
+                        TouchArea {
+                            width: 100%;
+                            height: 100%;
+                        }
+
+                        HorizontalLayout {
+                            padding-left: 14px;
+                            padding-right: 8px;
+                            spacing: 8px;
+                            Text {
+                                text: root.toast-text;
+                                font-size: 12px;
+                                color: Theme.text-primary;
+                                horizontal-stretch: 1;
+                                overflow: elide;
+                                vertical-alignment: center;
+                            }
+                            if root.toast-has-output : VerticalLayout {
+                                alignment: center;
+                                SoftButton {
+                                    label: "打开";
+                                    height: 26px;
+                                    min-width: 48px;
+                                    clicked => { root.toast-open-output(); }
+                                }
+                            }
+                            if root.toast-has-output : VerticalLayout {
+                                alignment: center;
+                                SoftButton {
+                                    label: "目录";
+                                    height: 26px;
+                                    min-width: 48px;
+                                    clicked => { root.toast-reveal-output(); }
+                                }
+                            }
+                            VerticalLayout {
+                                alignment: center;
+                                ToolIconBtn {
+                                    width: 26px;
+                                    height: 26px;
+                                    clicked => { root.dismiss-toast(); }
+                                    IconClose { width: 13px; height: 13px; color: Theme.text-muted; }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if root.zoom-menu-open && root.doc-status == 1 : ZoomDropdownMenu {
+        x: 0px;
+        y: 0px;
+        width: 100%;
+        height: 100%;
+        anchor-x: zoom-btn.absolute-position.x - root.absolute-position.x + zoom-btn.width / 2;
+        anchor-y: zoom-btn.absolute-position.y - root.absolute-position.y + zoom-btn.height + 4px;
+        zoom-percent: root.zoom-percent;
+        fit-mode: root.fit-mode;
+        select-fit-mode(m) => { root.set-fit-mode(m); }
+        select-zoom-percent(p) => { root.set-zoom-percent(p); }
+        close => { root.zoom-menu-open = false; }
+    }
+}

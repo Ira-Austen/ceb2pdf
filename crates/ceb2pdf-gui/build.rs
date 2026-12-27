@@ -7,10 +7,12 @@ fn main() {
         .with_style("fluent-light".into());
     slint_build::compile_with_config("ui/app.slint", config).unwrap();
 
-    if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows")
-        && env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc")
-    {
-        embed_windows_icon();
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+        if env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+            embed_windows_icon();
+        } else {
+            println!("cargo:warning=Skipping Windows icon/version resource embedding for non-MSVC target env");
+        }
     }
 }
 
@@ -75,7 +77,106 @@ fn ico_to_win32_res(ico: &[u8]) -> Option<Vec<u8>> {
 
     // RT_GROUP_ICON = 14, resource id = 1 (default application icon).
     push_res_entry(&mut res, 14, 1, 0x1030, 0x0409, &group_dir);
+
+    // RT_VERSION = 16, resource id = 1 (VS_VERSION_INFO for Explorer "Open With" description).
+    let version = env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.0.0".to_string());
+    let ver_bytes = build_vs_version_info(&version);
+    push_res_entry(&mut res, 16, 1, 0x0030, 0x0409, &ver_bytes);
+
     Some(res)
+}
+
+fn parse_version_quad(version: &str) -> [u16; 4] {
+    let mut parts = [0u16; 4];
+    for (i, seg) in version.split(['.', '-', '+']).take(4).enumerate() {
+        parts[i] = seg.parse::<u16>().unwrap_or(0);
+    }
+    parts
+}
+
+fn push_utf16_nul(out: &mut Vec<u8>, s: &str) {
+    for unit in s.encode_utf16() {
+        out.extend_from_slice(&unit.to_le_bytes());
+    }
+    out.extend_from_slice(&0u16.to_le_bytes());
+}
+
+fn align4(out: &mut Vec<u8>) {
+    while out.len() % 4 != 0 {
+        out.push(0);
+    }
+}
+
+fn build_version_block(key: &str, value_is_text: bool, value: &[u8], children: &[Vec<u8>]) -> Vec<u8> {
+    let mut buf = Vec::new();
+    buf.extend_from_slice(&0u16.to_le_bytes()); // wLength (patched at end)
+    let w_val_len: u16 = if value_is_text {
+        (value.len() / 2) as u16
+    } else {
+        value.len() as u16
+    };
+    buf.extend_from_slice(&w_val_len.to_le_bytes());
+    buf.extend_from_slice(&(u16::from(value_is_text)).to_le_bytes()); // wType
+    push_utf16_nul(&mut buf, key);
+    align4(&mut buf);
+    buf.extend_from_slice(value);
+    for child in children {
+        align4(&mut buf);
+        buf.extend_from_slice(child);
+    }
+    let total_len = buf.len() as u16;
+    buf[0..2].copy_from_slice(&total_len.to_le_bytes());
+    buf
+}
+
+fn build_string_entry(key: &str, val: &str) -> Vec<u8> {
+    let mut v = Vec::new();
+    push_utf16_nul(&mut v, val);
+    build_version_block(key, true, &v, &[])
+}
+
+fn build_vs_version_info(version: &str) -> Vec<u8> {
+    let [maj, min, pat, bld] = parse_version_quad(version);
+    let mut fixed = Vec::with_capacity(52);
+    fixed.extend_from_slice(&0xFEEF_04BDu32.to_le_bytes()); // dwSignature
+    fixed.extend_from_slice(&0x0001_0000u32.to_le_bytes()); // dwStrucVersion
+    fixed.extend_from_slice(&(((maj as u32) << 16) | (min as u32)).to_le_bytes()); // dwFileVersionMS
+    fixed.extend_from_slice(&(((pat as u32) << 16) | (bld as u32)).to_le_bytes()); // dwFileVersionLS
+    fixed.extend_from_slice(&(((maj as u32) << 16) | (min as u32)).to_le_bytes()); // dwProductVersionMS
+    fixed.extend_from_slice(&(((pat as u32) << 16) | (bld as u32)).to_le_bytes()); // dwProductVersionLS
+    fixed.extend_from_slice(&0x0000_003Fu32.to_le_bytes()); // dwFileFlagsMask
+    fixed.extend_from_slice(&0u32.to_le_bytes()); // dwFileFlags
+    fixed.extend_from_slice(&0x0004_0004u32.to_le_bytes()); // VOS_NT_WINDOWS32
+    fixed.extend_from_slice(&0x0000_0001u32.to_le_bytes()); // VFT_APP
+    fixed.extend_from_slice(&0u32.to_le_bytes()); // dwFileSubtype
+    fixed.extend_from_slice(&0u32.to_le_bytes()); // dwFileDateMS
+    fixed.extend_from_slice(&0u32.to_le_bytes()); // dwFileDateLS
+
+    let file_ver_str = format!("{maj}.{min}.{pat}.{bld}");
+    let entries = vec![
+        build_string_entry("CompanyName", "ceb2pdf"),
+        build_string_entry("FileDescription", "ceb2pdf - CEB/CEBX 阅读与转换"),
+        build_string_entry("FileVersion", &file_ver_str),
+        build_string_entry("InternalName", "ceb2pdf"),
+        build_string_entry("OriginalFilename", "ceb2pdf.exe"),
+        build_string_entry("ProductName", "ceb2pdf"),
+        build_string_entry("ProductVersion", version),
+    ];
+    // 0409 (US English) + 04B0 (Unicode)
+    let string_table = build_version_block("040904B0", true, &[], &entries);
+    let string_file_info = build_version_block("StringFileInfo", true, &[], &[string_table]);
+
+    // Translation: lang=0x0409, charset=0x04B0
+    let trans_val = [0x09u8, 0x04, 0xB0, 0x04];
+    let var_entry = build_version_block("Translation", false, &trans_val, &[]);
+    let var_file_info = build_version_block("VarFileInfo", true, &[], &[var_entry]);
+
+    build_version_block(
+        "VS_VERSION_INFO",
+        false,
+        &fixed,
+        &[string_file_info, var_file_info],
+    )
 }
 
 fn push_res_entry(

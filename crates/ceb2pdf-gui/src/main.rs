@@ -4,11 +4,16 @@
 mod logger;
 mod config;
 mod dialog;
+mod file_assoc;
 mod icon;
 #[cfg(target_os = "linux")]
 mod linux_desktop;
 #[cfg(target_os = "linux")]
 mod linux_gtk_dialog;
+#[cfg(target_os = "macos")]
+mod macos_open_file;
+mod reader;
+mod single_instance;
 mod worker;
 
 use std::collections::HashSet;
@@ -174,6 +179,25 @@ fn platform_ui_font() -> &'static str {
     }
 }
 
+enum IpcDispatch {
+    Pending(Vec<single_instance::IpcCommand>),
+    Ready(Box<dyn Fn(single_instance::IpcCommand) + Send + Sync>),
+}
+
+fn resolve_cli_path(arg: &str) -> Option<PathBuf> {
+    let p = PathBuf::from(arg);
+    if !p.exists() {
+        return None;
+    }
+    if p.is_absolute() {
+        Some(p)
+    } else {
+        std::fs::canonicalize(&p).ok().or_else(|| {
+            std::env::current_dir().ok().map(|cwd| cwd.join(&p))
+        })
+    }
+}
+
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
 
@@ -188,6 +212,8 @@ fn main() -> Result<()> {
     let mut force_wayland = false;
     let mut force_native_titlebar = false;
     let mut force_custom_titlebar = false;
+    let mut force_convert = false;
+    let mut force_new_window = false;
     let mut cli_verbose = false;
 
     for arg in &args {
@@ -201,13 +227,14 @@ fn main() -> Result<()> {
             force_native_titlebar = true;
         } else if arg == "--custom-titlebar" {
             force_custom_titlebar = true;
+        } else if arg == "--convert" {
+            force_convert = true;
+        } else if arg == "--new-window" {
+            force_new_window = true;
         } else if arg == "--debug" || arg == "--verbose" || arg == "-v" {
             cli_verbose = true;
-        } else {
-            let p = PathBuf::from(arg);
-            if p.exists() {
-                initial_files.push(p);
-            }
+        } else if let Some(p) = resolve_cli_path(arg) {
+            initial_files.push(p);
         }
     }
 
@@ -218,6 +245,38 @@ fn main() -> Result<()> {
     );
     logger::install_panic_hook();
 
+    let ipc_cmd = single_instance::IpcCommand {
+        mode_convert: force_convert,
+        paths: initial_files.clone(),
+    };
+    let ipc_handler: Arc<Mutex<IpcDispatch>> = Arc::new(Mutex::new(IpcDispatch::Pending(Vec::new())));
+    let _instance_guard = if cfg.single_instance && !force_new_window {
+        let slot = Arc::clone(&ipc_handler);
+        match single_instance::try_handoff_or_listen(&ipc_cmd, move |cmd| {
+            let mut guard = match slot.lock() {
+                Ok(g) => g,
+                Err(_) => return,
+            };
+            match &mut *guard {
+                IpcDispatch::Pending(q) => q.push(cmd),
+                IpcDispatch::Ready(cb) => cb(cmd),
+            }
+        }) {
+            single_instance::InstanceRole::ForwardedToPrimary => {
+                log_info!(
+                    "startup",
+                    "forwarded {} path(s) (mode_convert={}) to running primary instance; exiting",
+                    initial_files.len(),
+                    force_convert
+                );
+                return Ok(());
+            }
+            single_instance::InstanceRole::Primary(g) => Some(g),
+        }
+    } else {
+        None
+    };
+
     if let Err(err) = run_app(
         cfg,
         cfg_path,
@@ -227,6 +286,8 @@ fn main() -> Result<()> {
         force_wayland,
         force_native_titlebar,
         force_custom_titlebar,
+        force_convert,
+        ipc_handler,
         log_path,
     ) {
         logger::record_fatal_error("main", &err);
@@ -297,6 +358,7 @@ fn log_startup_env(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_app(
     cfg: config::AppConfig,
     cfg_path: Option<PathBuf>,
@@ -306,6 +368,8 @@ fn run_app(
     force_wayland: bool,
     force_native_titlebar: bool,
     force_custom_titlebar: bool,
+    force_convert: bool,
+    ipc_handler: Arc<Mutex<IpcDispatch>>,
     log_path: Option<PathBuf>,
 ) -> Result<()> {
 
@@ -376,6 +440,8 @@ fn run_app(
     }
 
     let ui = AppWindow::new()?;
+    #[cfg(target_os = "macos")]
+    macos_open_file::install();
     ui.set_ui_font_family(platform_ui_font().into());
     ui.set_window_icon(icon::generate_slint_app_icon());
     ui.set_use_custom_titlebar(use_custom_titlebar);
@@ -399,7 +465,10 @@ fn run_app(
     ui.set_opt_normalize_fonts(cfg.normalize_fonts);
     ui.set_opt_verify_streams(cfg.verify_streams);
     ui.set_opt_docx_page_breaks(cfg.docx_page_breaks);
+    ui.set_opt_single_instance(cfg.single_instance);
     ui.set_log_level(effective_log_level);
+    sync_assoc_status(&ui, &file_assoc::probe_status());
+    let reader = reader::ReaderManager::new(&ui, cfg.reader_sidebar_open);
     if let Some(ref dir) = cfg.custom_output_dir {
         ui.set_output_dir_display(dir.display().to_string().into());
         ui.set_has_custom_output_dir(true);
@@ -653,9 +722,24 @@ fn run_app(
                     log_info!("dnd", "DroppedFile: {}", path.display());
                     if let Some(ui) = ui_weak.upgrade() {
                         ui.set_is_dragging_file(false);
-                        ui.set_active_tab(0);
+                        if ui.get_app_mode() == 1
+                            && path.is_file()
+                            && reader::is_supported_reader_ext(path)
+                        {
+                            let p = path.clone();
+                            let weak_r = ui_weak.clone();
+                            let _ = slint::invoke_from_event_loop(move || {
+                                if let Some(u) = weak_r.upgrade() {
+                                    enqueue_reader_open(vec![p]);
+                                    u.invoke_reader_drain_pending_opens();
+                                }
+                            });
+                        } else {
+                            ui.set_app_mode(0);
+                            ui.set_active_tab(0);
+                            enqueue(vec![path.clone()]);
+                        }
                     }
-                    enqueue(vec![path.clone()]);
                 }
                 WindowEvent::ThemeChanged(winit_theme) => {
                     let is_dark = matches!(winit_theme, WinitTheme::Dark);
@@ -1065,6 +1149,17 @@ fn run_app(
                         ui.set_has_custom_output_dir(true);
                         persist_config(&ui, &st);
                     }
+                    3 => {
+                        if !selected_files.is_empty() {
+                            log_info!(
+                                "dialog",
+                                "built-in browser selected {} file(s) for reader",
+                                selected_files.len()
+                            );
+                            enqueue_reader_open(selected_files);
+                            ui.invoke_reader_drain_pending_opens();
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -1437,13 +1532,375 @@ fn run_app(
         });
     }
 
-    // Load any files passed via command line arguments
+    // Reader & Preview Callbacks
+    {
+        let state_pv = Arc::clone(&state);
+        let reader_pv = Rc::clone(&reader);
+        let ui_weak_pv = ui.as_weak();
+        ui.on_preview_task(move |id| {
+            let task_info = {
+                let st = state_pv.lock().unwrap();
+                st.tasks.iter().find(|t| t.id == id).map(|t| {
+                    let is_pwd = t
+                        .info
+                        .as_ref()
+                        .and_then(|info| info.pdf.as_ref())
+                        .and_then(|p| p.encrypt_filter.as_deref())
+                        .is_some_and(|f| {
+                            matches!(f, "SECURITY_CEB" | "Standard" | "CEBX_LOCAL_SECURITY")
+                        });
+                    (t.path.clone(), is_pwd)
+                })
+            };
+            if let Some((p, is_pwd)) = task_info {
+                let pw = if is_pwd {
+                    ui_weak_pv
+                        .upgrade()
+                        .map(|u| u.get_opt_password().to_string())
+                        .filter(|s| !s.is_empty())
+                } else {
+                    None
+                };
+                reader_pv.open_paths(vec![p], pw);
+            }
+        });
+    }
+    {
+        let state_fb = Arc::clone(&state);
+        let busy = Arc::clone(&dialog_busy);
+        let x11_id = Arc::clone(&x11_win_id);
+        let ui_weak_ro = ui.as_weak();
+        ui.on_reader_open_file(move || {
+            if busy
+                .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                .is_err()
+            {
+                return;
+            }
+            let parent_x11 = match x11_id.load(Ordering::Relaxed) {
+                0 => None,
+                v => Some(v),
+            };
+            let busy_done = Arc::clone(&busy);
+            let st_done = Arc::clone(&state_fb);
+            let weak_done = ui_weak_ro.clone();
+            thread::spawn(move || {
+                let outcome = dialog::pick_ceb_files(parent_x11);
+                busy_done.store(false, Ordering::SeqCst);
+                let _ = slint::invoke_from_event_loop(move || match outcome {
+                    PickOutcome::Selected(files) if !files.is_empty() => {
+                        if let Some(ui) = weak_done.upgrade() {
+                            enqueue_reader_open(files);
+                            ui.invoke_reader_drain_pending_opens();
+                        }
+                    }
+                    PickOutcome::Unavailable => {
+                        if let Some(ui) = weak_done.upgrade() {
+                            open_builtin_file_browser(
+                                &ui,
+                                &st_done,
+                                3,
+                                "选择 CEB / CEBX 文件（阅读器）",
+                            );
+                        }
+                    }
+                    _ => {}
+                });
+            });
+        });
+    }
+    {
+        let reader_int = Rc::clone(&reader);
+        ui.on_reader_drain_pending_opens(move || {
+            let batches = drain_reader_opens();
+            for paths in batches {
+                if !paths.is_empty() {
+                    reader_int.open_paths(paths, None);
+                }
+            }
+        });
+    }
+    {
+        let r = Rc::clone(&reader);
+        ui.on_reader_switch_tab(move |id| r.switch_tab(id));
+    }
+    {
+        let r = Rc::clone(&reader);
+        ui.on_reader_close_tab(move |id| r.close_tab(id));
+    }
+    {
+        let r = Rc::clone(&reader);
+        let state_sb = Arc::clone(&state);
+        let ui_weak_sb = ui.as_weak();
+        ui.on_reader_toggle_sidebar(move || {
+            let next = !r.state.lock().unwrap().sidebar_open;
+            r.set_sidebar_open(next);
+            if let Some(ui) = ui_weak_sb.upgrade() {
+                persist_config(&ui, &state_sb.lock().unwrap());
+            }
+        });
+    }
+    {
+        let r = Rc::clone(&reader);
+        ui.on_reader_set_sidebar_tab(move |idx| r.set_sidebar_tab(idx));
+    }
+    {
+        let r = Rc::clone(&reader);
+        ui.on_reader_goto_page(move |p| r.goto_page(p));
+    }
+    {
+        let r = Rc::clone(&reader);
+        ui.on_reader_zoom_in(move || r.zoom_step(true));
+    }
+    {
+        let r = Rc::clone(&reader);
+        ui.on_reader_zoom_out(move || r.zoom_step(false));
+    }
+    {
+        let r = Rc::clone(&reader);
+        ui.on_reader_set_zoom_percent(move |pct| r.set_zoom((pct as f32) / 100.0, 2));
+    }
+    {
+        let r = Rc::clone(&reader);
+        ui.on_reader_set_fit_mode(move |m| r.set_zoom(1.0, m));
+    }
+    {
+        let r = Rc::clone(&reader);
+        ui.on_reader_rotate_cw(move || r.rotate_cw());
+    }
+    {
+        let r = Rc::clone(&reader);
+        ui.on_reader_set_eye_care_mode(move |m| r.set_eye_care_mode(m));
+    }
+    {
+        let r = Rc::clone(&reader);
+        ui.on_reader_viewport_changed(move |sy, vh, vw| r.viewport_changed(sy, vh, vw));
+    }
+    {
+        let r = Rc::clone(&reader);
+        ui.on_reader_unlock_document(move |pw| r.unlock_active_tab(pw.to_string()));
+    }
+    {
+        let r = Rc::clone(&reader);
+        ui.on_reader_copy_current_page(move || r.copy_current_page_text());
+    }
+    {
+        let r = Rc::clone(&reader);
+        let state_ex = Arc::clone(&state);
+        let ui_weak_ex = ui.as_weak();
+        ui.on_reader_export_pdf(move || {
+            let Some(ui) = ui_weak_ex.upgrade() else {
+                return;
+            };
+            let out_dir = state_ex.lock().unwrap().custom_output_dir.clone();
+            let pdf_opts = PdfOptions {
+                normalize_fonts: ui.get_opt_normalize_fonts(),
+                verify_streams: ui.get_opt_verify_streams(),
+                embed_stamps: ui.get_opt_embed_stamps(),
+                embed_toc: ui.get_opt_embed_toc(),
+                password: None,
+            };
+            let docx_opts = DocxOptions {
+                preserve_page_breaks: ui.get_opt_docx_page_breaks(),
+            };
+            r.export_active_tab(OutputFormat::Pdf, out_dir, pdf_opts, docx_opts);
+        });
+    }
+    {
+        let r = Rc::clone(&reader);
+        let state_ex = Arc::clone(&state);
+        let ui_weak_ex = ui.as_weak();
+        ui.on_reader_export_docx(move || {
+            let Some(ui) = ui_weak_ex.upgrade() else {
+                return;
+            };
+            let out_dir = state_ex.lock().unwrap().custom_output_dir.clone();
+            let pdf_opts = PdfOptions {
+                normalize_fonts: ui.get_opt_normalize_fonts(),
+                verify_streams: ui.get_opt_verify_streams(),
+                embed_stamps: ui.get_opt_embed_stamps(),
+                embed_toc: ui.get_opt_embed_toc(),
+                password: None,
+            };
+            let docx_opts = DocxOptions {
+                preserve_page_breaks: ui.get_opt_docx_page_breaks(),
+            };
+            r.export_active_tab(OutputFormat::Docx, out_dir, pdf_opts, docx_opts);
+        });
+    }
+    {
+        let r = Rc::clone(&reader);
+        ui.on_reader_toast_open_output(move || r.open_last_toast_output());
+    }
+    {
+        let r = Rc::clone(&reader);
+        ui.on_reader_toast_reveal_output(move || r.reveal_last_toast_output());
+    }
+
+    // File Association Registration Callbacks (offloaded so OS tools never freeze the UI thread)
+    {
+        let ui_weak_fa = ui.as_weak();
+        ui.on_register_file_assoc(move || {
+            let weak_bg = ui_weak_fa.clone();
+            thread::spawn(move || {
+                let res = file_assoc::register_open_with();
+                let _ = slint::invoke_from_event_loop(move || {
+                    let Some(ui) = weak_bg.upgrade() else {
+                        return;
+                    };
+                    match res {
+                        Ok(status) => sync_assoc_status(&ui, &status),
+                        Err(e) => {
+                            log_error!("file_assoc", "register failed: {:#}", e);
+                            ui.set_assoc_detail(format!("注册失败：{}", e).into());
+                        }
+                    }
+                });
+            });
+        });
+    }
+    {
+        let ui_weak_fa = ui.as_weak();
+        ui.on_unregister_file_assoc(move || {
+            let weak_bg = ui_weak_fa.clone();
+            thread::spawn(move || {
+                let res = file_assoc::unregister_open_with();
+                let _ = slint::invoke_from_event_loop(move || {
+                    let Some(ui) = weak_bg.upgrade() else {
+                        return;
+                    };
+                    match res {
+                        Ok(status) => sync_assoc_status(&ui, &status),
+                        Err(e) => {
+                            log_error!("file_assoc", "unregister failed: {:#}", e);
+                            ui.set_assoc_detail(format!("取消注册失败：{}", e).into());
+                        }
+                    }
+                });
+            });
+        });
+    }
+
+    // Wire single-instance IPC handoff receiver onto the main event loop and drain any early arrivals.
+    {
+        let weak_ipc = ui.as_weak();
+        let enqueue_ipc = enqueue_paths.clone();
+        let dispatch_fn: Box<dyn Fn(single_instance::IpcCommand) + Send + Sync> =
+            Box::new(move |cmd| {
+                let weak_u = weak_ipc.clone();
+                let enq = enqueue_ipc.clone();
+                let _ = slint::invoke_from_event_loop(move || {
+                    let Some(ui) = weak_u.upgrade() else {
+                        return;
+                    };
+                    let _ = ui.window().with_winit_window(|win| {
+                        win.set_minimized(false);
+                        win.focus_window();
+                    });
+                    if should_open_in_reader(&cmd.paths, cmd.mode_convert) {
+                        enqueue_reader_open(cmd.paths);
+                        ui.invoke_reader_drain_pending_opens();
+                    } else if !cmd.paths.is_empty() {
+                        ui.set_app_mode(0);
+                        ui.set_active_tab(0);
+                        enq(cmd.paths);
+                    }
+                });
+            });
+        let pending = {
+            let mut slot = ipc_handler.lock().unwrap();
+            let old = std::mem::replace(&mut *slot, IpcDispatch::Ready(dispatch_fn));
+            match old {
+                IpcDispatch::Pending(q) => q,
+                IpcDispatch::Ready(_) => Vec::new(),
+            }
+        };
+        if !pending.is_empty() {
+            let slot = ipc_handler.lock().unwrap();
+            if let IpcDispatch::Ready(ref cb) = *slot {
+                for cmd in pending {
+                    cb(cmd);
+                }
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let weak_mac = ui.as_weak();
+        let enqueue_mac = enqueue_paths.clone();
+        macos_open_file::set_handler(move |paths| {
+            let weak_u = weak_mac.clone();
+            let enq = enqueue_mac.clone();
+            let _ = slint::invoke_from_event_loop(move || {
+                let Some(ui) = weak_u.upgrade() else {
+                    return;
+                };
+                let _ = ui.window().with_winit_window(|win| {
+                    win.set_minimized(false);
+                    win.focus_window();
+                });
+                if should_open_in_reader(&paths, false) {
+                    enqueue_reader_open(paths);
+                    ui.invoke_reader_drain_pending_opens();
+                } else if !paths.is_empty() {
+                    ui.set_app_mode(0);
+                    ui.set_active_tab(0);
+                    enq(paths);
+                }
+            });
+        });
+    }
+
+    // Load any files passed via command line arguments (direct-to-reader for 1-5 CEB/CEBX files).
     if !initial_files.is_empty() {
-        enqueue_paths(initial_files);
+        if should_open_in_reader(&initial_files, force_convert) {
+            reader.open_paths(initial_files, None);
+        } else {
+            enqueue_paths(initial_files);
+        }
     }
 
     ui.run()?;
     Ok(())
+}
+
+fn should_open_in_reader(paths: &[PathBuf], force_convert: bool) -> bool {
+    !force_convert
+        && !paths.is_empty()
+        && paths.len() <= 5
+        && paths
+            .iter()
+            .all(|p| p.is_file() && reader::is_supported_reader_ext(p))
+}
+
+fn pending_reader_opens() -> &'static Mutex<std::collections::VecDeque<Vec<PathBuf>>> {
+    static Q: std::sync::OnceLock<Mutex<std::collections::VecDeque<Vec<PathBuf>>>> =
+        std::sync::OnceLock::new();
+    Q.get_or_init(|| Mutex::new(std::collections::VecDeque::new()))
+}
+
+fn enqueue_reader_open(paths: Vec<PathBuf>) {
+    if paths.is_empty() {
+        return;
+    }
+    if let Ok(mut q) = pending_reader_opens().lock() {
+        q.push_back(paths);
+    }
+}
+
+fn drain_reader_opens() -> Vec<Vec<PathBuf>> {
+    pending_reader_opens()
+        .lock()
+        .map(|mut q| q.drain(..).collect())
+        .unwrap_or_default()
+}
+
+fn sync_assoc_status(ui: &AppWindow, status: &file_assoc::AssocStatus) {
+    ui.set_assoc_supported(status.supported);
+    ui.set_assoc_registered(status.registered);
+    ui.set_assoc_needs_update(status.needs_path_update);
+    ui.set_assoc_detail(status.detail.clone().into());
 }
 
 fn persist_config(ui: &AppWindow, st: &AppState) {
@@ -1458,6 +1915,8 @@ fn persist_config(ui: &AppWindow, st: &AppState) {
         docx_page_breaks: ui.get_opt_docx_page_breaks(),
         worker_threads: Some(ui.get_worker_threads().max(1)),
         log_level: st.log_level.clamp(0, 3),
+        single_instance: ui.get_opt_single_instance(),
+        reader_sidebar_open: ui.get_reader_sidebar_open(),
     };
     let saved = cfg.save();
     ui.set_config_path_info(

@@ -1,0 +1,34 @@
+export struct ReaderTabItem {
+    id: int,
+    title: string,
+    format-badge: string,
+}
+
+export struct ReaderPageSlot {
+    page-number: int,
+    display-width: float,
+    display-height: float,
+    has-image: bool,
+    page-image: image,
+    is-rendering: bool,
+    render-failed: bool,
+}
+
+export struct ReaderThumbItem {
+    page-number: int,
+    has-image: bool,
+    thumb-image: image,
+}
+
+export struct ReaderSealItem {
+    page: int,
+    signer: string,
+    meta-text: string,
+    seal-image: image,
+}
+
+export struct TocPreviewItem {
+    indent: int,
+    title: string,
+    page: int,
+}

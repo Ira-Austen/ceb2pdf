@@ -279,37 +279,120 @@ fn write_if_changed(path: &Path, data: &[u8]) {
     }
 }
 
+fn escape_desktop_exec_arg(path: &str) -> String {
+    let mut out = String::with_capacity(path.len() + 8);
+    for ch in path.chars() {
+        match ch {
+            '\r' | '\n' => continue,
+            '\\' => out.push_str("\\\\\\\\"),
+            '"' => out.push_str("\\\\\""),
+            '`' => out.push_str("\\\\`"),
+            '$' => out.push_str("\\\\$"),
+            '%' => out.push_str("%%"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    fs::metadata(path)
+        .map(|m| m.is_file() && (m.permissions().mode() & 0o111 != 0))
+        .unwrap_or(false)
+}
+
 fn exec_command_for_desktop() -> String {
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
             let run_sh = dir.join("run.sh");
-            if run_sh.exists() {
-                return format!("\"{}\" %F", run_sh.display());
+            if is_executable_file(&run_sh) {
+                return format!("\"{}\" %F", escape_desktop_exec_arg(&run_sh.to_string_lossy()));
             }
         }
-        return format!("\"{}\" %F", exe.display());
+        return format!("\"{}\" %F", escape_desktop_exec_arg(&exe.to_string_lossy()));
     }
     "ceb2pdf %F".to_string()
 }
 
-fn update_existing_desktop_entry(existing: &str, icon_path: &Path) -> String {
+const CEB_MIME_TYPES: &str = "application/x-ceb;application/x-cebx;";
+
+const CEB_MIME_XML: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<mime-info xmlns="http://www.freedesktop.org/standards/shared-mime-info">
+  <mime-type type="application/x-ceb">
+    <comment>Founder CEB Document</comment>
+    <comment xml:lang="zh_CN">方正 CEB 版式文档</comment>
+    <glob weight="60" pattern="*.ceb"/>
+  </mime-type>
+  <mime-type type="application/x-cebx">
+    <comment>Founder CEBX Document</comment>
+    <comment xml:lang="zh_CN">方正 CEBX 版式文档</comment>
+    <glob weight="60" pattern="*.cebx"/>
+  </mime-type>
+</mime-info>
+"#;
+
+fn update_existing_desktop_entry(
+    existing: &str,
+    icon_path: &Path,
+    exec_cmd: Option<&str>,
+    mime_types: Option<&str>,
+    no_display: Option<bool>,
+) -> String {
     let mut lines: Vec<String> = Vec::new();
     let mut in_desktop_entry = false;
     let mut saw_icon = false;
     let mut saw_wm_class = false;
+    let mut saw_exec = false;
+    let mut saw_mime = false;
+    let mut saw_no_display = false;
+
+    let flush_missing = |dst: &mut Vec<String>,
+                         saw_icon: &mut bool,
+                         saw_wm_class: &mut bool,
+                         saw_exec: &mut bool,
+                         saw_mime: &mut bool,
+                         saw_no_display: &mut bool| {
+        if !*saw_icon {
+            dst.push(format!("Icon={}", icon_path.display()));
+            *saw_icon = true;
+        }
+        if !*saw_wm_class {
+            dst.push(format!("StartupWMClass={}", APP_ID));
+            *saw_wm_class = true;
+        }
+        if let Some(cmd) = exec_cmd
+            && !*saw_exec
+        {
+            dst.push(format!("Exec={cmd}"));
+            *saw_exec = true;
+        }
+        if let Some(mt) = mime_types
+            && !*saw_mime
+        {
+            dst.push(format!("MimeType={mt}"));
+            *saw_mime = true;
+        }
+        if let Some(nd) = no_display
+            && !*saw_no_display
+        {
+            dst.push(format!("NoDisplay={nd}"));
+            *saw_no_display = true;
+        }
+    };
 
     for raw in existing.lines() {
         let trimmed = raw.trim();
         if trimmed.starts_with('[') && trimmed.ends_with(']') {
             if in_desktop_entry {
-                if !saw_icon {
-                    lines.push(format!("Icon={}", icon_path.display()));
-                    saw_icon = true;
-                }
-                if !saw_wm_class {
-                    lines.push(format!("StartupWMClass={}", APP_ID));
-                    saw_wm_class = true;
-                }
+                flush_missing(
+                    &mut lines,
+                    &mut saw_icon,
+                    &mut saw_wm_class,
+                    &mut saw_exec,
+                    &mut saw_mime,
+                    &mut saw_no_display,
+                );
             }
             in_desktop_entry = trimmed == "[Desktop Entry]";
             lines.push(raw.to_string());
@@ -326,22 +409,187 @@ fn update_existing_desktop_entry(existing: &str, icon_path: &Path) -> String {
                 saw_wm_class = true;
                 continue;
             }
+            if let Some(cmd) = exec_cmd
+                && trimmed.starts_with("Exec=")
+            {
+                lines.push(format!("Exec={cmd}"));
+                saw_exec = true;
+                continue;
+            }
+            if let Some(mt) = mime_types
+                && trimmed.starts_with("MimeType=")
+            {
+                lines.push(format!("MimeType={mt}"));
+                saw_mime = true;
+                continue;
+            }
+            if let Some(nd) = no_display
+                && trimmed.starts_with("NoDisplay=")
+            {
+                lines.push(format!("NoDisplay={nd}"));
+                saw_no_display = true;
+                continue;
+            }
         }
         lines.push(raw.to_string());
     }
 
     if in_desktop_entry {
-        if !saw_icon {
-            lines.push(format!("Icon={}", icon_path.display()));
-        }
-        if !saw_wm_class {
-            lines.push(format!("StartupWMClass={}", APP_ID));
-        }
+        flush_missing(
+            &mut lines,
+            &mut saw_icon,
+            &mut saw_wm_class,
+            &mut saw_exec,
+            &mut saw_mime,
+            &mut saw_no_display,
+        );
     }
 
     let mut out = lines.join("\n");
     out.push('\n');
     out
+}
+
+fn build_desktop_entry(exec_cmd: &str, icon_path: &Path, mime_types: Option<&str>, no_display: bool) -> String {
+    let mut s = format!(
+        "[Desktop Entry]\n\
+         Type=Application\n\
+         Name=ceb2pdf\n\
+         Comment=CEB / CEBX 阅读与转换\n\
+         Exec={exec_cmd}\n\
+         Icon={}\n\
+         Terminal=false\n\
+         Categories=Office;Utility;\n\
+         StartupWMClass={APP_ID}\n\
+         NoDisplay={no_display}\n",
+        icon_path.display(),
+    );
+    if let Some(mt) = mime_types {
+        s.push_str(&format!("MimeType={mt}\n"));
+    }
+    s
+}
+
+/// Probe whether user-level MIME + `.desktop` Open-With registration is installed and matches current exe.
+pub fn probe_linux_file_assoc() -> (bool, bool, Option<String>) {
+    let Some(data_home) = xdg_data_home() else {
+        return (false, false, None);
+    };
+    let mime_xml = data_home.join("mime/packages/ceb2pdf.xml");
+    let desktop_path = data_home.join("applications/ceb2pdf.desktop");
+    if !mime_xml.exists() || !desktop_path.exists() {
+        return (false, false, None);
+    }
+    let content = fs::read_to_string(&desktop_path).unwrap_or_default();
+    let has_mime = content.lines().any(|l| {
+        l.trim()
+            .strip_prefix("MimeType=")
+            .is_some_and(|v| v.split(';').any(|tok| tok.trim() == "application/x-ceb"))
+    });
+    let no_display_true = content.lines().any(|l| {
+        l.trim()
+            .strip_prefix("NoDisplay=")
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("true"))
+    });
+    let exec_line = content
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("Exec=").map(str::to_string));
+    if !has_mime || no_display_true {
+        return (false, false, exec_line);
+    }
+    let expected_exec = exec_command_for_desktop();
+    let needs_update = exec_line.as_deref() != Some(expected_exec.as_str());
+    (true, needs_update, exec_line)
+}
+
+/// Register user-level `.ceb` / `.cebx` MIME types and `.desktop` Open-With entry (zero root/pkexec).
+pub fn register_linux_file_assoc() -> anyhow::Result<String> {
+    let data_home = xdg_data_home()
+        .ok_or_else(|| anyhow::anyhow!("无法定位 XDG_DATA_HOME / HOME 目录"))?;
+    let icon_128 = data_home.join("icons/hicolor/128x128/apps/ceb2pdf.png");
+    if let Ok(png128) = icon::render_app_icon_png(128) {
+        write_if_changed(&icon_128, &png128);
+    }
+
+    let mime_dir = data_home.join("mime/packages");
+    fs::create_dir_all(&mime_dir)?;
+    let mime_xml = mime_dir.join("ceb2pdf.xml");
+    fs::write(&mime_xml, CEB_MIME_XML.as_bytes())?;
+
+    let apps_dir = data_home.join("applications");
+    fs::create_dir_all(&apps_dir)?;
+    let desktop_path = apps_dir.join("ceb2pdf.desktop");
+    let exec_cmd = exec_command_for_desktop();
+    let content = match fs::read_to_string(&desktop_path) {
+        Ok(existing) if !existing.trim().is_empty() => update_existing_desktop_entry(
+            &existing,
+            &icon_128,
+            Some(&exec_cmd),
+            Some(CEB_MIME_TYPES),
+            Some(false),
+        ),
+        _ => build_desktop_entry(&exec_cmd, &icon_128, Some(CEB_MIME_TYPES), false),
+    };
+    fs::write(&desktop_path, content.as_bytes())?;
+
+    let mime_dir = data_home.join("mime");
+    run_best_effort("update-mime-database", &[mime_dir.as_os_str()]);
+    run_best_effort("update-desktop-database", &[apps_dir.as_os_str()]);
+    Ok(desktop_path.display().to_string())
+}
+
+/// Remove user-level `.ceb` / `.cebx` MIME registration while keeping portable taskbar desktop entry intact.
+pub fn unregister_linux_file_assoc() -> anyhow::Result<()> {
+    let data_home = xdg_data_home()
+        .ok_or_else(|| anyhow::anyhow!("无法定位 XDG_DATA_HOME / HOME 目录"))?;
+    let mime_xml = data_home.join("mime/packages/ceb2pdf.xml");
+    match fs::remove_file(&mime_xml) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
+    }
+    let desktop_path = data_home.join("applications/ceb2pdf.desktop");
+    if let Ok(existing) = fs::read_to_string(&desktop_path) {
+        let icon_128 = data_home.join("icons/hicolor/128x128/apps/ceb2pdf.png");
+        let filtered: Vec<&str> = existing
+            .lines()
+            .filter(|l| !l.trim().starts_with("MimeType="))
+            .collect();
+        let rebuilt = update_existing_desktop_entry(
+            &filtered.join("\n"),
+            &icon_128,
+            None,
+            None,
+            Some(true),
+        );
+        fs::write(&desktop_path, rebuilt.as_bytes())?;
+    }
+    let mime_dir = data_home.join("mime");
+    let apps_dir = data_home.join("applications");
+    run_best_effort("update-mime-database", &[mime_dir.as_os_str()]);
+    run_best_effort("update-desktop-database", &[apps_dir.as_os_str()]);
+    Ok(())
+}
+
+fn run_best_effort(bin: &str, args: &[&std::ffi::OsStr]) {
+    match Command::new(bin).args(args).output() {
+        Ok(out) if out.status.success() => {
+            log_debug!("linux_desktop", "{} {:?} succeeded", bin, args);
+        }
+        Ok(out) => {
+            log_warn!(
+                "linux_desktop",
+                "{} {:?} exited {:?}: {}",
+                bin,
+                args,
+                out.status.code(),
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+        }
+        Err(e) => {
+            log_warn!("linux_desktop", "{} unavailable: {}", bin, e);
+        }
+    }
 }
 
 /// Write PNG icons, `~/.local/share/applications/ceb2pdf.desktop` (with absolute PNG `Icon=`
@@ -367,23 +615,9 @@ pub fn ensure_desktop_assets() -> DesktopAssets {
     let desktop_path = data_home.join("applications").join("ceb2pdf.desktop");
     let desktop_content = match fs::read_to_string(&desktop_path) {
         Ok(existing) if !existing.trim().is_empty() => {
-            update_existing_desktop_entry(&existing, &icon_128)
+            update_existing_desktop_entry(&existing, &icon_128, None, None, None)
         }
-        _ => format!(
-            "[Desktop Entry]\n\
-             Type=Application\n\
-             Name=ceb2pdf\n\
-             Comment=CEB / CEBX 转 PDF & Word\n\
-             Exec={}\n\
-             Icon={}\n\
-             Terminal=false\n\
-             Categories=Office;Utility;\n\
-             StartupWMClass={}\n\
-             NoDisplay=true\n",
-            exec_command_for_desktop(),
-            icon_128.display(),
-            APP_ID,
-        ),
+        _ => build_desktop_entry(&exec_command_for_desktop(), &icon_128, None, true),
     };
     write_if_changed(&desktop_path, desktop_content.as_bytes());
 
@@ -579,6 +813,45 @@ pub fn apply_x11_window_properties(win_id: u32, assets: &DesktopAssets, full: bo
     }
 
     let _ = conn.sync();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn desktop_entry_update_adds_mime_and_updates_exec() {
+        let existing = "\
+[Desktop Entry]
+Type=Application
+Name=ceb2pdf
+Exec=/old/path/ceb2pdf %F
+Icon=/old/icon.png
+NoDisplay=true
+";
+        let updated = update_existing_desktop_entry(
+            existing,
+            Path::new("/new/icon.png"),
+            Some("\"/new/run.sh\" %F"),
+            Some(CEB_MIME_TYPES),
+            Some(false),
+        );
+        assert!(updated.contains("Exec=\"/new/run.sh\" %F"));
+        assert!(updated.contains("Icon=/new/icon.png"));
+        assert!(updated.contains("MimeType=application/x-ceb;application/x-cebx;"));
+        assert!(updated.contains("NoDisplay=false"));
+        assert!(updated.contains("StartupWMClass=ceb2pdf"));
+        assert!(CEB_MIME_XML.contains("application/x-ceb"));
+        assert!(CEB_MIME_XML.contains("application/x-cebx"));
+    }
+
+    #[test]
+    fn desktop_exec_escape_handles_reserved_chars() {
+        assert_eq!(
+            escape_desktop_exec_arg("/opt/100%$a\"`\\b/ceb2pdf"),
+            "/opt/100%%\\\\$a\\\\\"\\\\`\\\\\\\\b/ceb2pdf"
+        );
+    }
 }
 
 /// Apply dark/light titlebar hints for both GTK-based WMs (`_GTK_THEME_VARIANT`)
