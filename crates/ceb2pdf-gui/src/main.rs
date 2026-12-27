@@ -2,11 +2,15 @@
 
 mod config;
 mod dialog;
+mod icon;
+#[cfg(target_os = "linux")]
+mod linux_desktop;
 mod worker;
 
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
@@ -23,6 +27,7 @@ use slint::winit_030::{
 };
 use slint::{ComponentHandle, Image, ModelRc, Rgba8Pixel, SharedPixelBuffer, SharedString, VecModel};
 
+use crate::dialog::PickOutcome;
 use crate::worker::{BatchController, BatchJob, WorkerEvent};
 
 slint::include_modules!();
@@ -69,19 +74,43 @@ impl AppState {
     }
 }
 
-fn apply_theme(ui: &AppWindow, mode: i32, system_dark: bool) {
+fn apply_theme(
+    ui: &AppWindow,
+    mode: i32,
+    system_dark: bool,
+    #[cfg(target_os = "linux")] x11_win_id: u32,
+    #[cfg(target_os = "linux")] linux_assets: &linux_desktop::DesktopAssets,
+) {
     let mode = mode.clamp(0, 2);
-    let (is_dark, native_theme) = match mode {
-        1 => (false, Some(WinitTheme::Light)),
-        2 => (true, Some(WinitTheme::Dark)),
-        _ => (system_dark, None),
+    let is_dark = match mode {
+        1 => false,
+        2 => true,
+        _ => system_dark,
     };
+    #[cfg(not(target_os = "linux"))]
+    let native_theme = match mode {
+        1 => Some(WinitTheme::Light),
+        2 => Some(WinitTheme::Dark),
+        _ => None,
+    };
+    // On Linux/X11, winit maps `None` to `"dark"` in `_GTK_THEME_VARIANT`, so always pass explicit theme.
+    #[cfg(target_os = "linux")]
+    let native_theme = Some(if is_dark {
+        WinitTheme::Dark
+    } else {
+        WinitTheme::Light
+    });
+
     ui.set_theme_mode(mode);
     ui.global::<Theme>().set_dark_mode(is_dark);
     let _ = ui.window().with_winit_window(|win| {
         win.set_theme(native_theme);
         win.request_redraw();
     });
+    #[cfg(target_os = "linux")]
+    if x11_win_id != 0 {
+        linux_desktop::apply_x11_titlebar_theme(x11_win_id, mode, is_dark, linux_assets);
+    }
 }
 
 fn platform_ui_font() -> &'static str {
@@ -99,84 +128,20 @@ fn platform_ui_font() -> &'static str {
     }
 }
 
-/// Generate a crisp Apple-style 64x64 rounded blue document app icon at runtime
-/// (zero external PNG asset needed, works identically on Windows/macOS/Linux).
-fn generate_app_icon() -> Image {
-    const SIZE: u32 = 64;
-    let mut buf = SharedPixelBuffer::<Rgba8Pixel>::new(SIZE, SIZE);
-    let pixels = buf.make_mut_slice();
-    let r = 14.0f32;
-    let half = (SIZE as f32) * 0.5;
-
-    for y in 0..SIZE {
-        for x in 0..SIZE {
-            let px = x as f32 + 0.5;
-            let py = y as f32 + 0.5;
-
-            // Signed distance to rounded square [2..62]
-            let dx = (px - half).abs() - (half - 2.0 - r);
-            let dy = (py - half).abs() - (half - 2.0 - r);
-            let dist = (dx.max(0.0).hypot(dy.max(0.0))) + dx.max(dy).min(0.0) - r;
-            if dist > 0.75 {
-                pixels[(y * SIZE + x) as usize] = Rgba8Pixel::new(0, 0, 0, 0);
-                continue;
-            }
-            let alpha = ((0.75 - dist).clamp(0.0, 1.0) * 255.0) as u8;
-
-            // Vertical Apple blue gradient (#2E9BFF -> #0066E5)
-            let t = (py / SIZE as f32).clamp(0.0, 1.0);
-            let mut cr = (46.0 * (1.0 - t) + 0.0 * t) as u8;
-            let mut cg = (155.0 * (1.0 - t) + 102.0 * t) as u8;
-            let mut cb = (255.0 * (1.0 - t) + 229.0 * t) as u8;
-
-            // White folded document sheet inside [17..47, 13..51] with top-right dog-ear
-            let in_doc = px >= 17.0 && px <= 47.0 && py >= 13.0 && py <= 51.0;
-            let cut_corner = (px - 37.0) + (13.0 - py) > 0.0 && px > 37.0 && py < 23.0;
-            if in_doc && !cut_corner {
-                let in_fold = px >= 37.0 && py <= 23.0;
-                if in_fold {
-                    cr = 212;
-                    cg = 230;
-                    cb = 252;
-                } else {
-                    cr = 255;
-                    cg = 255;
-                    cb = 255;
-                }
-                // Subtle horizontal document text lines
-                let line1 = py >= 26.0 && py <= 29.0 && px >= 22.0 && px <= 40.0;
-                let line2 = py >= 33.0 && py <= 36.0 && px >= 22.0 && px <= 42.0;
-                // Red seal accent dot on lower-right of document
-                let seal_d = (px - 38.0).hypot(py - 43.0);
-                if seal_d <= 4.6 {
-                    cr = 217;
-                    cg = 56;
-                    cb = 58;
-                } else if line1 || line2 {
-                    cr = 152;
-                    cg = 186;
-                    cb = 232;
-                }
-            }
-
-            pixels[(y * SIZE + x) as usize] = Rgba8Pixel::new(cr, cg, cb, alpha);
-        }
-    }
-
-    Image::from_rgba8(buf)
-}
-
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut initial_files: Vec<PathBuf> = Vec::new();
     let mut force_software = false;
     let mut force_gpu = false;
+    let mut force_wayland = false;
 
     for arg in args {
         if arg == "--software-render" {
             force_software = true;
         } else if arg == "--gpu-render" {
             force_gpu = true;
+        } else if arg == "--wayland" {
+            force_wayland = true;
         } else {
             let p = PathBuf::from(&arg);
             if p.exists() {
@@ -194,16 +159,50 @@ fn main() -> Result<()> {
             && !env_backend_set
             && cfg!(any(target_os = "windows", target_os = "linux")));
 
-    if use_software {
-        // SAFETY: called single-threaded before Slint initializes any threads/backends.
-        unsafe {
-            std::env::set_var("SLINT_BACKEND", "winit-software");
+    #[cfg(target_os = "linux")]
+    let linux_assets = Arc::new(linux_desktop::ensure_desktop_assets());
+
+    #[cfg(target_os = "linux")]
+    {
+        use slint::winit_030::winit::platform::wayland::WindowAttributesExtWayland;
+        use slint::winit_030::winit::platform::x11::{WindowAttributesExtX11, WindowType};
+
+        let using_wayland = linux_desktop::configure_unix_backend_env(force_wayland);
+        let mut selector = slint::BackendSelector::new()
+            .backend_name("winit".into())
+            .with_winit_window_attributes_hook(|attrs| {
+                let attrs = attrs.with_transparent(false);
+                let attrs = WindowAttributesExtX11::with_name(attrs, "ceb2pdf", "ceb2pdf")
+                    .with_x11_window_type(vec![WindowType::Normal]);
+                WindowAttributesExtWayland::with_name(attrs, "ceb2pdf", "")
+            });
+        if use_software {
+            selector = selector.renderer_name("software".into());
+        } else if force_gpu {
+            selector = selector.renderer_name("femtovg".into());
+        }
+        selector.select()?;
+
+        // Only set xdg_app_id on Wayland: on X11 Slint clears WM_CLASS instance if set.
+        if using_wayland {
+            let _ = slint::set_xdg_app_id("ceb2pdf");
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = force_wayland;
+        if use_software {
+            // SAFETY: called single-threaded before Slint initializes any threads/backends.
+            unsafe {
+                std::env::set_var("SLINT_BACKEND", "winit-software");
+            }
         }
     }
 
     let ui = AppWindow::new()?;
     ui.set_ui_font_family(platform_ui_font().into());
-    ui.set_window_icon(generate_app_icon());
+    ui.set_window_icon(icon::generate_slint_app_icon());
 
     let (cfg, cfg_path) = config::AppConfig::load();
     let cpu_count = thread::available_parallelism()
@@ -261,6 +260,11 @@ fn main() -> Result<()> {
     initial_state.theme_mode = cfg.theme_mode.clamp(0, 2);
     initial_state.custom_output_dir = cfg.custom_output_dir.clone();
     let state = Arc::new(Mutex::new(initial_state));
+    let x11_win_id = Arc::new(AtomicU32::new(0));
+    let dialog_busy = Arc::new(AtomicBool::new(false));
+    let icon_reapply_redraw = Arc::new(AtomicU8::new(0));
+    let icon_reapply_focus = Arc::new(AtomicU8::new(0));
+    let _ = (&x11_win_id, &icon_reapply_redraw, &icon_reapply_focus);
 
     // Helper: add files/folders and trigger async inspection
     let enqueue_paths = {
@@ -344,11 +348,18 @@ fn main() -> Result<()> {
         }
     };
 
-    // Native OS Drag-and-Drop + Live System Theme Sync
+    // Native OS Drag-and-Drop + Live System Theme Sync + X11 Icon Re-apply
     {
         let enqueue = enqueue_paths.clone();
         let state_ev = Arc::clone(&state);
         let ui_weak = ui.as_weak();
+        #[cfg(target_os = "linux")]
+        let (x11_ev, redraw_cnt, focus_cnt, assets_ev) = (
+            Arc::clone(&x11_win_id),
+            Arc::clone(&icon_reapply_redraw),
+            Arc::clone(&icon_reapply_focus),
+            Arc::clone(&linux_assets),
+        );
         ui.window().on_winit_window_event(move |_win, event| {
             match event {
                 WindowEvent::HoveredFile(_) => {
@@ -377,8 +388,35 @@ fn main() -> Result<()> {
                     };
                     if mode == 0 {
                         if let Some(ui) = ui_weak.upgrade() {
+                            #[cfg(target_os = "linux")]
+                            apply_theme(&ui, 0, is_dark, x11_ev.load(Ordering::Relaxed), &assets_ev);
+                            #[cfg(not(target_os = "linux"))]
                             ui.global::<Theme>().set_dark_mode(is_dark);
                         }
+                    }
+                }
+                #[cfg(target_os = "linux")]
+                WindowEvent::RedrawRequested => {
+                    let id = x11_ev.load(Ordering::Relaxed);
+                    if id != 0 && redraw_cnt.fetch_add(1, Ordering::Relaxed) < 2 {
+                        linux_desktop::apply_x11_window_properties(id, &assets_ev, false);
+                    }
+                }
+                #[cfg(target_os = "linux")]
+                WindowEvent::Focused(true) => {
+                    let id = x11_ev.load(Ordering::Relaxed);
+                    if id != 0 && focus_cnt.fetch_add(1, Ordering::Relaxed) < 2 {
+                        linux_desktop::apply_x11_window_properties(id, &assets_ev, false);
+                        let (mode, sys_dark) = {
+                            let st = state_ev.lock().unwrap();
+                            (st.theme_mode, st.system_dark)
+                        };
+                        let is_dark = match mode {
+                            1 => false,
+                            2 => true,
+                            _ => sys_dark,
+                        };
+                        linux_desktop::apply_x11_titlebar_theme(id, mode, is_dark, &assets_ev);
                     }
                 }
                 _ => {}
@@ -387,24 +425,81 @@ fn main() -> Result<()> {
         });
     }
 
-    // Add Files
+    // Add Files (non-blocking background thread so UI stays responsive on Linux)
     {
         let enqueue = enqueue_paths.clone();
+        let busy = Arc::clone(&dialog_busy);
+        let x11_id = Arc::clone(&x11_win_id);
+        let ui_weak = ui.as_weak();
         ui.on_add_files(move || {
-            let files = dialog::pick_ceb_files();
-            if !files.is_empty() {
-                enqueue(files);
+            if busy
+                .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                .is_err()
+            {
+                return;
             }
+            let parent_x11 = match x11_id.load(Ordering::Relaxed) {
+                0 => None,
+                v => Some(v),
+            };
+            let enqueue = enqueue.clone();
+            let busy_done = Arc::clone(&busy);
+            let weak_done = ui_weak.clone();
+            thread::spawn(move || {
+                let outcome = dialog::pick_ceb_files(parent_x11);
+                busy_done.store(false, Ordering::SeqCst);
+                let _ = slint::invoke_from_event_loop(move || match outcome {
+                    PickOutcome::Selected(files) if !files.is_empty() => enqueue(files),
+                    PickOutcome::Unavailable => {
+                        if let Some(ui) = weak_done.upgrade() {
+                            ui.set_bottom_summary(
+                                "未检测到可用系统文件选择器（可安装 zenity 或 kdialog），请直接拖拽文件到窗口或通过命令行传入路径"
+                                    .into(),
+                            );
+                        }
+                    }
+                    _ => {}
+                });
+            });
         });
     }
 
-    // Add Folder
+    // Add Folder (non-blocking background thread)
     {
         let enqueue = enqueue_paths.clone();
+        let busy = Arc::clone(&dialog_busy);
+        let x11_id = Arc::clone(&x11_win_id);
+        let ui_weak = ui.as_weak();
         ui.on_add_folder(move || {
-            if let Some(dir) = dialog::pick_folder("选择包含 CEB / CEBX 文件的文件夹") {
-                enqueue(vec![dir]);
+            if busy
+                .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                .is_err()
+            {
+                return;
             }
+            let parent_x11 = match x11_id.load(Ordering::Relaxed) {
+                0 => None,
+                v => Some(v),
+            };
+            let enqueue = enqueue.clone();
+            let busy_done = Arc::clone(&busy);
+            let weak_done = ui_weak.clone();
+            thread::spawn(move || {
+                let outcome = dialog::pick_folder("选择包含 CEB / CEBX 文件的文件夹", parent_x11);
+                busy_done.store(false, Ordering::SeqCst);
+                let _ = slint::invoke_from_event_loop(move || match outcome {
+                    PickOutcome::Selected(dir) => enqueue(vec![dir]),
+                    PickOutcome::Unavailable => {
+                        if let Some(ui) = weak_done.upgrade() {
+                            ui.set_bottom_summary(
+                                "未检测到可用系统文件选择器（可安装 zenity 或 kdialog），请直接拖拽文件夹到窗口"
+                                    .into(),
+                            );
+                        }
+                    }
+                    PickOutcome::Cancelled => {}
+                });
+            });
         });
     }
 
@@ -426,21 +521,50 @@ fn main() -> Result<()> {
         });
     }
 
-    // Browse / Reset output dir
+    // Browse / Reset output dir (non-blocking background thread)
     {
         let state = Arc::clone(&state);
+        let busy = Arc::clone(&dialog_busy);
+        let x11_id = Arc::clone(&x11_win_id);
         let ui_weak = ui.as_weak();
         ui.on_browse_output_dir(move || {
-            if let Some(dir) = dialog::pick_folder("选择导出目录") {
-                let disp = dir.display().to_string();
-                let mut st = state.lock().unwrap();
-                st.custom_output_dir = Some(dir);
-                if let Some(ui) = ui_weak.upgrade() {
-                    ui.set_output_dir_display(disp.into());
-                    ui.set_has_custom_output_dir(true);
-                    persist_config(&ui, &st);
-                }
+            if busy
+                .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                .is_err()
+            {
+                return;
             }
+            let parent_x11 = match x11_id.load(Ordering::Relaxed) {
+                0 => None,
+                v => Some(v),
+            };
+            let st_done = Arc::clone(&state);
+            let busy_done = Arc::clone(&busy);
+            let weak_done = ui_weak.clone();
+            thread::spawn(move || {
+                let outcome = dialog::pick_folder("选择导出目录", parent_x11);
+                busy_done.store(false, Ordering::SeqCst);
+                let _ = slint::invoke_from_event_loop(move || match outcome {
+                    PickOutcome::Selected(dir) => {
+                        let disp = dir.display().to_string();
+                        let mut st = st_done.lock().unwrap();
+                        st.custom_output_dir = Some(dir);
+                        if let Some(ui) = weak_done.upgrade() {
+                            ui.set_output_dir_display(disp.into());
+                            ui.set_has_custom_output_dir(true);
+                            persist_config(&ui, &st);
+                        }
+                    }
+                    PickOutcome::Unavailable => {
+                        if let Some(ui) = weak_done.upgrade() {
+                            ui.set_bottom_summary(
+                                "未检测到可用系统目录选择器（可安装 zenity 或 kdialog）".into(),
+                            );
+                        }
+                    }
+                    PickOutcome::Cancelled => {}
+                });
+            });
         });
     }
     {
@@ -578,6 +702,8 @@ fn main() -> Result<()> {
     {
         let state_theme = Arc::clone(&state);
         let ui_weak = ui.as_weak();
+        #[cfg(target_os = "linux")]
+        let (x11_theme, assets_theme) = (Arc::clone(&x11_win_id), Arc::clone(&linux_assets));
         ui.on_set_theme_mode(move |mode| {
             let system_dark = {
                 let mut st = state_theme.lock().unwrap();
@@ -585,6 +711,15 @@ fn main() -> Result<()> {
                 st.system_dark
             };
             if let Some(ui) = ui_weak.upgrade() {
+                #[cfg(target_os = "linux")]
+                apply_theme(
+                    &ui,
+                    mode,
+                    system_dark,
+                    x11_theme.load(Ordering::Relaxed),
+                    &assets_theme,
+                );
+                #[cfg(not(target_os = "linux"))]
                 apply_theme(&ui, mode, system_dark);
                 persist_config(&ui, &state_theme.lock().unwrap());
             }
@@ -645,21 +780,44 @@ fn main() -> Result<()> {
         });
     }
 
-    // Detect initial OS theme once the underlying winit window is created and sync title bar.
+    // Detect initial OS theme once the underlying winit window is created and sync title bar + X11 icons.
     {
         let state_init = Arc::clone(&state);
         let ui_weak_init = ui.as_weak();
+        #[cfg(target_os = "linux")]
+        let (x11_init, assets_init) = (Arc::clone(&x11_win_id), Arc::clone(&linux_assets));
         let _ = slint::spawn_local(async move {
             let Some(ui) = ui_weak_init.upgrade() else {
                 return;
             };
             if let Ok(win) = ui.window().winit_window().await {
+                #[cfg(target_os = "linux")]
+                let is_dark = match win.theme() {
+                    Some(WinitTheme::Dark) => true,
+                    Some(WinitTheme::Light) => false,
+                    None => linux_desktop::detect_system_dark(),
+                };
+                #[cfg(not(target_os = "linux"))]
                 let is_dark = matches!(win.theme(), Some(WinitTheme::Dark));
+
+                #[cfg(target_os = "linux")]
+                let xid = {
+                    let id = linux_desktop::x11_window_id(&win).unwrap_or(0);
+                    x11_init.store(id, Ordering::Relaxed);
+                    if id != 0 {
+                        linux_desktop::apply_x11_window_properties(id, &assets_init, true);
+                    }
+                    id
+                };
+
                 let mode = {
                     let mut st = state_init.lock().unwrap();
                     st.system_dark = is_dark;
                     st.theme_mode
                 };
+                #[cfg(target_os = "linux")]
+                apply_theme(&ui, mode, is_dark, xid, &assets_init);
+                #[cfg(not(target_os = "linux"))]
                 apply_theme(&ui, mode, is_dark);
             }
         });

@@ -1,55 +1,53 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+/// Result of a native file/folder picker call.
+/// Distinguishes user cancellation from missing/broken dialog backends so the UI
+/// neither double-prompts on cancel nor silently ignores broken pickers on Kylin/UOS.
+#[derive(Debug)]
+pub enum PickOutcome<T> {
+    Selected(T),
+    Cancelled,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    Unavailable,
+}
+
 /// Open native file picker to select one or more `.ceb` or `.cebx` files.
-/// On Linux (UOS 20 / Kylin V10 SP1), tries XDG Desktop Portal first and only falls back
-/// to `kdialog` / `zenity` if the portal returns immediately (unavailable), not on user cancel.
-pub fn pick_ceb_files() -> Vec<PathBuf> {
-    #[cfg(target_os = "linux")]
-    let started = std::time::Instant::now();
-
-    if let Some(files) = rfd::FileDialog::new()
-        .set_title("选择 CEB / CEBX 文件")
-        .add_filter("方正 CEB / CEBX 文档", &["ceb", "CEB", "cebx", "CEBX"])
-        .pick_files()
-    {
-        if !files.is_empty() {
-            return files;
-        }
-        return Vec::new();
-    }
-
+pub fn pick_ceb_files(parent_x11_id: Option<u32>) -> PickOutcome<Vec<PathBuf>> {
     #[cfg(target_os = "linux")]
     {
-        if started.elapsed().as_millis() < 150 {
-            if let Some(files) = linux_fallback_pick_files() {
-                return files;
-            }
-        }
+        linux_pick_files(parent_x11_id)
     }
 
-    Vec::new()
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = parent_x11_id;
+        match rfd::FileDialog::new()
+            .set_title("选择 CEB / CEBX 文件")
+            .add_filter("方正 CEB / CEBX 文档", &["ceb", "CEB", "cebx", "CEBX"])
+            .pick_files()
+        {
+            Some(files) if !files.is_empty() => PickOutcome::Selected(files),
+            _ => PickOutcome::Cancelled,
+        }
+    }
 }
 
 /// Open native folder picker (for batch input directory or custom output directory).
-pub fn pick_folder(title: &str) -> Option<PathBuf> {
-    #[cfg(target_os = "linux")]
-    let started = std::time::Instant::now();
-
-    if let Some(dir) = rfd::FileDialog::new().set_title(title).pick_folder() {
-        return Some(dir);
-    }
-
+pub fn pick_folder(title: &str, parent_x11_id: Option<u32>) -> PickOutcome<PathBuf> {
     #[cfg(target_os = "linux")]
     {
-        if started.elapsed().as_millis() < 150 {
-            if let Some(dir) = linux_fallback_pick_folder(title) {
-                return Some(dir);
-            }
-        }
+        linux_pick_folder(title, parent_x11_id)
     }
 
-    None
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = parent_x11_id;
+        match rfd::FileDialog::new().set_title(title).pick_folder() {
+            Some(dir) => PickOutcome::Selected(dir),
+            None => PickOutcome::Cancelled,
+        }
+    }
 }
 
 /// Open a generated file with the OS default application (PDF viewer / Word / WPS).
@@ -113,80 +111,254 @@ pub fn reveal_in_file_manager(path: &Path) {
 }
 
 #[cfg(target_os = "linux")]
-fn linux_fallback_pick_files() -> Option<Vec<PathBuf>> {
-    // Try kdialog (Qt/DDE/UKUI)
-    if let Ok(out) = Command::new("kdialog")
-        .args([
-            "--getopenfilename",
-            "--multiple",
-            "--separate-output",
-            ".",
-            "*.ceb *.CEB *.cebx *.CEBX|方正 CEB / CEBX 文档",
-        ])
-        .output()
-    {
-        if out.status.success() {
-            let paths: Vec<PathBuf> = String::from_utf8_lossy(&out.stdout)
-                .lines()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(PathBuf::from)
-                .collect();
-            if !paths.is_empty() {
-                return Some(paths);
-            }
+fn start_dir() -> String {
+    std::env::var("HOME")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| ".".to_string())
+}
+
+/// On Kylin V10 SP1 / UKUI / UOS, `rfd 0.15`'s internal `zenity` fallback passes
+/// `--no-markup` to `zenity --file-selection`, which fails immediately on Zenity 3.32
+/// (`--no-markup is not supported for this dialog`). Prefer native CLI pickers directly
+/// on domestic desktops, and fall back to `rfd` portal only when none are available.
+#[cfg(target_os = "linux")]
+fn linux_pick_files(parent_x11_id: Option<u32>) -> PickOutcome<Vec<PathBuf>> {
+    if crate::linux_desktop::is_domestic_desktop() {
+        let cli = try_cli_pick_files(parent_x11_id);
+        if !matches!(cli, PickOutcome::Unavailable) {
+            return cli;
         }
+        let started = std::time::Instant::now();
+        let res = rfd_pick_files();
+        if matches!(res, PickOutcome::Selected(_)) {
+            return res;
+        }
+        if started.elapsed().as_millis() < 500 {
+            return PickOutcome::Unavailable;
+        }
+        return PickOutcome::Cancelled;
     }
 
-    // Try zenity (GTK)
-    if let Ok(out) = Command::new("zenity")
-        .args([
+    let started = std::time::Instant::now();
+    let res = rfd_pick_files();
+    if matches!(res, PickOutcome::Selected(_)) {
+        return res;
+    }
+    if started.elapsed().as_millis() < 500 {
+        let cli = try_cli_pick_files(parent_x11_id);
+        if !matches!(cli, PickOutcome::Unavailable) {
+            return cli;
+        }
+    }
+    PickOutcome::Cancelled
+}
+
+#[cfg(target_os = "linux")]
+fn linux_pick_folder(title: &str, parent_x11_id: Option<u32>) -> PickOutcome<PathBuf> {
+    if crate::linux_desktop::is_domestic_desktop() {
+        let cli = try_cli_pick_folder(title, parent_x11_id);
+        if !matches!(cli, PickOutcome::Unavailable) {
+            return cli;
+        }
+        let started = std::time::Instant::now();
+        let res = rfd_pick_folder(title);
+        if matches!(res, PickOutcome::Selected(_)) {
+            return res;
+        }
+        if started.elapsed().as_millis() < 500 {
+            return PickOutcome::Unavailable;
+        }
+        return PickOutcome::Cancelled;
+    }
+
+    let started = std::time::Instant::now();
+    let res = rfd_pick_folder(title);
+    if matches!(res, PickOutcome::Selected(_)) {
+        return res;
+    }
+    if started.elapsed().as_millis() < 500 {
+        let cli = try_cli_pick_folder(title, parent_x11_id);
+        if !matches!(cli, PickOutcome::Unavailable) {
+            return cli;
+        }
+    }
+    PickOutcome::Cancelled
+}
+
+#[cfg(target_os = "linux")]
+fn rfd_pick_files() -> PickOutcome<Vec<PathBuf>> {
+    match rfd::FileDialog::new()
+        .set_title("选择 CEB / CEBX 文件")
+        .add_filter("方正 CEB / CEBX 文档", &["ceb", "CEB", "cebx", "CEBX"])
+        .pick_files()
+    {
+        Some(files) if !files.is_empty() => PickOutcome::Selected(files),
+        Some(_) => PickOutcome::Cancelled,
+        None => PickOutcome::Cancelled,
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn rfd_pick_folder(title: &str) -> PickOutcome<PathBuf> {
+    match rfd::FileDialog::new().set_title(title).pick_folder() {
+        Some(dir) => PickOutcome::Selected(dir),
+        None => PickOutcome::Cancelled,
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn run_picker_cmd(cmd: &mut Command) -> PickOutcome<String> {
+    let Ok(out) = cmd.output() else {
+        return PickOutcome::Unavailable;
+    };
+    if out.status.success() {
+        let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+        if stdout.trim().is_empty() {
+            return PickOutcome::Cancelled;
+        }
+        return PickOutcome::Selected(stdout);
+    }
+    match out.status.code() {
+        // Exit code 1 with empty stderr indicates a normal user cancellation.
+        Some(1) if out.stderr.trim_ascii().is_empty() => PickOutcome::Cancelled,
+        // Any other status (e.g. 255 invalid option, missing DISPLAY, crash) means broken backend.
+        _ => PickOutcome::Unavailable,
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn parse_lines(stdout: String) -> PickOutcome<Vec<PathBuf>> {
+    let paths: Vec<PathBuf> = stdout
+        .lines()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .collect();
+    if paths.is_empty() {
+        PickOutcome::Cancelled
+    } else {
+        PickOutcome::Selected(paths)
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn try_cli_pick_files(parent_x11_id: Option<u32>) -> PickOutcome<Vec<PathBuf>> {
+    let dir = start_dir();
+
+    // 1. kdialog (Qt native — best fit for UKUI/Kylin and DDE/UOS)
+    let mut kdialog = Command::new("kdialog");
+    if let Some(xid) = parent_x11_id {
+        kdialog.args(["--attach", &xid.to_string()]);
+    }
+    kdialog.args([
+        "--title",
+        "选择 CEB / CEBX 文件",
+        "--getopenfilename",
+        "--multiple",
+        "--separate-output",
+        &dir,
+        "*.ceb *.CEB *.cebx *.CEBX|方正 CEB / CEBX 文档\n*|所有文件",
+    ]);
+    match run_picker_cmd(&mut kdialog) {
+        PickOutcome::Selected(s) => return parse_lines(s),
+        PickOutcome::Cancelled => return PickOutcome::Cancelled,
+        PickOutcome::Unavailable => {}
+    }
+
+    // 2. zenity (GTK native — explicitly omit --no-markup for Zenity 3.32 compatibility)
+    for bin in ["zenity", "qarma"] {
+        let mut cmd = Command::new(bin);
+        cmd.args([
             "--file-selection",
             "--multiple",
             "--separator=\n",
             "--title=选择 CEB / CEBX 文件",
             "--file-filter=方正 CEB / CEBX 文档 (*.ceb, *.cebx) | *.ceb *.CEB *.cebx *.CEBX",
-        ])
-        .output()
-    {
-        if out.status.success() {
-            let paths: Vec<PathBuf> = String::from_utf8_lossy(&out.stdout)
-                .lines()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(PathBuf::from)
-                .collect();
-            if !paths.is_empty() {
-                return Some(paths);
-            }
+            "--file-filter=所有文件 | *",
+        ]);
+        match run_picker_cmd(&mut cmd) {
+            PickOutcome::Selected(s) => return parse_lines(s),
+            PickOutcome::Cancelled => return PickOutcome::Cancelled,
+            PickOutcome::Unavailable => {}
         }
     }
-    None
+
+    // 3. yad
+    let mut yad = Command::new("yad");
+    yad.args([
+        "--file",
+        "--multiple",
+        "--separator=\n",
+        "--title=选择 CEB / CEBX 文件",
+        "--file-filter=方正 CEB / CEBX 文档 | *.ceb *.CEB *.cebx *.CEBX",
+        "--file-filter=所有文件 | *",
+    ]);
+    match run_picker_cmd(&mut yad) {
+        PickOutcome::Selected(s) => parse_lines(s),
+        PickOutcome::Cancelled => PickOutcome::Cancelled,
+        PickOutcome::Unavailable => PickOutcome::Unavailable,
+    }
 }
 
 #[cfg(target_os = "linux")]
-fn linux_fallback_pick_folder(title: &str) -> Option<PathBuf> {
-    if let Ok(out) = Command::new("kdialog")
-        .args(["--getexistingdirectory", ".", "--title", title])
-        .output()
-    {
-        if out.status.success() {
-            let p = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            if !p.is_empty() {
-                return Some(PathBuf::from(p));
+fn try_cli_pick_folder(title: &str, parent_x11_id: Option<u32>) -> PickOutcome<PathBuf> {
+    let dir = start_dir();
+
+    // 1. kdialog
+    let mut kdialog = Command::new("kdialog");
+    if let Some(xid) = parent_x11_id {
+        kdialog.args(["--attach", &xid.to_string()]);
+    }
+    kdialog.args(["--getexistingdirectory", &dir, "--title", title]);
+    match run_picker_cmd(&mut kdialog) {
+        PickOutcome::Selected(s) => {
+            let p = s.trim();
+            return if p.is_empty() {
+                PickOutcome::Cancelled
+            } else {
+                PickOutcome::Selected(PathBuf::from(p))
+            };
+        }
+        PickOutcome::Cancelled => return PickOutcome::Cancelled,
+        PickOutcome::Unavailable => {}
+    }
+
+    // 2. zenity / qarma (omit --no-markup)
+    for bin in ["zenity", "qarma"] {
+        let mut cmd = Command::new(bin);
+        cmd.args([
+            "--file-selection",
+            "--directory",
+            &format!("--title={}", title),
+        ]);
+        match run_picker_cmd(&mut cmd) {
+            PickOutcome::Selected(s) => {
+                let p = s.trim();
+                return if p.is_empty() {
+                    PickOutcome::Cancelled
+                } else {
+                    PickOutcome::Selected(PathBuf::from(p))
+                };
             }
+            PickOutcome::Cancelled => return PickOutcome::Cancelled,
+            PickOutcome::Unavailable => {}
         }
     }
-    if let Ok(out) = Command::new("zenity")
-        .args(["--file-selection", "--directory", "--title", title])
-        .output()
-    {
-        if out.status.success() {
-            let p = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            if !p.is_empty() {
-                return Some(PathBuf::from(p));
+
+    // 3. yad
+    let mut yad = Command::new("yad");
+    yad.args(["--file", "--directory", &format!("--title={}", title)]);
+    match run_picker_cmd(&mut yad) {
+        PickOutcome::Selected(s) => {
+            let p = s.trim();
+            if p.is_empty() {
+                PickOutcome::Cancelled
+            } else {
+                PickOutcome::Selected(PathBuf::from(p))
             }
         }
+        PickOutcome::Cancelled => PickOutcome::Cancelled,
+        PickOutcome::Unavailable => PickOutcome::Unavailable,
     }
-    None
 }

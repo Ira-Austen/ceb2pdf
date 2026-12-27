@@ -31,6 +31,10 @@ rfd = "0.15"
 # Enable runtime dlopen for libfontconfig.so.1 inside Slint's fontique dependency so
 # Linux x86_64/aarch64 builds (including cargo-zigbuild glibc 2.28) need no fontconfig-dev sysroot.
 fontique = { version = "0.12", default-features = false, features = ["fontconfig-dlopen"] }
+# Pure-Rust X11 bindings (zero libxcb/libX11 link deps) for Kylin/UOS taskbar icons,
+# WM_CLASS/WM_HINTS, and KWin/GTK dark titlebar hints.
+raw-window-handle = "0.6"
+x11rb = { version = "0.13", default-features = false }
 
 [build-dependencies]
 slint-build = "1"

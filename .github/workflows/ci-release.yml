@@ -87,7 +87,8 @@ jobs:
           cat <<'EOF' > "$PKG/PORTABLE.txt"
           ceb2pdf 绿色便携版（Linux / UOS 20 / 银河麒麟 V10 SP1，glibc >= 2.28）
           无需安装，解压即用：
-          - 启动图形界面（默认纯 CPU 软件渲染，兼容各类国产显卡/虚拟机）：./run.sh
+          - 启动图形界面（默认纯 CPU 软件渲染 + X11/XWayland 兼容模式，保障拖拽、任务栏/标题栏图标与暗色标题栏）：./run.sh
+          - 显式启用原生 Wayland：./run.sh --wayland
           - 尝试启用 GPU 渲染：./run.sh --gpu-render
           - 命令行工具：./ceb2pdf-cli --help
           - 口令解锁：./ceb2pdf-cli -p "口令" input.ceb -o output.pdf
