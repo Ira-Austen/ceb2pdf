@@ -350,7 +350,14 @@ pub fn start_x11_unfocused_input_bridge(
                 }
             };
 
-            match xinput::xi_query_version(&conn, 2, 2).and_then(|c| c.reply()) {
+            let xi_cookie = match xinput::xi_query_version(&conn, 2, 2) {
+                Ok(c) => c,
+                Err(e) => {
+                    log_warn!("x11_input", "XIQueryVersion request failed: {}", e);
+                    return;
+                }
+            };
+            match xi_cookie.reply() {
                 Ok(ver) => {
                     log_debug!(
                         "x11_input",
@@ -361,7 +368,7 @@ pub fn start_x11_unfocused_input_bridge(
                     );
                 }
                 Err(e) => {
-                    log_warn!("x11_input", "XIQueryVersion failed: {}", e);
+                    log_warn!("x11_input", "XIQueryVersion reply failed: {}", e);
                     return;
                 }
             }
