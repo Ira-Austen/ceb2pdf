@@ -7,14 +7,14 @@ use std::sync::Arc;
 use anyhow::{Context, Result, bail};
 use ceb2pdf_core::layout::extract_page_plain_text;
 use ceb2pdf_core::pdf::PdfOptions;
-use ceb2pdf_core::stamp::SealStamp;
 use ceb2pdf_core::{CebInfo, PasswordError, convert_to_pdf_bytes, inspect_bytes};
 use hayro::hayro_interpret::TransformExt;
 use hayro::hayro_syntax::Pdf;
 use hayro::kurbo::Affine;
 use hayro::vello_cpu::color::{AlphaColor, Srgb};
-use hayro::vello_cpu::{Pixmap, RasterizerSettings, RenderContext, Resources, TargetInit};
+use hayro::vello_cpu::{PixmapMut, RasterizerSettings, RenderContext, Resources, TargetInit};
 use hayro::{RenderCache, RenderSettings, render_into};
+use slint::{Rgba8Pixel, SharedPixelBuffer};
 
 use super::font_resolver::build_interpreter_settings;
 
@@ -52,13 +52,8 @@ pub fn clamped_render_scale(rot_w: f32, rot_h: f32, requested_scale: f32) -> f32
     req.min(dim_cap).min(area_cap).max(0.001)
 }
 
-#[derive(Debug, Clone)]
-pub struct RenderedPixmap {
-    pub width: u32,
-    pub height: u32,
-    /// Premultiplied RGBA8 pixel buffer (suitable for `Image::from_rgba8_premultiplied`).
-    pub premul_rgba8: Vec<u8>,
-}
+/// Premultiplied RGBA8 shared by the renderer, cache and Slint image model.
+pub type RenderedPixmap = SharedPixelBuffer<Rgba8Pixel>;
 
 pub enum OpenOutcome {
     Loaded(Arc<LoadedDocument>),
@@ -75,7 +70,6 @@ pub struct LoadedDocument {
     pub pdf: Pdf,
     /// Base display size `(width_pt, height_pt)` of each page (respecting PDF `/Rotate`).
     pub page_sizes_pt: Vec<(f32, f32)>,
-    pub stamps: Vec<SealStamp>,
     pub was_password_protected: bool,
 }
 
@@ -84,7 +78,7 @@ impl std::fmt::Debug for LoadedDocument {
         f.debug_struct("LoadedDocument")
             .field("source_path", &self.source_path)
             .field("pages", &self.page_sizes_pt.len())
-            .field("stamps", &self.stamps.len())
+            .field("stamps", &self.info.stamps.len())
             .finish()
     }
 }
@@ -108,6 +102,14 @@ impl LoadedDocument {
         }
     }
 
+    /// Use the same rounded pixel dimensions for prefetch budgeting and rasterization.
+    pub fn render_size(&self, page_idx: usize, rotation: u16, requested_scale: f32) -> (u16, u16, f32) {
+        let (w, h) = self.page_size_rotated(page_idx, rotation);
+        let scale = clamped_render_scale(w, h, requested_scale);
+        let pixels = |pt: f32| (pt * scale).round().max(1.0) as u16;
+        (pixels(w), pixels(h), scale)
+    }
+
     /// Extract plain text from a single page without cross-page paragraph merging.
     /// Intended to be called on a background thread (full-doc layout parse can take seconds).
     pub fn page_plain_text(&self, page_idx: usize) -> String {
@@ -127,25 +129,8 @@ impl LoadedDocument {
             .get(page_idx)
             .with_context(|| format!("Page index {} out of bounds (total {})", page_idx, pages.len()))?;
 
-        let (raw_w, raw_h) = page.render_dimensions();
-        let (base_w, base_h) = sanitize_page_size_pt(raw_w, raw_h);
         let rot = extra_rotation_deg % 360;
-        let (rot_w, rot_h) = if rot == 90 || rot == 270 {
-            (base_h, base_w)
-        } else {
-            (base_w, base_h)
-        };
-
-        let clamped_scale = clamped_render_scale(rot_w, rot_h, requested_scale);
-
-        let out_w = (rot_w * clamped_scale)
-            .round()
-            .clamp(1.0, u16::MAX as f32) as u16;
-        let out_h = (rot_h * clamped_scale)
-            .round()
-            .clamp(1.0, u16::MAX as f32) as u16;
-        let out_w = out_w.max(1);
-        let out_h = out_h.max(1);
+        let (out_w, out_h, clamped_scale) = self.render_size(page_idx, rot, requested_scale);
 
         // Extra clockwise screen-space rotation around the output viewport.
         let extra_rot_affine = match rot {
@@ -174,10 +159,12 @@ impl LoadedDocument {
         );
         ctx.flush();
 
-        let mut pixmap = Pixmap::new(ctx.width(), ctx.height());
+        let mut pixels = RenderedPixmap::new(out_w.into(), out_h.into());
+        let target = PixmapMut::new(out_w, out_h, pixels.make_mut_bytes())
+            .context("Unexpected RGBA buffer size")?;
         let bg_color = AlphaColor::<Srgb>::from_rgba8(bg_rgba[0], bg_rgba[1], bg_rgba[2], bg_rgba[3]);
         ctx.render_with(
-            &mut pixmap,
+            target,
             &mut Resources::default(),
             RasterizerSettings {
                 target_init: TargetInit::Clear(bg_color),
@@ -185,11 +172,7 @@ impl LoadedDocument {
             },
         );
 
-        Ok(RenderedPixmap {
-            width: pixmap.width() as u32,
-            height: pixmap.height() as u32,
-            premul_rgba8: pixmap.data_as_u8_slice().to_vec(),
-        })
+        Ok(pixels)
     }
 }
 
@@ -204,7 +187,8 @@ pub fn open_document(path: &Path, pdf_opts: &PdfOptions) -> Result<OpenOutcome> 
 
     // Do NOT short-circuit before calling `convert_to_pdf_bytes`: permission-only documents
     // (empty user password) auto-unlock cleanly inside `StandardSecurityHandler` / `cebx`.
-    let (pdf_vec, _stats, stamps) = match convert_to_pdf_bytes(&raw, pdf_opts) {
+    // Inspection already owns the decoded seal images used by the sidebar.
+    let (pdf_vec, _, _) = match convert_to_pdf_bytes(&raw, pdf_opts) {
         Ok(res) => res,
         Err(err) => {
             if let Some(pwd_err) = err.downcast_ref::<PasswordError>() {
@@ -247,7 +231,6 @@ pub fn open_document(path: &Path, pdf_opts: &PdfOptions) -> Result<OpenOutcome> 
         pdf_bytes,
         pdf,
         page_sizes_pt,
-        stamps,
         was_password_protected,
     })))
 }
@@ -332,7 +315,7 @@ mod tests {
     }
 
     fn count_non_white(pm: &RenderedPixmap) -> usize {
-        pm.premul_rgba8
+        pm.as_bytes()
             .chunks_exact(4)
             .filter(|px| px[0] < 245 || px[1] < 245 || px[2] < 245)
             .count()
@@ -340,17 +323,17 @@ mod tests {
 
     fn count_red_pixels(pm: &RenderedPixmap, rect_norm: (f32, f32, f32, f32)) -> usize {
         let (x0, y0, x1, y1) = rect_norm;
-        let sx = (x0 * pm.width as f32).floor() as u32;
-        let sy = (y0 * pm.height as f32).floor() as u32;
-        let ex = (x1 * pm.width as f32).ceil().min(pm.width as f32) as u32;
-        let ey = (y1 * pm.height as f32).ceil().min(pm.height as f32) as u32;
+        let sx = (x0 * pm.width() as f32).floor() as u32;
+        let sy = (y0 * pm.height() as f32).floor() as u32;
+        let ex = (x1 * pm.width() as f32).ceil().min(pm.width() as f32) as u32;
+        let ey = (y1 * pm.height() as f32).ceil().min(pm.height() as f32) as u32;
         let mut count = 0usize;
         for y in sy..ey {
             for x in sx..ex {
-                let idx = ((y * pm.width + x) * 4) as usize;
-                let r = pm.premul_rgba8[idx];
-                let g = pm.premul_rgba8[idx + 1];
-                let b = pm.premul_rgba8[idx + 2];
+                let idx = ((y * pm.width() + x) * 4) as usize;
+                let r = pm.as_bytes()[idx];
+                let g = pm.as_bytes()[idx + 1];
+                let b = pm.as_bytes()[idx + 2];
                 if r > 150 && g < 110 && b < 110 {
                     count += 1;
                 }
@@ -360,10 +343,10 @@ mod tests {
     }
 
     fn save_poc_png(name: &str, pm: &RenderedPixmap) {
-        let png = encode_rgba_png(pm.width, pm.height, &pm.premul_rgba8).unwrap();
+        let png = encode_rgba_png(pm.width(), pm.height(), pm.as_bytes()).unwrap();
         let path = poc_out_dir().join(name);
         fs::write(&path, png).unwrap();
-        println!("saved {} ({}x{})", path.display(), pm.width, pm.height);
+        println!("saved {} ({}x{})", path.display(), pm.width(), pm.height());
     }
 
     #[test]

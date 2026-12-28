@@ -7,8 +7,8 @@ use std::thread;
 
 use super::document::{LoadedDocument, RenderedPixmap};
 
-/// Budget for high-resolution page bitmaps (128 MiB).
-pub const HIGH_RES_BUDGET_BYTES: usize = 128 * 1024 * 1024;
+/// Budget for high-resolution page bitmaps (64 MiB).
+pub const HIGH_RES_BUDGET_BYTES: usize = 64 * 1024 * 1024;
 /// Budget for sidebar thumbnail bitmaps (24 MiB).
 pub const THUMB_BUDGET_BYTES: usize = 24 * 1024 * 1024;
 
@@ -57,7 +57,7 @@ pub struct ThumbRenderKey {
 pub struct LruPixmapCache<K: Eq + std::hash::Hash + Clone> {
     budget_bytes: usize,
     used_bytes: usize,
-    entries: HashMap<K, Arc<RenderedPixmap>>,
+    entries: HashMap<K, RenderedPixmap>,
     order: VecDeque<K>,
 }
 
@@ -71,16 +71,16 @@ impl<K: Eq + std::hash::Hash + Clone> LruPixmapCache<K> {
         }
     }
 
-    pub fn get(&mut self, key: &K) -> Option<Arc<RenderedPixmap>> {
+    pub fn get(&mut self, key: &K) -> Option<RenderedPixmap> {
         let val = self.entries.get(key).cloned()?;
         self.touch(key);
         Some(val)
     }
 
-    pub fn insert(&mut self, key: K, pixmap: Arc<RenderedPixmap>) {
-        let bytes = pixmap.premul_rgba8.len();
+    pub fn insert(&mut self, key: K, pixmap: RenderedPixmap) {
+        let bytes = pixmap.as_bytes().len();
         if let Some(old) = self.entries.insert(key.clone(), pixmap) {
-            self.used_bytes = self.used_bytes.saturating_sub(old.premul_rgba8.len());
+            self.used_bytes = self.used_bytes.saturating_sub(old.as_bytes().len());
             self.order.retain(|k| k != &key);
         }
         self.used_bytes = self.used_bytes.saturating_add(bytes);
@@ -89,7 +89,7 @@ impl<K: Eq + std::hash::Hash + Clone> LruPixmapCache<K> {
         while self.used_bytes > self.budget_bytes && self.order.len() > 1 {
             if let Some(oldest_key) = self.order.pop_front() {
                 if let Some(removed) = self.entries.remove(&oldest_key) {
-                    self.used_bytes = self.used_bytes.saturating_sub(removed.premul_rgba8.len());
+                    self.used_bytes = self.used_bytes.saturating_sub(removed.as_bytes().len());
                 }
             }
         }
@@ -99,7 +99,7 @@ impl<K: Eq + std::hash::Hash + Clone> LruPixmapCache<K> {
         let to_remove: Vec<K> = self.entries.keys().filter(|k| pred(k)).cloned().collect();
         for k in to_remove {
             if let Some(removed) = self.entries.remove(&k) {
-                self.used_bytes = self.used_bytes.saturating_sub(removed.premul_rgba8.len());
+                self.used_bytes = self.used_bytes.saturating_sub(removed.as_bytes().len());
             }
             self.order.retain(|existing| existing != &k);
         }
@@ -141,11 +141,11 @@ pub enum RenderJob {
 pub enum RenderEvent {
     PageReady {
         key: PageRenderKey,
-        pixmap: Arc<RenderedPixmap>,
+        pixmap: RenderedPixmap,
     },
     ThumbReady {
         key: ThumbRenderKey,
-        pixmap: Arc<RenderedPixmap>,
+        pixmap: RenderedPixmap,
     },
     Failed {
         key: PageRenderKey,
@@ -271,7 +271,7 @@ impl RenderWorkerPool {
                                     if gen_token.load(Ordering::Relaxed) == generation {
                                         cb_t(RenderEvent::PageReady {
                                             key,
-                                            pixmap: Arc::new(pm),
+                                            pixmap: pm,
                                         });
                                     }
                                 }
@@ -311,7 +311,7 @@ impl RenderWorkerPool {
                                     if gen_token.load(Ordering::Relaxed) == generation {
                                         cb_t(RenderEvent::ThumbReady {
                                             key,
-                                            pixmap: Arc::new(pm),
+                                            pixmap: pm,
                                         });
                                     }
                                 }
@@ -413,7 +413,7 @@ pub fn eye_care_bg_rgba(eye_care_mode: u8) -> [u8; 4] {
 /// - Inverts neutral/dark ink and white paper to soft dark-charcoal `#1E2026` with crisp light text;
 /// - Preserves high-saturation red official seals / red letterheads so stamps stay unmistakably red.
 pub fn apply_dark_eye_care(pm: &mut RenderedPixmap) {
-    for px in pm.premul_rgba8.chunks_exact_mut(4) {
+    for px in pm.make_mut_bytes().chunks_exact_mut(4) {
         let a = px[3];
         if a == 0 {
             continue;
@@ -445,12 +445,8 @@ pub fn apply_dark_eye_care(pm: &mut RenderedPixmap) {
 mod tests {
     use super::*;
 
-    fn dummy_pixmap(bytes: usize) -> Arc<RenderedPixmap> {
-        Arc::new(RenderedPixmap {
-            width: 1,
-            height: (bytes / 4).max(1) as u32,
-            premul_rgba8: vec![255u8; bytes],
-        })
+    fn dummy_pixmap(bytes: usize) -> RenderedPixmap {
+        RenderedPixmap::clone_from_slice(&vec![255u8; bytes], 1, (bytes / 4) as u32)
     }
 
     #[test]
@@ -472,39 +468,39 @@ mod tests {
 
     #[test]
     fn dark_eye_care_inverts_paper_and_preserves_red_seal() {
-        let mut pm = RenderedPixmap {
-            width: 3,
-            height: 1,
-            premul_rgba8: vec![
-                255, 255, 255, 255, // white paper
-                0, 0, 0, 255, // black ink
-                220, 24, 24, 255, // red seal
+        let mut pm = RenderedPixmap::clone_from_slice(
+            &[
+                255u8, 255, 255, 255, // white paper
+                0, 0, 0, 255,         // black ink
+                220, 24, 24, 255,     // red seal
             ],
-        };
+            3,
+            1,
+        );
         apply_dark_eye_care(&mut pm);
+        let pixels = pm.as_bytes();
         // White paper becomes dark charcoal.
-        assert!(pm.premul_rgba8[0] < 50 && pm.premul_rgba8[1] < 50 && pm.premul_rgba8[2] < 50);
+        assert!(pixels[0] < 50 && pixels[1] < 50 && pixels[2] < 50);
         // Black ink becomes bright light gray.
-        assert!(pm.premul_rgba8[4] > 200 && pm.premul_rgba8[5] > 200 && pm.premul_rgba8[6] > 200);
+        assert!(pixels[4] > 200 && pixels[5] > 200 && pixels[6] > 200);
         // Red seal stays predominantly red.
-        assert!(pm.premul_rgba8[8] > 180 && pm.premul_rgba8[9] < 60 && pm.premul_rgba8[10] < 60);
+        assert!(pixels[8] > 180 && pixels[9] < 60 && pixels[10] < 60);
     }
 
     #[test]
     fn dark_eye_care_handles_semitransparent_premultiplied_pixels() {
         // 50% alpha white (premul: 128,128,128,128) and 50% alpha red (premul: 112,12,12,128).
-        let mut pm = RenderedPixmap {
-            width: 2,
-            height: 1,
-            premul_rgba8: vec![128, 128, 128, 128, 112, 12, 12, 128],
-        };
+        let mut pm = RenderedPixmap::clone_from_slice(
+            &[128u8, 128, 128, 128, 112, 12, 12, 128], 2, 1,
+        );
         apply_dark_eye_care(&mut pm);
+        let pixels = pm.as_bytes();
         // Semi-transparent white inverts to ~50% dark charcoal (#1E2026 * 0.5 ≈ 15,16,19).
-        assert!(pm.premul_rgba8[0] < 25 && pm.premul_rgba8[1] < 25 && pm.premul_rgba8[2] < 25);
-        assert_eq!(pm.premul_rgba8[3], 128);
+        assert!(pixels[0] < 25 && pixels[1] < 25 && pixels[2] < 25);
+        assert_eq!(pixels[3], 128);
         // Semi-transparent red stays strictly <= alpha and red-dominant.
-        assert!(pm.premul_rgba8[4] > 90 && pm.premul_rgba8[4] <= 128);
-        assert!(pm.premul_rgba8[5] < 30 && pm.premul_rgba8[6] < 30);
-        assert_eq!(pm.premul_rgba8[7], 128);
+        assert!(pixels[4] > 90 && pixels[4] <= 128);
+        assert!(pixels[5] < 30 && pixels[6] < 30);
+        assert_eq!(pixels[7], 128);
     }
 }

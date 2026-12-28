@@ -4,7 +4,11 @@
 pub mod document;
 pub mod export;
 pub mod font_resolver;
+mod render_model;
+mod render_plan;
 pub mod render_worker;
+#[cfg(test)]
+mod render_tests;
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -27,8 +31,14 @@ use slint::{
 use crate::{AppWindow, ReaderPageSlot, ReaderSealItem, ReaderTabItem, ReaderThumbItem, TocPreviewItem};
 
 use self::document::{LoadedDocument, OpenOutcome, RenderedPixmap, open_document};
+use self::render_model::{
+    RenderUpdate, rebuild_active_pages_model, rebuild_active_thumbs_model, schedule_renders_locked,
+};
+use self::render_plan::PageWindow;
+#[cfg(test)]
+use self::render_plan::hydrate_and_plan_renders;
 use self::render_worker::{
-    HIGH_RES_BUDGET_BYTES, LruPixmapCache, PageRenderKey, RenderEvent, RenderJob,
+    HIGH_RES_BUDGET_BYTES, LruPixmapCache, PageRenderKey, RenderEvent,
     RenderWorkerPool, THUMB_BUDGET_BYTES, ThumbRenderKey,
 };
 
@@ -36,8 +46,6 @@ pub const MAX_READER_TABS: usize = 16;
 pub const PAGE_GAP_PX: f32 = 16.0;
 pub const CANVAS_PAD_Y_PX: f32 = 20.0;
 pub const CANVAS_PAD_X_PX: f32 = 24.0;
-const PREFETCH_RADIUS: usize = 2;
-const RETAIN_SLOT_RADIUS: usize = 4;
 const THUMB_MAX_WIDTH_PX: f32 = 148.0;
 const MIN_ZOOM: f32 = 0.5;
 const MAX_ZOOM: f32 = 3.0;
@@ -235,9 +243,9 @@ pub struct ReaderState {
     pub page_cache: LruPixmapCache<PageRenderKey>,
     pub thumb_cache: LruPixmapCache<ThumbRenderKey>,
     /// Active page pixmaps strictly bounded to `[retain_start, retain_end]`.
-    active_displayed_images: Vec<Option<Arc<RenderedPixmap>>>,
+    active_displayed_images: Vec<Option<RenderedPixmap>>,
     /// Active thumbnail pixmaps (cleared on tab switch/mode change).
-    active_thumb_images: Vec<Option<Arc<RenderedPixmap>>>,
+    active_thumb_images: Vec<Option<RenderedPixmap>>,
     active_displayed_doc_id: i32,
     active_displayed_scale_q: u32,
     /// Last retain window pushed to Slint: `(doc_id, retain_start, retain_end)`.
@@ -298,10 +306,8 @@ impl ReaderState {
         if count == 0 {
             return None;
         }
-        let (first_vis, last_vis, _) = tab.visible_page_range(tab.scroll_y, self.viewport_h);
-        let rs = first_vis.saturating_sub(RETAIN_SLOT_RADIUS);
-        let re = (last_vis + RETAIN_SLOT_RADIUS).min(count.saturating_sub(1));
-        Some((tab.id, rs, re))
+        let window = PageWindow::new(tab, doc, self.viewport_h, self.dpi_scale);
+        Some((tab.id, window.start, window.end))
     }
 }
 
@@ -390,7 +396,7 @@ impl ReaderManager {
                             return;
                         }
                         st.failed_pages.remove(&key);
-                        st.page_cache.insert(key, Arc::clone(&pixmap));
+                        st.page_cache.insert(key, pixmap.clone());
 
                         let matches_active = st.active_displayed_doc_id == key.doc_id
                             && st.active_tab().is_some_and(|t| {
@@ -402,7 +408,7 @@ impl ReaderManager {
                                     && cur_scale_q == key.scale_q
                             });
                         let in_retain = st
-                            .current_retain_window()
+                            .last_retain_window
                             .is_some_and(|(d, rs, re)| {
                                 d == key.doc_id && key.page_idx >= rs && key.page_idx <= re
                             });
@@ -410,10 +416,10 @@ impl ReaderManager {
                             && in_retain
                             && key.page_idx < st.active_displayed_images.len()
                         {
-                            st.active_displayed_images[key.page_idx] = Some(Arc::clone(&pixmap));
+                            st.active_displayed_images[key.page_idx] = Some(pixmap.clone());
                             if let Some(tab) = st.active_tab() {
                                 let (dw, dh) = tab.page_display_size(key.page_idx);
-                                let img = pixmap_to_slint_image(&pixmap);
+                                let img = Image::from_rgba8_premultiplied(pixmap);
                                 with_ui_models(|pages, _| {
                                     if key.page_idx < pages.row_count() {
                                         pages.set_row_data(
@@ -437,7 +443,7 @@ impl ReaderManager {
                         if !st.tabs.iter().any(|t| t.id == key.doc_id) {
                             return;
                         }
-                        st.thumb_cache.insert(key, Arc::clone(&pixmap));
+                        st.thumb_cache.insert(key, pixmap.clone());
                         let is_active = st.active_displayed_doc_id == key.doc_id
                             && st.active_tab().is_some_and(|t| {
                                 t.id == key.doc_id
@@ -445,8 +451,8 @@ impl ReaderManager {
                                     && t.eye_care_mode == key.eye_care_mode
                             });
                         if is_active && key.page_idx < st.active_thumb_images.len() {
-                            st.active_thumb_images[key.page_idx] = Some(Arc::clone(&pixmap));
-                            let img = pixmap_to_slint_image(&pixmap);
+                            st.active_thumb_images[key.page_idx] = Some(pixmap.clone());
+                            let img = Image::from_rgba8_premultiplied(pixmap);
                             with_ui_models(|_, thumbs| {
                                 if key.page_idx < thumbs.row_count() {
                                     thumbs.set_row_data(
@@ -565,7 +571,7 @@ impl ReaderManager {
                     ui.set_app_mode(1);
                     sync_all_reader_ui(&ui, &mut st, &self.models, activated_existing_scroll);
                     if activated_existing_scroll.is_some() {
-                        schedule_renders_locked(&ui, &mut st, &self.models, &self.pool, true);
+                        schedule_renders_locked(&ui, &mut st, &self.models, &self.pool, RenderUpdate::WithThumbnails);
                     }
                 }
             }
@@ -684,7 +690,7 @@ impl ReaderManager {
                             "tab_id={} loaded pages={} stamps={} toc={}",
                             tab_id,
                             tab.doc.as_ref().map(|d| d.page_count()).unwrap_or(0),
-                            tab.doc.as_ref().map(|d| d.stamps.len()).unwrap_or(0),
+                            tab.doc.as_ref().map(|d| d.info.stamps.len()).unwrap_or(0),
                             tab.doc.as_ref().map(|d| d.info.toc_entries.len()).unwrap_or(0)
                         );
                     }
@@ -720,7 +726,7 @@ impl ReaderManager {
                     };
                     sync_all_reader_ui(&ui, &mut st, &models, scroll_to);
                     if st.active_tab_id == tab_id {
-                        schedule_renders_locked(&ui, &mut st, &models, &pool_bg, true);
+                        schedule_renders_locked(&ui, &mut st, &models, &pool_bg, RenderUpdate::WithThumbnails);
                     }
                 });
             });
@@ -739,7 +745,7 @@ impl ReaderManager {
         st.last_retain_window = None;
         let scroll_y = st.active_tab().map(|t| t.scroll_y).unwrap_or(0.0);
         sync_all_reader_ui(&ui, &mut st, &self.models, Some(scroll_y));
-        schedule_renders_locked(&ui, &mut st, &self.models, &self.pool, true);
+        schedule_renders_locked(&ui, &mut st, &self.models, &self.pool, RenderUpdate::WithThumbnails);
     }
 
     pub fn close_tab(self: &Rc<Self>, tab_id: i32) {
@@ -769,7 +775,7 @@ impl ReaderManager {
         if st.tabs.is_empty() {
             ui.set_app_mode(0);
         } else {
-            schedule_renders_locked(&ui, &mut st, &self.models, &self.pool, true);
+            schedule_renders_locked(&ui, &mut st, &self.models, &self.pool, RenderUpdate::WithThumbnails);
         }
     }
 
@@ -870,7 +876,7 @@ impl ReaderManager {
                 rebuild_active_pages_model(&ui, &mut st, &self.models);
                 self.schedule_zoom_debounce();
             } else {
-                schedule_renders_locked(&ui, &mut st, &self.models, &self.pool, false);
+                schedule_renders_locked(&ui, &mut st, &self.models, &self.pool, RenderUpdate::Pages);
             }
         }
     }
@@ -903,7 +909,7 @@ impl ReaderManager {
         ui.set_reader_scroll_target_x(target_x);
         ui.set_reader_scroll_target_y(target_y);
         ui.set_reader_scroll_request_seq(seq);
-        schedule_renders_locked(&ui, &mut st, &self.models, &self.pool, false);
+        schedule_renders_locked(&ui, &mut st, &self.models, &self.pool, RenderUpdate::Pages);
     }
 
     pub fn set_zoom(self: &Rc<Self>, zoom: f32, fit_mode: i32) {
@@ -981,17 +987,7 @@ impl ReaderManager {
             ui.set_reader_zoom_percent((tab.zoom * 100.0).round() as i32);
             (ny, nx)
         };
-        st.active_displayed_images.fill(None);
-        st.active_thumb_images.fill(None);
-        st.last_retain_window = None;
-        let (pages_synced, thumbs_synced) =
-            schedule_renders_locked(&ui, &mut st, &self.models, &self.pool, true);
-        if !pages_synced {
-            rebuild_active_pages_model(&ui, &mut st, &self.models);
-        }
-        if !thumbs_synced {
-            rebuild_active_thumbs_model(&st, &self.models);
-        }
+        schedule_renders_locked(&ui, &mut st, &self.models, &self.pool, RenderUpdate::Rebuild);
         st.scroll_request_seq = st.scroll_request_seq.wrapping_add(1);
         ui.set_reader_scroll_target_x(target_x);
         ui.set_reader_scroll_target_y(target_y);
@@ -1015,17 +1011,7 @@ impl ReaderManager {
             tab.gen_token.fetch_add(1, Ordering::Relaxed);
             ui.set_reader_eye_care_mode(m as i32);
         }
-        st.active_displayed_images.fill(None);
-        st.active_thumb_images.fill(None);
-        st.last_retain_window = None;
-        let (pages_synced, thumbs_synced) =
-            schedule_renders_locked(&ui, &mut st, &self.models, &self.pool, true);
-        if !pages_synced {
-            rebuild_active_pages_model(&ui, &mut st, &self.models);
-        }
-        if !thumbs_synced {
-            rebuild_active_thumbs_model(&st, &self.models);
-        }
+        schedule_renders_locked(&ui, &mut st, &self.models, &self.pool, RenderUpdate::Rebuild);
     }
 
     pub fn set_sidebar_open(self: &Rc<Self>, open: bool) {
@@ -1034,7 +1020,7 @@ impl ReaderManager {
         if let Some(ui) = self.ui_weak.upgrade() {
             ui.set_reader_sidebar_open(open);
             if open {
-                schedule_renders_locked(&ui, &mut st, &self.models, &self.pool, true);
+                schedule_renders_locked(&ui, &mut st, &self.models, &self.pool, RenderUpdate::WithThumbnails);
             }
         }
     }
@@ -1048,7 +1034,7 @@ impl ReaderManager {
         if let Some(ui) = self.ui_weak.upgrade() {
             ui.set_reader_sidebar_tab(clamped);
             if clamped == 0 {
-                schedule_renders_locked(&ui, &mut st, &self.models, &self.pool, true);
+                schedule_renders_locked(&ui, &mut st, &self.models, &self.pool, RenderUpdate::WithThumbnails);
             }
         }
     }
@@ -1190,7 +1176,7 @@ impl ReaderManager {
                         pages: Rc::clone(pages),
                         thumbs: Rc::clone(thumbs),
                     };
-                    schedule_renders_locked(&ui, &mut st, &models, &pool, false);
+                    schedule_renders_locked(&ui, &mut st, &models, &pool, RenderUpdate::Pages);
                 });
             }
         });
@@ -1230,15 +1216,6 @@ fn compute_fit_zoom(tab: &ReaderTab, viewport_w: f32, viewport_h: f32, fit_mode:
         avail_w / base_px_w.max(1.0)
     };
     z.clamp(MIN_ZOOM, MAX_ZOOM)
-}
-
-fn pixmap_to_slint_image(pm: &RenderedPixmap) -> Image {
-    let buf = SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(
-        &pm.premul_rgba8,
-        pm.width,
-        pm.height,
-    );
-    Image::from_rgba8_premultiplied(buf)
 }
 
 fn stamp_to_image(stamp: &SealStamp) -> Image {
@@ -1344,6 +1321,7 @@ fn sync_all_reader_ui(
         ui.set_reader_toc_items(ModelRc::from(Rc::new(VecModel::from(toc))));
 
         let seals: Vec<ReaderSealItem> = doc
+            .info
             .stamps
             .iter()
             .map(|s| {
@@ -1380,282 +1358,6 @@ fn sync_all_reader_ui(
         ui.set_reader_scroll_target_y(y);
         ui.set_reader_scroll_request_seq(st.scroll_request_seq);
     }
-}
-
-fn make_page_slot(st: &ReaderState, tab: &ReaderTab, idx: usize, in_retain: bool) -> ReaderPageSlot {
-    let (dw, dh) = tab.page_display_size(idx);
-    let scale = tab.base_scale() * st.dpi_scale;
-    let key = PageRenderKey::from_params(tab.id, idx, scale, tab.rotation_deg, tab.eye_care_mode);
-    let failed = st.failed_pages.contains(&key);
-    let img_opt = if in_retain && !failed {
-        st.active_displayed_images
-            .get(idx)
-            .and_then(|o| o.as_ref())
-            .map(|pm| pixmap_to_slint_image(pm))
-    } else {
-        None
-    };
-    let has_img = img_opt.is_some();
-    ReaderPageSlot {
-        page_number: (idx + 1) as i32,
-        display_width: dw,
-        display_height: dh,
-        has_image: has_img,
-        page_image: img_opt.unwrap_or_default(),
-        is_rendering: in_retain && !has_img && !failed,
-        render_failed: failed,
-    }
-}
-
-fn rebuild_active_pages_model(ui: &AppWindow, st: &mut ReaderState, models: &ReaderUiModels) {
-    let Some(tab) = st.active_tab().cloned() else {
-        return;
-    };
-    let Some(ref doc) = tab.doc else {
-        return;
-    };
-    let count = doc.page_count();
-    let cur_scale_q = PageRenderKey::quantize_scale(tab.base_scale() * st.dpi_scale);
-    if st.active_displayed_scale_q != cur_scale_q {
-        st.active_displayed_scale_q = cur_scale_q;
-        st.active_displayed_images.fill(None);
-    }
-    let (first_vis, last_vis, _) = tab.visible_page_range(tab.scroll_y, st.viewport_h);
-    let retain_start = first_vis.saturating_sub(RETAIN_SLOT_RADIUS);
-    let retain_end = (last_vis + RETAIN_SLOT_RADIUS).min(count.saturating_sub(1));
-
-    // Drop strong Arc refs outside the retain window so the 128 MiB LRU budget holds.
-    for idx in 0..st.active_displayed_images.len() {
-        if idx < retain_start || idx > retain_end {
-            st.active_displayed_images[idx] = None;
-        }
-    }
-
-    let mut max_w = 0.0f32;
-    let slots: Vec<ReaderPageSlot> = (0..count)
-        .map(|idx| {
-            let in_retain = idx >= retain_start && idx <= retain_end;
-            let slot = make_page_slot(st, &tab, idx, in_retain);
-            max_w = max_w.max(slot.display_width);
-            slot
-        })
-        .collect();
-    ui.set_reader_max_page_width(max_w);
-    models.pages.set_vec(slots);
-}
-
-fn rebuild_active_thumbs_model(st: &ReaderState, models: &ReaderUiModels) {
-    let Some(tab) = st.active_tab() else {
-        return;
-    };
-    let Some(ref doc) = tab.doc else {
-        return;
-    };
-    let items: Vec<ReaderThumbItem> = (0..doc.page_count())
-        .map(|idx| {
-            let img_opt = st
-                .active_thumb_images
-                .get(idx)
-                .and_then(|o| o.as_ref())
-                .map(|pm| pixmap_to_slint_image(pm));
-            ReaderThumbItem {
-                page_number: (idx + 1) as i32,
-                has_image: img_opt.is_some(),
-                thumb_image: img_opt.unwrap_or_default(),
-            }
-        })
-        .collect();
-    models.thumbs.set_vec(items);
-}
-
-struct RenderPlan {
-    doc_id: i32,
-    high_jobs: Vec<RenderJob>,
-    thumb_jobs: Vec<RenderJob>,
-    dirty_page_rows: Vec<usize>,
-    dirty_thumb_rows: Vec<usize>,
-    retain_window: (usize, usize),
-}
-
-fn hydrate_and_plan_renders(st: &mut ReaderState, include_thumbs: bool) -> Option<RenderPlan> {
-    let vh = st.viewport_h;
-    let dpi_scale = st.dpi_scale;
-    let sidebar_open = st.sidebar_open;
-    let tab = st.active_tab()?.clone();
-    let doc = tab.doc.as_ref()?.clone();
-    let count = doc.page_count();
-    if count == 0 {
-        return None;
-    }
-
-    let scale = tab.base_scale() * dpi_scale;
-    let cur_scale_q = PageRenderKey::quantize_scale(scale);
-    if st.active_displayed_doc_id != tab.id
-        || st.active_displayed_images.len() != count
-        || st.active_displayed_scale_q != cur_scale_q
-    {
-        st.active_displayed_doc_id = tab.id;
-        st.active_displayed_scale_q = cur_scale_q;
-        st.active_displayed_images = vec![None; count];
-        st.active_thumb_images = vec![None; count];
-        st.last_retain_window = None;
-    }
-
-    let (first_vis, last_vis, _center) = tab.visible_page_range(tab.scroll_y, vh);
-    let retain_start = first_vis.saturating_sub(RETAIN_SLOT_RADIUS);
-    let retain_end = (last_vis + RETAIN_SLOT_RADIUS).min(count.saturating_sub(1));
-    let new_retain = (tab.id, retain_start, retain_end);
-    let mut dirty_page_rows = Vec::new();
-
-    // Evict strong Arc refs outside the retain window so the LRU budget is respected.
-    for idx in 0..count {
-        if idx < retain_start || idx > retain_end {
-            if st.active_displayed_images[idx].take().is_some() {
-                dirty_page_rows.push(idx);
-            }
-        }
-    }
-
-    if st.last_retain_window != Some(new_retain) {
-        st.last_retain_window = Some(new_retain);
-        for idx in retain_start..=retain_end {
-            if !dirty_page_rows.contains(&idx) {
-                dirty_page_rows.push(idx);
-            }
-        }
-    }
-
-    let start = first_vis.saturating_sub(PREFETCH_RADIUS);
-    let end = (last_vis + PREFETCH_RADIUS).min(count.saturating_sub(1));
-    let generation = tab.gen_token.load(Ordering::Relaxed);
-
-    let mut order: Vec<usize> = (first_vis..=last_vis).collect();
-    for i in start..=end {
-        if !order.contains(&i) {
-            order.push(i);
-        }
-    }
-
-    let mut high_jobs = Vec::new();
-    let mut queued = HashSet::new();
-    for idx in order {
-        let key = PageRenderKey::from_params(tab.id, idx, scale, tab.rotation_deg, tab.eye_care_mode);
-        if st.failed_pages.contains(&key) {
-            continue;
-        }
-        if let Some(pm) = st.page_cache.get(&key) {
-            let needs_swap = match st.active_displayed_images[idx].as_ref() {
-                Some(cur) => !Arc::ptr_eq(cur, &pm),
-                None => true,
-            };
-            if needs_swap {
-                st.active_displayed_images[idx] = Some(pm);
-                if !dirty_page_rows.contains(&idx) {
-                    dirty_page_rows.push(idx);
-                }
-            }
-            continue;
-        }
-        if queued.insert(key) {
-            high_jobs.push(RenderJob::Page {
-                key,
-                doc: Arc::clone(&doc),
-                scale,
-                generation,
-                gen_token: Arc::clone(&tab.gen_token),
-            });
-        }
-    }
-
-    let mut thumb_jobs = Vec::new();
-    let mut dirty_thumb_rows = Vec::new();
-    if include_thumbs && sidebar_open && tab.sidebar_tab == 0 {
-        for idx in 0..count {
-            let key = ThumbRenderKey {
-                doc_id: tab.id,
-                page_idx: idx,
-                rotation_deg: tab.rotation_deg % 360,
-                eye_care_mode: tab.eye_care_mode,
-            };
-            if let Some(pm) = st.thumb_cache.get(&key) {
-                let needs_swap = match st.active_thumb_images[idx].as_ref() {
-                    Some(cur) => !Arc::ptr_eq(cur, &pm),
-                    None => true,
-                };
-                if needs_swap {
-                    st.active_thumb_images[idx] = Some(pm);
-                    dirty_thumb_rows.push(idx);
-                }
-                continue;
-            }
-            thumb_jobs.push(RenderJob::Thumb {
-                key,
-                doc: Arc::clone(&doc),
-                max_width_px: THUMB_MAX_WIDTH_PX,
-                generation,
-                gen_token: Arc::clone(&tab.gen_token),
-            });
-        }
-    }
-
-    Some(RenderPlan {
-        doc_id: tab.id,
-        high_jobs,
-        thumb_jobs,
-        dirty_page_rows,
-        dirty_thumb_rows,
-        retain_window: (retain_start, retain_end),
-    })
-}
-
-fn schedule_renders_locked(
-    _ui: &AppWindow,
-    st: &mut ReaderState,
-    models: &ReaderUiModels,
-    pool: &RenderWorkerPool,
-    include_thumbs: bool,
-) -> (bool, bool) {
-    let Some(plan) = hydrate_and_plan_renders(st, include_thumbs) else {
-        return (false, false);
-    };
-
-    pool.submit_high_batch(plan.high_jobs);
-    if include_thumbs {
-        pool.submit_thumbs_for_doc(plan.doc_id, plan.thumb_jobs);
-    }
-
-    let pages_updated = !plan.dirty_page_rows.is_empty();
-    let thumbs_updated = !plan.dirty_thumb_rows.is_empty();
-
-    if pages_updated {
-        if let Some(tab) = st.active_tab() {
-            let (rs, re) = plan.retain_window;
-            for idx in plan.dirty_page_rows {
-                let in_retain = idx >= rs && idx <= re;
-                models.update_page_row(idx, make_page_slot(st, tab, idx, in_retain));
-            }
-        }
-    }
-
-    if thumbs_updated {
-        for idx in plan.dirty_thumb_rows {
-            let img_opt = st
-                .active_thumb_images
-                .get(idx)
-                .and_then(|o| o.as_ref())
-                .map(|pm| pixmap_to_slint_image(pm));
-            models.update_thumb_row(
-                idx,
-                ReaderThumbItem {
-                    page_number: (idx + 1) as i32,
-                    has_image: img_opt.is_some(),
-                    thumb_image: img_opt.unwrap_or_default(),
-                },
-            );
-        }
-    }
-
-    (pages_updated, thumbs_updated)
 }
 
 /// Return true if `path` has a `.ceb` or `.cebx` extension (ASCII case-insensitive).
@@ -1785,12 +1487,8 @@ mod tests {
         }
     }
 
-    fn dummy_pm() -> Arc<RenderedPixmap> {
-        Arc::new(RenderedPixmap {
-            width: 2,
-            height: 2,
-            premul_rgba8: vec![255u8; 16],
-        })
+    fn dummy_pm() -> RenderedPixmap {
+        RenderedPixmap::clone_from_slice(&[255u8; 16], 2, 2)
     }
 
     #[test]
@@ -1858,7 +1556,7 @@ mod tests {
         assert!(plan_mid.high_jobs.is_empty());
         assert_ne!(st.last_retain_window.unwrap(), win_top);
         assert!(st.active_displayed_images[12].is_some());
-        // Page 0 must be evicted from strong active refs so LRU budget is honored.
+        // Page 0 must be evicted from active slots so LRU budget is honored.
         assert!(st.active_displayed_images[0].is_none());
 
         // Scroll back to top: page 0 re-hydrates from LRU cache.
