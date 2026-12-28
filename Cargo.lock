@@ -591,7 +591,7 @@ dependencies = [
 
 [[package]]
 name = "ceb2pdf-cli"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "anyhow",
  "ceb2pdf-core",
@@ -600,7 +600,7 @@ dependencies = [
 
 [[package]]
 name = "ceb2pdf-core"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "anyhow",
  "des",
@@ -613,7 +613,7 @@ dependencies = [
 
 [[package]]
 name = "ceb2pdf-gui"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "anyhow",
  "arboard",
