@@ -102,6 +102,8 @@ fn long_documents_only_queue_nearby_thumbnails() {
 // Drive the real reader callbacks without creating a native window or stealing focus.
 mod offscreen {
     use super::*;
+    use crate::ReaderToastKind;
+    use ceb2pdf_core::{OutputFormat, docx::DocxOptions};
     use slint::platform::{self, WindowEvent, software_renderer::MinimalSoftwareWindow};
     use std::cell::Cell;
     use std::sync::mpsc;
@@ -194,6 +196,8 @@ mod offscreen {
                     .count()
                     == 10
         });
+        check_copy_toast(&reader, &ui, &clock, &until);
+        check_export_toast(&reader, &ui, &clock, &until);
         for idx in 0..10 {
             reader.goto_page(idx as i32 + 1);
             until(&|| ready(idx) && ready((idx + 1).min(9)));
@@ -235,6 +239,103 @@ mod offscreen {
         check_long_sidebar(&reader, &ui, &until);
         check_real_sidebar(&reader, &ui, &until);
         ui.hide().unwrap();
+    }
+
+    fn check_copy_toast(
+        reader: &ReaderManager,
+        ui: &AppWindow,
+        clock: &Cell<Duration>,
+        until: &dyn Fn(&dyn Fn() -> bool),
+    ) {
+        reader.copy_current_page_with(|text| {
+            assert!(!text.trim().is_empty());
+            Ok(())
+        });
+        assert!(ui.get_reader_toast_visible());
+        assert!(ui.get_reader_toast_text().starts_with("正在提取"));
+        until(&|| ui.get_reader_toast_text().starts_with("已复制第 1 页文本"));
+        assert!(ui.get_reader_toast_visible());
+        assert!(!ui.get_reader_toast_has_output());
+
+        advance(clock, 3200);
+        assert!(
+            !ui.get_reader_toast_visible(),
+            "copy result stayed on screen"
+        );
+
+        // The same text should restart the timer even when no binding changes.
+        let message = ui.get_reader_toast_text();
+        ui.invoke_show_reader_toast(message.clone(), ReaderToastKind::Message);
+        advance(clock, 3000);
+        assert!(ui.get_reader_toast_visible());
+        ui.invoke_show_reader_toast(message, ReaderToastKind::Message);
+        advance(clock, 3000);
+        assert!(
+            ui.get_reader_toast_visible(),
+            "first timeout hid a newer toast"
+        );
+        advance(clock, 200);
+        assert!(!ui.get_reader_toast_visible());
+    }
+
+    fn advance(clock: &Cell<Duration>, ms: u64) {
+        platform::update_timers_and_animations();
+        clock.set(clock.get() + Duration::from_millis(ms));
+        platform::update_timers_and_animations();
+    }
+
+    fn check_export_toast(
+        reader: &ReaderManager,
+        ui: &AppWindow,
+        clock: &Cell<Duration>,
+        until: &dyn Fn(&dyn Fn() -> bool),
+    ) {
+        let export = |dir| {
+            reader.export_active_tab(
+                OutputFormat::Pdf,
+                Some(dir),
+                PdfOptions::default(),
+                DocxOptions::default(),
+            );
+        };
+        // An existing file cannot be the export directory.
+        export(sample_path());
+        assert!(ui.get_reader_toast_visible());
+        assert!(ui.get_reader_toast_text().starts_with("导出失败"));
+        advance(clock, 3200);
+        assert!(!ui.get_reader_toast_visible());
+
+        let dir = std::env::temp_dir().join(format!("ceb2pdf_toast_{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        ui.invoke_show_reader_toast("已复制".into(), ReaderToastKind::Message);
+        advance(clock, 3000);
+        export(dir.clone());
+        assert!(ui.get_reader_toast_text().starts_with("正在导出"));
+        // Hold back the worker's completion event to simulate a long export.
+        advance(clock, 10_000);
+        assert!(ui.get_reader_toast_visible());
+        until(&|| ui.get_reader_toast_has_output());
+        assert_eq!(ui.get_reader_toast_text(), "已导出：03_edu_canteen.pdf");
+        std::fs::remove_file(dir.join("03_edu_canteen.pdf")).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+        advance(clock, 7000);
+        assert!(ui.get_reader_toast_visible());
+        advance(clock, 1000);
+        assert!(!ui.get_reader_toast_visible());
+
+        ui.invoke_show_reader_toast("已复制".into(), ReaderToastKind::Message);
+        assert!(!ui.get_reader_toast_has_output());
+        assert!(ui.get_reader_toast_visible());
+        ui.window().dispatch_event(WindowEvent::KeyPressed {
+            text: platform::Key::Escape.into(),
+        });
+        ui.window().dispatch_event(WindowEvent::KeyReleased {
+            text: platform::Key::Escape.into(),
+        });
+        assert!(
+            !ui.get_reader_toast_visible(),
+            "Escape must still dismiss toasts"
+        );
     }
 
     fn check_real_sidebar(

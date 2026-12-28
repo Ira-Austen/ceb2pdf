@@ -1908,14 +1908,6 @@ fn run_app(
             r.export_active_tab(OutputFormat::Docx, out_dir, pdf_opts, docx_opts);
         });
     }
-    {
-        let r = Rc::clone(&reader);
-        ui.on_reader_toast_open_output(move || r.open_last_toast_output());
-    }
-    {
-        let r = Rc::clone(&reader);
-        ui.on_reader_toast_reveal_output(move || r.reveal_last_toast_output());
-    }
 
     // File Association Registration Callbacks (offloaded so OS tools never freeze the UI thread)
     {

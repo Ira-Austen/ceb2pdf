@@ -1,8 +1,9 @@
 //! Multi-tab CEB / CEBX reader state manager, viewport virtualization, incremental model sync,
 //! LRU image caching, clipboard plain-text copy, and background export delegation.
 
+mod clipboard;
 pub mod document;
-pub mod export;
+mod export;
 pub mod font_resolver;
 mod render_model;
 mod render_plan;
@@ -19,11 +20,10 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
-use ceb2pdf_core::docx::DocxOptions;
+use ceb2pdf_core::DocumentFormat;
 use ceb2pdf_core::pdf::PdfOptions;
 use ceb2pdf_core::stamp::SealStamp;
 use ceb2pdf_core::toc::TocNode;
-use ceb2pdf_core::{DocumentFormat, OutputFormat};
 use slint::{
     ComponentHandle, Image, Model, ModelRc, Rgba8Pixel, SharedPixelBuffer, Timer, TimerMode,
     VecModel,
@@ -231,8 +231,6 @@ pub struct ReaderState {
     pub viewport_h: f32,
     pub dpi_scale: f32,
     pub scroll_request_seq: i32,
-    pub toast_seq: u64,
-    pub last_toast_path: Option<PathBuf>,
     pub page_cache: LruPixmapCache<PageRenderKey>,
     pub thumb_cache: LruPixmapCache<ThumbRenderKey>,
     /// Active page pixmaps strictly bounded to `[retain_start, retain_end]`.
@@ -257,8 +255,6 @@ impl ReaderState {
             viewport_h: 620.0,
             dpi_scale: 1.0,
             scroll_request_seq: 0,
-            toast_seq: 0,
-            last_toast_path: None,
             page_cache: LruPixmapCache::new(HIGH_RES_BUDGET_BYTES),
             thumb_cache: LruPixmapCache::new(THUMB_BUDGET_BYTES),
             active_displayed_images: Vec::new(),
@@ -337,7 +333,6 @@ pub struct ReaderManager {
     models: ReaderUiModels,
     in_flight_exports: Arc<Mutex<HashSet<(PathBuf, u8)>>>,
     zoom_timer: Rc<Timer>,
-    toast_timer: Rc<Timer>,
 }
 
 // `ReaderUiModels` is strictly accessed on the Slint UI thread inside `invoke_from_event_loop`.
@@ -484,7 +479,6 @@ impl ReaderManager {
             models,
             in_flight_exports: Arc::new(Mutex::new(HashSet::new())),
             zoom_timer: Rc::new(Timer::default()),
-            toast_timer: Rc::new(Timer::default()),
         });
         let weak = Rc::downgrade(&reader);
         ui.on_reader_thumbnail_viewport_changed(move |id, top, bottom| {
@@ -553,10 +547,10 @@ impl ReaderManager {
             self.spawn_open_tab(tab_id, path, pwd, open_seq);
         }
 
-        if limit_hit {
-            self.show_toast(
-                &format!("最多同时打开 {} 个阅读标签，请先关闭部分标签", MAX_READER_TABS),
-                None,
+        if limit_hit && let Some(ui) = self.ui_weak.upgrade() {
+            ui.invoke_show_reader_toast(
+                format!("最多同时打开 {MAX_READER_TABS} 个阅读标签，请先关闭部分标签").into(),
+                crate::ReaderToastKind::Message,
             );
         }
     }
@@ -1007,131 +1001,6 @@ impl ReaderManager {
         if let Some(ui) = self.ui_weak.upgrade() {
             ui.set_reader_sidebar_tab(clamped);
             self.refresh_thumbnails(&mut st);
-        }
-    }
-
-    pub fn copy_current_page_text(self: &Rc<Self>) {
-        let (doc, page_idx) = {
-            let st = self.state.lock().unwrap();
-            let Some(tab) = st.active_tab() else {
-                return;
-            };
-            let Some(ref doc) = tab.doc else {
-                return;
-            };
-            (Arc::clone(doc), tab.current_page.saturating_sub(1))
-        };
-
-        self.show_toast(&format!("正在提取第 {} 页文本...", page_idx + 1), None);
-        let weak_ui = self.ui_weak.clone();
-        let state = Arc::clone(&self.state);
-        let toast_seq = {
-            let mut st = state.lock().unwrap();
-            st.toast_seq = st.toast_seq.wrapping_add(1);
-            st.toast_seq
-        };
-
-        thread::spawn(move || {
-            let text = doc.page_plain_text(page_idx);
-            let _ = slint::invoke_from_event_loop(move || {
-                let Some(ui) = weak_ui.upgrade() else {
-                    return;
-                };
-                if let Ok(mut st) = state.lock() {
-                    st.last_toast_path = None;
-                    st.toast_seq = st.toast_seq.max(toast_seq).wrapping_add(1);
-                }
-                if text.trim().is_empty() {
-                    ui.set_reader_toast_text("当前页未检测到可复制的文本层（可能是扫描件或矢量轮廓）".into());
-                } else {
-                    let char_count = text.chars().count();
-                    match arboard::Clipboard::new().and_then(|mut cb| cb.set_text(text)) {
-                        Ok(()) => {
-                            ui.set_reader_toast_text(
-                                format!("已复制第 {} 页文本（{} 字）", page_idx + 1, char_count)
-                                    .into(),
-                            );
-                        }
-                        Err(e) => {
-                            log_warn!("reader", "clipboard write failed: {}", e);
-                            ui.set_reader_toast_text("写入系统剪贴板失败".into());
-                        }
-                    }
-                }
-                ui.set_reader_toast_has_output(false);
-                ui.set_reader_toast_visible(true);
-            });
-        });
-    }
-
-    pub fn export_active_tab(
-        self: &Rc<Self>,
-        format: OutputFormat,
-        custom_output_dir: Option<PathBuf>,
-        pdf_opts_template: PdfOptions,
-        docx_opts: DocxOptions,
-    ) {
-        let (input_path, password) = {
-            let st = self.state.lock().unwrap();
-            let Some(tab) = st.active_tab() else {
-                return;
-            };
-            if tab.status != 1 {
-                return;
-            }
-            (tab.path.clone(), tab.unlocked_password.clone())
-        };
-
-        export::start_export(
-            Arc::clone(&self.state),
-            Arc::clone(&self.in_flight_exports),
-            self.ui_weak.clone(),
-            Rc::clone(&self.toast_timer),
-            input_path,
-            password,
-            format,
-            custom_output_dir,
-            pdf_opts_template,
-            docx_opts,
-        );
-    }
-
-    pub fn open_last_toast_output(&self) {
-        if let Some(p) = self.state.lock().unwrap().last_toast_path.clone() {
-            crate::dialog::open_file(&p);
-        }
-    }
-
-    pub fn reveal_last_toast_output(&self) {
-        if let Some(p) = self.state.lock().unwrap().last_toast_path.clone() {
-            crate::dialog::reveal_in_file_manager(&p);
-        }
-    }
-
-    pub fn show_toast(self: &Rc<Self>, text: &str, output_path: Option<PathBuf>) {
-        let seq = {
-            let mut st = self.state.lock().unwrap();
-            st.last_toast_path = output_path.clone();
-            st.toast_seq = st.toast_seq.wrapping_add(1);
-            st.toast_seq
-        };
-        if let Some(ui) = self.ui_weak.upgrade() {
-            ui.set_reader_toast_text(text.into());
-            ui.set_reader_toast_has_output(output_path.is_some());
-            ui.set_reader_toast_visible(true);
-        }
-        self.toast_timer.stop();
-        if output_path.is_none() {
-            let weak = self.ui_weak.clone();
-            let state = Arc::clone(&self.state);
-            self.toast_timer.start(TimerMode::SingleShot, Duration::from_millis(3200), move || {
-                let still_current = state.lock().map(|st| st.toast_seq == seq).unwrap_or(false);
-                if still_current {
-                    if let Some(ui) = weak.upgrade() {
-                        ui.set_reader_toast_visible(false);
-                    }
-                }
-            });
         }
     }
 

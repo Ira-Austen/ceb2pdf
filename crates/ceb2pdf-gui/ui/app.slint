@@ -7,6 +7,7 @@ import {
     ReaderSealItem,
     ReaderTabItem,
     ReaderThumbItem,
+    ReaderToastKind,
     TocPreviewItem,
 } from "reader/types.slint";
 import {
@@ -40,7 +41,7 @@ import {
     DocTypeGlyph,
 } from "components/icons.slint";
 
-export { Theme, TaskItem, ReaderTabItem, ReaderPageSlot, ReaderThumbItem, ReaderSealItem, TocPreviewItem }
+export { Theme, TaskItem, ReaderTabItem, ReaderPageSlot, ReaderThumbItem, ReaderSealItem, ReaderToastKind, TocPreviewItem }
 
 export struct FileBrowserEntry {
     name: string,
@@ -102,9 +103,26 @@ export component AppWindow inherits Window {
     in property <int> reader-scroll-request-seq: 0;
     in property <float> reader-scroll-target-x: 0;
     in property <float> reader-scroll-target-y: 0;
-    in property <string> reader-toast-text: "";
-    in-out property <bool> reader-toast-visible: false;
-    in property <bool> reader-toast-has-output: false;
+    out property <string> reader-toast-text: "";
+    out property <bool> reader-toast-visible: false;
+    out property <bool> reader-toast-has-output: root.reader-toast-kind == ReaderToastKind.output;
+    private property <ReaderToastKind> reader-toast-kind;
+
+    reader-toast-timer := Timer {
+        running: root.reader-toast-visible && root.reader-toast-kind != ReaderToastKind.progress;
+        interval: root.reader-toast-has-output ? 8s : 3200ms;
+        triggered => { root.reader-toast-visible = false; }
+    }
+
+    public function show-reader-toast(message: string, kind: ReaderToastKind) {
+        root.reader-toast-text = message;
+        root.reader-toast-kind = kind;
+        root.reader-toast-visible = true;
+        // Repeating the same message must also give it a full interval.
+        if (kind != ReaderToastKind.progress) {
+            reader-toast-timer.restart();
+        }
+    }
 
     // File Association & Single Instance Settings
     in property <bool> assoc-supported: false;
