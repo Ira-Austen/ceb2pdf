@@ -733,7 +733,7 @@ fn run_app(
                     if use_custom_titlebar {
                         let id = x11_ev.load(Ordering::Relaxed);
                         if id != 0 {
-                            let sf = win.scale_factor();
+                            let sf = f64::from(win.scale_factor());
                             let key = (
                                 new_size.width,
                                 new_size.height,
@@ -845,7 +845,7 @@ fn run_app(
                     if use_custom_titlebar {
                         let id = x11_ev.load(Ordering::Relaxed);
                         if id != 0 {
-                            let sz = win.inner_size();
+                            let sz = win.size();
                             let maximized = win.is_maximized();
                             let key = (
                                 sz.width,
