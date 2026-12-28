@@ -61,7 +61,7 @@ fontique = { version = "0.12", default-features = false, features = ["system", "
 # Pure-Rust X11 bindings (zero libxcb/libX11 link deps) for Kylin/UOS taskbar icons,
 # WM_CLASS/WM_HINTS, and KWin/GTK dark titlebar hints.
 raw-window-handle = "0.6"
-x11rb = { version = "0.13", default-features = false }
+x11rb = { version = "0.13", default-features = false, features = ["xinput"] }
 
 [build-dependencies]
 slint-build = "1"

@@ -10,11 +10,14 @@ mod icon;
 mod linux_desktop;
 #[cfg(target_os = "linux")]
 mod linux_gtk_dialog;
+#[cfg(target_os = "linux")]
+mod linux_watchers;
 #[cfg(target_os = "macos")]
 mod macos_open_file;
 mod reader;
 mod single_instance;
 mod worker;
+mod xdg_assoc;
 
 use std::collections::HashSet;
 use std::fs;
@@ -185,7 +188,11 @@ enum IpcDispatch {
 }
 
 fn resolve_cli_path(arg: &str) -> Option<PathBuf> {
-    let p = PathBuf::from(arg);
+    let p = if arg.len() >= 7 && arg[..7].eq_ignore_ascii_case("file://") {
+        xdg_assoc::decode_file_uri(arg)?
+    } else {
+        PathBuf::from(arg)
+    };
     if !p.exists() {
         return None;
     }
@@ -207,6 +214,7 @@ fn main() -> Result<()> {
     }
 
     let mut initial_files: Vec<PathBuf> = Vec::new();
+    let mut unresolved_args: Vec<String> = Vec::new();
     let mut force_software = false;
     let mut force_gpu = false;
     let mut force_wayland = false;
@@ -235,6 +243,8 @@ fn main() -> Result<()> {
             cli_verbose = true;
         } else if let Some(p) = resolve_cli_path(arg) {
             initial_files.push(p);
+        } else if !arg.starts_with('-') {
+            unresolved_args.push(arg.clone());
         }
     }
 
@@ -244,6 +254,9 @@ fn main() -> Result<()> {
         Some(logger::Level::from_index(cfg.log_level)),
     );
     logger::install_panic_hook();
+    for bad in &unresolved_args {
+        log_info!("startup", "unresolved CLI path argument: {:?}", bad);
+    }
 
     let ipc_cmd = single_instance::IpcCommand {
         mode_convert: force_convert,
@@ -528,6 +541,11 @@ fn run_app(
     let theme_probe_busy = Arc::new(AtomicBool::new(false));
     let icon_reapply_redraw = Arc::new(AtomicU8::new(0));
     let icon_reapply_focus = Arc::new(AtomicU8::new(0));
+    #[cfg(target_os = "linux")]
+    let x11_input_state = Arc::new(linux_watchers::X11UnfocusedInputState::new());
+    #[cfg(target_os = "linux")]
+    let theme_watcher_slot: Rc<std::cell::RefCell<Option<linux_watchers::ThemeWatcherGuard>>> =
+        Rc::new(std::cell::RefCell::new(None));
     let _ = (&x11_win_id, &theme_probe_busy, &icon_reapply_redraw, &icon_reapply_focus);
 
     // Helper: add files/folders and trigger async inspection
@@ -692,12 +710,13 @@ fn run_app(
         let state_ev = Arc::clone(&state);
         let ui_weak = ui.as_weak();
         #[cfg(target_os = "linux")]
-        let (x11_ev, redraw_cnt, focus_cnt, assets_ev, probe_busy_ev) = (
+        let (x11_ev, redraw_cnt, focus_cnt, assets_ev, probe_busy_ev, input_state_ev) = (
             Arc::clone(&x11_win_id),
             Arc::clone(&icon_reapply_redraw),
             Arc::clone(&icon_reapply_focus),
             Arc::clone(&linux_assets),
             Arc::clone(&theme_probe_busy),
+            Arc::clone(&x11_input_state),
         );
         ui.window().on_winit_window_event(move |win, event| {
             match event {
@@ -766,7 +785,31 @@ fn run_app(
                     }
                 }
                 #[cfg(target_os = "linux")]
+                WindowEvent::CursorMoved { .. } => {
+                    input_state_ev.mark_winit_move();
+                }
+                #[cfg(target_os = "linux")]
+                WindowEvent::MouseWheel { delta, .. } => {
+                    use slint::winit_030::winit::event::MouseScrollDelta;
+                    let nonzero = match delta {
+                        MouseScrollDelta::LineDelta(x, y) => *x != 0.0 || *y != 0.0,
+                        MouseScrollDelta::PixelDelta(p) => p.x != 0.0 || p.y != 0.0,
+                    };
+                    if nonzero {
+                        input_state_ev.mark_winit_wheel();
+                    }
+                }
+                #[cfg(target_os = "linux")]
+                WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
+                    input_state_ev.set_scale_factor(*scale_factor as f32);
+                }
+                #[cfg(target_os = "linux")]
+                WindowEvent::Focused(false) => {
+                    input_state_ev.set_focused(false);
+                }
+                #[cfg(target_os = "linux")]
                 WindowEvent::Focused(true) => {
+                    input_state_ev.set_focused(true);
                     let id = x11_ev.load(Ordering::Relaxed);
                     let (mode, sys_dark) = {
                         let st = state_ev.lock().unwrap();
@@ -1482,13 +1525,20 @@ fn run_app(
         let state_init = Arc::clone(&state);
         let ui_weak_init = ui.as_weak();
         #[cfg(target_os = "linux")]
-        let (x11_init, assets_init) = (Arc::clone(&x11_win_id), Arc::clone(&linux_assets));
+        let (x11_init, assets_init, input_state_init, watcher_slot_init) = (
+            Arc::clone(&x11_win_id),
+            Arc::clone(&linux_assets),
+            Arc::clone(&x11_input_state),
+            Rc::clone(&theme_watcher_slot),
+        );
         let _ = slint::spawn_local(async move {
             let Some(ui) = ui_weak_init.upgrade() else {
                 return;
             };
             if let Ok(win) = ui.window().winit_window().await {
                 ui.set_is_maximized(win.is_maximized());
+                #[cfg(target_os = "linux")]
+                input_state_init.set_scale_factor(win.scale_factor() as f32);
                 #[cfg(target_os = "linux")]
                 let is_dark = match win.theme() {
                     Some(WinitTheme::Dark) => {
@@ -1515,6 +1565,11 @@ fn run_app(
                     log_info!("window", "underlying x11_window_id=0x{:x}", id);
                     if id != 0 {
                         linux_desktop::apply_x11_window_properties(id, &assets_init, true);
+                        linux_watchers::start_x11_unfocused_input_bridge(
+                            id,
+                            Arc::clone(&input_state_init),
+                            ui_weak_init.clone(),
+                        );
                     }
                     id
                 };
@@ -1525,7 +1580,38 @@ fn run_app(
                     st.theme_mode
                 };
                 #[cfg(target_os = "linux")]
-                apply_theme(&ui, mode, is_dark, xid, &assets_init);
+                {
+                    apply_theme(&ui, mode, is_dark, xid, &assets_init);
+                    let st_watch = Arc::clone(&state_init);
+                    let weak_watch = ui_weak_init.clone();
+                    let x11_watch = Arc::clone(&x11_init);
+                    let assets_watch = Arc::clone(&assets_init);
+                    let guard = linux_watchers::start_theme_watcher(is_dark, move |detected_dark| {
+                        let st_cb = Arc::clone(&st_watch);
+                        let weak_cb = weak_watch.clone();
+                        let x11_cb = Arc::clone(&x11_watch);
+                        let assets_cb = Arc::clone(&assets_watch);
+                        let _ = slint::invoke_from_event_loop(move || {
+                            let mode_now = {
+                                let mut st = st_cb.lock().unwrap();
+                                st.system_dark = detected_dark;
+                                st.theme_mode
+                            };
+                            if mode_now == 0
+                                && let Some(u) = weak_cb.upgrade()
+                            {
+                                apply_theme(
+                                    &u,
+                                    0,
+                                    detected_dark,
+                                    x11_cb.load(Ordering::Relaxed),
+                                    &assets_cb,
+                                );
+                            }
+                        });
+                    });
+                    *watcher_slot_init.borrow_mut() = Some(guard);
+                }
                 #[cfg(not(target_os = "linux"))]
                 apply_theme(&ui, mode, is_dark);
             }
