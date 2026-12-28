@@ -420,42 +420,55 @@ export component DocTypeGlyph inherits Rectangle {
 
 export component IconWinMinimize inherits Path {
     in property <color> color: #6E6E73;
-    width: 13px;
-    height: 13px;
-    viewbox-width: 24;
-    viewbox-height: 24;
+    width: 12px;
+    height: 12px;
+    viewbox-width: 12;
+    viewbox-height: 12;
     stroke: color;
-    stroke-width: 1.55px;
+    stroke-width: 1.15px;
     stroke-line-cap: round;
     fill: transparent;
-    commands: "M 4.5 12 H 19.5";
+    commands: "M 2 6 H 10";
 }
 
 export component IconWinMaximize inherits Path {
     in property <color> color: #6E6E73;
-    width: 13px;
-    height: 13px;
-    viewbox-width: 24;
-    viewbox-height: 24;
+    width: 12px;
+    height: 12px;
+    viewbox-width: 12;
+    viewbox-height: 12;
     stroke: color;
-    stroke-width: 1.5px;
+    stroke-width: 1.15px;
     stroke-line-join: round;
     fill: transparent;
-    commands: "M 5 5 H 19 V 19 H 5 Z";
+    commands: "M 2.5 3.7 C 2.5 3.0 3.0 2.5 3.7 2.5 H 8.3 C 9.0 2.5 9.5 3.0 9.5 3.7 V 8.3 C 9.5 9.0 9.0 9.5 8.3 9.5 H 3.7 C 3.0 9.5 2.5 9.0 2.5 8.3 Z";
 }
 
 export component IconWinRestore inherits Path {
     in property <color> color: #6E6E73;
-    width: 13px;
-    height: 13px;
-    viewbox-width: 24;
-    viewbox-height: 24;
+    width: 12px;
+    height: 12px;
+    viewbox-width: 12;
+    viewbox-height: 12;
     stroke: color;
-    stroke-width: 1.45px;
+    stroke-width: 1.15px;
     stroke-line-join: round;
     stroke-line-cap: round;
     fill: transparent;
-    commands: "M 8.5 5 H 19 V 15.5 H 15.5 M 5 8.5 H 15.5 V 19 H 5 Z";
+    commands: "M 4.2 2.5 H 8.3 C 9.0 2.5 9.5 3.0 9.5 3.7 V 7.8 M 2.5 5.2 C 2.5 4.5 3.0 4.0 3.7 4.0 H 6.8 C 7.5 4.0 8.0 4.5 8.0 5.2 V 8.3 C 8.0 9.0 7.5 9.5 6.8 9.5 H 3.7 C 3.0 9.5 2.5 9.0 2.5 8.3 Z";
+}
+
+export component IconWinClose inherits Path {
+    in property <color> color: #6E6E73;
+    width: 12px;
+    height: 12px;
+    viewbox-width: 12;
+    viewbox-height: 12;
+    stroke: color;
+    stroke-width: 1.2px;
+    stroke-line-cap: round;
+    fill: transparent;
+    commands: "M 2.6 2.6 L 9.4 9.4 M 9.4 2.6 L 2.6 9.4";
 }
 
 export component IconSidebar inherits Path {

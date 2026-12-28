@@ -761,12 +761,12 @@ export component ReaderView inherits Rectangle {
                         VerticalLayout {
                             alignment: center;
                             SoftButton {
-                                label: "转 PDF";
+                                label: "转 Word";
                                 soft-accent: true;
                                 height: 30px;
-                                min-width: 70px;
+                                min-width: 76px;
                                 enabled: root.doc-status == 1;
-                                clicked => { root.export-pdf(); }
+                                clicked => { root.export-docx(); }
                                 VerticalLayout {
                                     alignment: center;
                                     IconExport { width: 15px; height: 15px; color: Theme.accent-soft-text; }
@@ -777,12 +777,12 @@ export component ReaderView inherits Rectangle {
                         VerticalLayout {
                             alignment: center;
                             SoftButton {
-                                label: "转 Word";
+                                label: "转 PDF";
                                 primary: true;
                                 height: 30px;
-                                min-width: 76px;
+                                min-width: 74px;
                                 enabled: root.doc-status == 1;
-                                clicked => { root.export-docx(); }
+                                clicked => { root.export-pdf(); }
                                 VerticalLayout {
                                     alignment: center;
                                     IconExport { width: 15px; height: 15px; color: #FFFFFF; }

@@ -546,6 +546,9 @@ fn run_app(
     #[cfg(target_os = "linux")]
     let theme_watcher_slot: Rc<std::cell::RefCell<Option<linux_watchers::ThemeWatcherGuard>>> =
         Rc::new(std::cell::RefCell::new(None));
+    #[cfg(target_os = "linux")]
+    let last_corner_key: Arc<Mutex<(u32, u32, u16, bool)>> =
+        Arc::new(Mutex::new((0, 0, 0, false)));
     let _ = (&x11_win_id, &theme_probe_busy, &icon_reapply_redraw, &icon_reapply_focus);
 
     // Helper: add files/folders and trigger async inspection
@@ -710,20 +713,57 @@ fn run_app(
         let state_ev = Arc::clone(&state);
         let ui_weak = ui.as_weak();
         #[cfg(target_os = "linux")]
-        let (x11_ev, redraw_cnt, focus_cnt, assets_ev, probe_busy_ev, input_state_ev) = (
+        let (x11_ev, redraw_cnt, focus_cnt, assets_ev, probe_busy_ev, input_state_ev, corner_key_ev) = (
             Arc::clone(&x11_win_id),
             Arc::clone(&icon_reapply_redraw),
             Arc::clone(&icon_reapply_focus),
             Arc::clone(&linux_assets),
             Arc::clone(&theme_probe_busy),
             Arc::clone(&x11_input_state),
+            Arc::clone(&last_corner_key),
         );
         ui.window().on_winit_window_event(move |win, event| {
             match event {
-                WindowEvent::Resized(_) => {
+                WindowEvent::Resized(new_size) => {
+                    let maximized = win.is_maximized();
                     if let Some(ui) = ui_weak.upgrade() {
-                        ui.set_is_maximized(win.is_maximized());
+                        ui.set_is_maximized(maximized);
                     }
+                    #[cfg(target_os = "linux")]
+                    if use_custom_titlebar {
+                        let id = x11_ev.load(Ordering::Relaxed);
+                        if id != 0 {
+                            let sf = win.scale_factor();
+                            let key = (
+                                new_size.width,
+                                new_size.height,
+                                (sf * 100.0).round() as u16,
+                                maximized,
+                            );
+                            let changed = corner_key_ev
+                                .lock()
+                                .map(|mut k| {
+                                    if *k != key {
+                                        *k = key;
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                })
+                                .unwrap_or(false);
+                            if changed {
+                                linux_desktop::apply_x11_window_corners(
+                                    id,
+                                    new_size.width,
+                                    new_size.height,
+                                    sf,
+                                    maximized,
+                                );
+                            }
+                        }
+                    }
+                    #[cfg(not(target_os = "linux"))]
+                    let _ = new_size;
                 }
                 WindowEvent::HoveredFile(path) => {
                     log_debug!("dnd", "HoveredFile: {}", path.display());
@@ -802,6 +842,39 @@ fn run_app(
                 #[cfg(target_os = "linux")]
                 WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
                     input_state_ev.set_scale_factor(*scale_factor as f32);
+                    if use_custom_titlebar {
+                        let id = x11_ev.load(Ordering::Relaxed);
+                        if id != 0 {
+                            let sz = win.inner_size();
+                            let maximized = win.is_maximized();
+                            let key = (
+                                sz.width,
+                                sz.height,
+                                (*scale_factor * 100.0).round() as u16,
+                                maximized,
+                            );
+                            let changed = corner_key_ev
+                                .lock()
+                                .map(|mut k| {
+                                    if *k != key {
+                                        *k = key;
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                })
+                                .unwrap_or(false);
+                            if changed {
+                                linux_desktop::apply_x11_window_corners(
+                                    id,
+                                    sz.width,
+                                    sz.height,
+                                    *scale_factor,
+                                    maximized,
+                                );
+                            }
+                        }
+                    }
                 }
                 #[cfg(target_os = "linux")]
                 WindowEvent::Focused(false) => {
@@ -1525,11 +1598,12 @@ fn run_app(
         let state_init = Arc::clone(&state);
         let ui_weak_init = ui.as_weak();
         #[cfg(target_os = "linux")]
-        let (x11_init, assets_init, input_state_init, watcher_slot_init) = (
+        let (x11_init, assets_init, input_state_init, watcher_slot_init, corner_key_init) = (
             Arc::clone(&x11_win_id),
             Arc::clone(&linux_assets),
             Arc::clone(&x11_input_state),
             Rc::clone(&theme_watcher_slot),
+            Arc::clone(&last_corner_key),
         );
         let _ = slint::spawn_local(async move {
             let Some(ui) = ui_weak_init.upgrade() else {
@@ -1565,6 +1639,26 @@ fn run_app(
                     log_info!("window", "underlying x11_window_id=0x{:x}", id);
                     if id != 0 {
                         linux_desktop::apply_x11_window_properties(id, &assets_init, true);
+                        if use_custom_titlebar {
+                            let sz = win.inner_size();
+                            let sf = win.scale_factor();
+                            let maximized = win.is_maximized();
+                            if let Ok(mut k) = corner_key_init.lock() {
+                                *k = (
+                                    sz.width,
+                                    sz.height,
+                                    (sf * 100.0).round() as u16,
+                                    maximized,
+                                );
+                            }
+                            linux_desktop::apply_x11_window_corners(
+                                id,
+                                sz.width,
+                                sz.height,
+                                sf,
+                                maximized,
+                            );
+                        }
                         linux_watchers::start_x11_unfocused_input_bridge(
                             id,
                             Arc::clone(&input_state_init),

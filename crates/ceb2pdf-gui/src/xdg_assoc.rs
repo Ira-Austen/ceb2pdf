@@ -600,6 +600,52 @@ pub fn fp1616_to_logical(raw: i32, scale_factor: f32) -> f32 {
     (raw as f32 / 65536.0) / scale_factor.max(0.5)
 }
 
+/// Build `YX_BANDED` scanline rectangles `(x, y, width, height)` for an X11 `SHAPE` rounded window mask.
+#[cfg(any(target_os = "linux", test))]
+pub fn build_rounded_window_rects(
+    width: u16,
+    height: u16,
+    radius: u16,
+) -> Vec<(i16, i16, u16, u16)> {
+    if width == 0 || height == 0 {
+        return Vec::new();
+    }
+    let r = radius.min(width / 2).min(height / 2);
+    if r == 0 {
+        return vec![(0, 0, width, height)];
+    }
+
+    let r_f = r as f64;
+    let r_sq = r_f * r_f;
+    let inset_for_row = |top_y: u16| -> u16 {
+        let dy = r_f - (top_y as f64 + 0.5);
+        let chord = (r_sq - dy * dy).max(0.0).sqrt();
+        (r_f - chord).floor().clamp(0.0, r_f) as u16
+    };
+
+    let mut rects = Vec::with_capacity((r as usize) * 2 + 1);
+    for y in 0..r {
+        let inset = inset_for_row(y);
+        let w = width.saturating_sub(inset.saturating_mul(2));
+        if w > 0 {
+            rects.push((inset as i16, y as i16, w, 1));
+        }
+    }
+    if height > r.saturating_mul(2) {
+        rects.push((0, r as i16, width, height - r * 2));
+    }
+    for row in 0..r {
+        let top_y = r - 1 - row;
+        let y = height - r + row;
+        let inset = inset_for_row(top_y);
+        let w = width.saturating_sub(inset.saturating_mul(2));
+        if w > 0 {
+            rects.push((inset as i16, y as i16, w, 1));
+        }
+    }
+    rects
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -750,5 +796,45 @@ foo=bar
 
         assert!((fp1616_to_logical(65536 * 200, 2.0) - 100.0).abs() < 0.01);
         assert!((fp1616_to_logical(65536 * 100, 0.0) - 200.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn rounded_window_rects_zero_radius_and_symmetric_banded() {
+        assert_eq!(build_rounded_window_rects(0, 100, 10), Vec::new());
+        assert_eq!(
+            build_rounded_window_rects(800, 600, 0),
+            vec![(0, 0, 800, 600)]
+        );
+
+        let (w, h, r) = (1040u16, 712u16, 10u16);
+        let rects = build_rounded_window_rects(w, h, r);
+        assert_eq!(rects.len(), (r as usize) * 2 + 1);
+
+        // Strictly YX_BANDED sorted and within bounds.
+        let mut prev_end_y: i32 = -1;
+        for &(x, y, rw, rh) in &rects {
+            assert!(x >= 0 && y >= 0 && rw > 0 && rh > 0);
+            assert!(x as u32 + rw as u32 <= w as u32);
+            assert!(y as u32 + rh as u32 <= h as u32);
+            assert!(y as i32 >= prev_end_y);
+            prev_end_y = y as i32 + rh as i32;
+        }
+
+        // Middle band spans full width.
+        let mid = rects[r as usize];
+        assert_eq!(mid, (0, r as i16, w, h - r * 2));
+
+        // Top insets decrease monotonically and match bottom insets symmetrically.
+        let top = &rects[..r as usize];
+        let bot = &rects[r as usize + 1..];
+        for i in 0..r as usize {
+            assert_eq!(top[i].0, bot[r as usize - 1 - i].0);
+            assert_eq!(top[i].2, bot[r as usize - 1 - i].2);
+            if i > 0 {
+                assert!(top[i].0 <= top[i - 1].0);
+                assert!(bot[i].0 >= bot[i - 1].0);
+            }
+        }
+        assert!(top[0].0 > 0);
     }
 }

@@ -20,8 +20,9 @@ use std::sync::OnceLock;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use slint::winit_030::winit::window::Window as WinitWindow;
 use x11rb::connection::Connection;
+use x11rb::protocol::shape;
 use x11rb::protocol::xproto::{
-    Atom, AtomEnum, CLIENT_MESSAGE_EVENT, ClientMessageData, ClientMessageEvent,
+    self, Atom, AtomEnum, CLIENT_MESSAGE_EVENT, ClientMessageData, ClientMessageEvent,
     ConnectionExt as _, EventMask, PropMode,
 };
 use x11rb::wrapper::ConnectionExt as _;
@@ -772,4 +773,92 @@ pub fn apply_x11_titlebar_theme(win_id: u32, mode: i32, is_dark: bool, assets: &
     );
 
     let _ = conn.sync();
+}
+
+/// Apply rounded window corners on X11/XWayland using `SHAPE` bounding rectangles
+/// plus the `_NET_WM_WINDOW_RADIUS` hint for KWin / `ukui-kwin` / `deepin-kwin`.
+/// Keeps the underlying window opaque (`with_transparent(false)`).
+pub fn apply_x11_window_corners(
+    win_id: u32,
+    width: u32,
+    height: u32,
+    scale_factor: f64,
+    is_maximized: bool,
+) {
+    if win_id == 0 || width == 0 || height == 0 {
+        return;
+    }
+    let radius: u16 = if is_maximized {
+        0
+    } else {
+        (10.0 * scale_factor.max(0.5)).round().clamp(4.0, 32.0) as u16
+    };
+
+    let (conn, _) = match x11rb::connect(None) {
+        Ok(c) => c,
+        Err(e) => {
+            log_warn!(
+                "linux_desktop",
+                "x11rb::connect failed for apply_x11_window_corners(0x{:x}): {}",
+                win_id,
+                e
+            );
+            return;
+        }
+    };
+
+    if let Some(radius_atom) = intern(&conn, b"_NET_WM_WINDOW_RADIUS") {
+        let _ = conn.change_property32(
+            PropMode::REPLACE,
+            win_id,
+            radius_atom,
+            AtomEnum::CARDINAL,
+            &[radius as u32],
+        );
+    }
+
+    if radius == 0 {
+        let _ = shape::mask(
+            &conn,
+            shape::SO::SET,
+            shape::SK::BOUNDING,
+            win_id,
+            0,
+            0,
+            x11rb::NONE,
+        );
+    } else {
+        let w = width.min(u16::MAX as u32) as u16;
+        let h = height.min(u16::MAX as u32) as u16;
+        let rects: Vec<xproto::Rectangle> = xdg_assoc::build_rounded_window_rects(w, h, radius)
+            .into_iter()
+            .map(|(x, y, width, height)| xproto::Rectangle {
+                x,
+                y,
+                width,
+                height,
+            })
+            .collect();
+        let _ = shape::rectangles(
+            &conn,
+            shape::SO::SET,
+            shape::SK::BOUNDING,
+            xproto::ClipOrdering::YX_BANDED,
+            win_id,
+            0,
+            0,
+            &rects,
+        );
+    }
+
+    let _ = conn.flush();
+    log_debug!(
+        "linux_desktop",
+        "apply_x11_window_corners win_id=0x{:x} {}x{} r={} max={}",
+        win_id,
+        width,
+        height,
+        radius,
+        is_maximized
+    );
 }
