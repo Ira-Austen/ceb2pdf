@@ -79,6 +79,26 @@ fn high_dpi_prefetch_fits_the_page_cache() {
     );
 }
 
+#[test]
+fn long_documents_only_queue_nearby_thumbnails() {
+    let doc = super::tests::load_synthetic_doc(500);
+    let mut tab = ReaderTab::new(1, doc.source_path.clone());
+    tab.doc = Some(doc);
+    tab.status = 1;
+    let mut st = ReaderState::new(true);
+    st.active_tab_id = tab.id;
+    st.tabs.push(tab);
+    let plan = hydrate_and_plan_renders(&mut st, true).unwrap();
+    assert!(
+        (1..=12).contains(&plan.thumb_jobs.len()),
+        "queued {} thumbnails on open",
+        plan.thumb_jobs.len()
+    );
+    assert!(
+        matches!(plan.thumb_jobs.first(), Some(RenderJob::Thumb { key, .. }) if key.page_idx == 0)
+    );
+}
+
 // Drive the real reader callbacks without creating a native window or stealing focus.
 mod offscreen {
     use super::*;
@@ -181,6 +201,10 @@ mod offscreen {
             assert_eq!((frame.width(), frame.height()), (2560, 1760));
             assert!(ready(idx));
             let st = reader.state.lock().unwrap();
+            assert_eq!(
+                ui.get_reader_canvas_height(),
+                st.active_tab().unwrap().total_content_height()
+            );
             assert!(st.page_cache.used_bytes() <= HIGH_RES_BUDGET_BYTES);
             let (_, first, last) = st.last_retain_window.unwrap();
             for (page, row) in ui.get_reader_pages().iter().enumerate() {
@@ -208,6 +232,126 @@ mod offscreen {
         assert_eq!(st.page_cache.used_bytes(), 0);
         assert_eq!(st.thumb_cache.used_bytes(), 0);
         drop(st);
+        check_long_sidebar(&reader, &ui, &until);
+        check_real_sidebar(&reader, &ui, &until);
         ui.hide().unwrap();
+    }
+
+    fn check_real_sidebar(
+        reader: &Rc<ReaderManager>,
+        ui: &AppWindow,
+        until: &dyn Fn(&dyn Fn() -> bool),
+    ) {
+        let ready = |p| {
+            ui.get_reader_pages()
+                .row_data(p)
+                .is_some_and(|row| row.has_image)
+        };
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/06_stat_forms.ceb");
+        reader.open_paths(vec![path], None);
+        until(&|| ready(0));
+        drop(ui.window().take_snapshot().unwrap());
+        assert_eq!(ui.get_reader_page_count(), 49);
+        reader.goto_page(25);
+        let thumb = |p| {
+            ui.get_reader_thumbs()
+                .iter()
+                .any(|row| row.page_number == p && row.has_image)
+        };
+        until(&|| ready(24) && thumb(23) && thumb(24) && thumb(25));
+        let frame = ui.window().take_snapshot().unwrap();
+        assert_eq!((frame.width(), frame.height()), (2560, 1760));
+        drop(frame);
+        assert_eq!(ui.get_reader_current_page(), 25);
+        assert!(ui.get_reader_thumbs().row_count() < 49);
+
+        // Return to the current document before the next open completion reaches Slint.
+        let active = ui.get_reader_active_tab_id();
+        reader.open_paths(vec![sample_path()], None);
+        let background = ui.get_reader_active_tab_id();
+        assert_ne!(active, background);
+        assert_eq!(ui.get_reader_thumbs().row_count(), 0);
+        reader.switch_tab(active);
+        until(&|| {
+            reader.state.lock().unwrap().tabs.iter().any(|tab| {
+                tab.id == background && tab.doc.as_ref().is_some_and(|doc| doc.page_count() == 10)
+            })
+        });
+        assert_eq!(ui.get_reader_active_tab_id(), active);
+        assert_eq!(ui.get_reader_page_count(), 49);
+        assert_eq!(ui.get_reader_current_page(), 25);
+        assert!(ready(24) && thumb(25));
+        drop(ui.window().take_snapshot().unwrap());
+        until(&|| ready(24) && thumb(25));
+        assert_eq!(ui.get_reader_current_page(), 25);
+        reader.close_tab(background);
+
+        // A full UI sync at a new DPI must preserve the sidebar's independent position.
+        {
+            let mut state = reader.state.lock().unwrap();
+            state.dpi_scale = 1.0;
+            sync_all_reader_ui(ui, &mut state, &reader.models, None);
+        }
+        assert!(thumb(23) && thumb(24) && thumb(25));
+        reader.close_tab(ui.get_reader_active_tab_id());
+    }
+
+    fn check_long_sidebar(
+        reader: &Rc<ReaderManager>,
+        ui: &AppWindow,
+        until: &dyn Fn(&dyn Fn() -> bool),
+    ) {
+        let doc = super::super::tests::load_synthetic_doc(100);
+        let mut tab = ReaderTab::new(2, doc.source_path.clone());
+        tab.doc = Some(doc);
+        tab.status = 1;
+        {
+            let mut state = reader.state.lock().unwrap();
+            assert_eq!(state.next_tab_id, tab.id);
+            state.next_tab_id += 1;
+            state.tabs.push(tab);
+        }
+        ui.set_app_mode(1);
+        reader.switch_tab(2);
+        let ready = |page| {
+            ui.get_reader_thumbs()
+                .iter()
+                .any(|row| row.page_number == page && row.has_image)
+        };
+        drop(ui.window().take_snapshot().unwrap());
+        until(&|| ready(1));
+        assert!(ui.get_reader_thumbs().row_count() <= 12);
+
+        // Moving the sidebar alone must not move the document or accept stale events.
+        ui.invoke_reader_thumbnail_viewport_changed(2, 47.1, 50.4);
+        ui.invoke_reader_thumbnail_viewport_changed(1, 0.0, 3.0);
+        until(&|| ready(48) && ready(51));
+        assert_eq!(ui.get_reader_current_page(), 1);
+        assert!(!ready(1));
+        assert_eq!(ui.get_reader_thumbs().row_count(), 12);
+
+        // The actual Flickable should follow a jump, even after the old window was evicted.
+        reader.goto_page(100);
+        drop(ui.window().take_snapshot().unwrap());
+        until(&|| ready(100));
+        assert!(!ready(48));
+        let state = reader.state.lock().unwrap();
+        assert_eq!(state.thumb_window.retained.end, 100);
+        assert!(state.thumb_window.images.len() <= 12);
+        drop(state);
+        reader.set_sidebar_tab(1);
+        assert_eq!(ui.get_reader_thumbs().row_count(), 0);
+        reader.set_sidebar_tab(0);
+        until(&|| ready(100));
+        reader.set_sidebar_open(false);
+        assert_eq!(ui.get_reader_thumbs().row_count(), 0);
+        reader.set_sidebar_open(true);
+        until(&|| ready(100));
+        reader.goto_page(1);
+        drop(ui.window().take_snapshot().unwrap());
+        until(&|| ready(1));
+        assert!(!ready(100));
+        reader.close_tab(2);
+        assert_eq!(ui.get_reader_thumbs().row_count(), 0);
     }
 }

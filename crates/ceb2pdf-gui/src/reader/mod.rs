@@ -9,6 +9,7 @@ mod render_plan;
 pub mod render_worker;
 #[cfg(test)]
 mod render_tests;
+mod thumbnails;
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -31,9 +32,7 @@ use slint::{
 use crate::{AppWindow, ReaderPageSlot, ReaderSealItem, ReaderTabItem, ReaderThumbItem, TocPreviewItem};
 
 use self::document::{LoadedDocument, OpenOutcome, RenderedPixmap, open_document};
-use self::render_model::{
-    RenderUpdate, rebuild_active_pages_model, rebuild_active_thumbs_model, schedule_renders_locked,
-};
+use self::render_model::{RenderUpdate, rebuild_active_pages_model, schedule_renders_locked};
 use self::render_plan::PageWindow;
 #[cfg(test)]
 use self::render_plan::hydrate_and_plan_renders;
@@ -167,14 +166,8 @@ impl ReaderTab {
         if count == 0 {
             return 0.0;
         }
-        let mut h = CANVAS_PAD_Y_PX * 2.0;
-        for i in 0..count {
-            h += self.page_display_size(i).1;
-            if i + 1 < count {
-                h += PAGE_GAP_PX;
-            }
-        }
-        h
+        // The bottom padding includes one final page gap.
+        self.page_y_offset(count) + CANVAS_PAD_Y_PX
     }
 
     fn visible_page_range(&self, viewport_y: f32, viewport_h: f32) -> (usize, usize, usize) {
@@ -189,7 +182,6 @@ impl ReaderTab {
         let vh = viewport_h.max(200.0);
         let view_bot = view_top + vh;
         let view_mid = view_top + vh * 0.45;
-        let max_scroll = (self.total_content_height() - vh).max(0.0);
 
         let mut first_vis = total.saturating_sub(1);
         let mut last_vis = 0usize;
@@ -222,6 +214,7 @@ impl ReaderTab {
             last_vis = center_page;
         }
         // When clamped at the very bottom of the document, prefer the last page if visible.
+        let max_scroll = (y + CANVAS_PAD_Y_PX - vh).max(0.0);
         if max_scroll > 0.0 && view_top >= max_scroll - 2.0 {
             center_page = total.saturating_sub(1);
         }
@@ -244,8 +237,7 @@ pub struct ReaderState {
     pub thumb_cache: LruPixmapCache<ThumbRenderKey>,
     /// Active page pixmaps strictly bounded to `[retain_start, retain_end]`.
     active_displayed_images: Vec<Option<RenderedPixmap>>,
-    /// Active thumbnail pixmaps (cleared on tab switch/mode change).
-    active_thumb_images: Vec<Option<RenderedPixmap>>,
+    thumb_window: thumbnails::ThumbnailWindow,
     active_displayed_doc_id: i32,
     active_displayed_scale_q: u32,
     /// Last retain window pushed to Slint: `(doc_id, retain_start, retain_end)`.
@@ -270,7 +262,7 @@ impl ReaderState {
             page_cache: LruPixmapCache::new(HIGH_RES_BUDGET_BYTES),
             thumb_cache: LruPixmapCache::new(THUMB_BUDGET_BYTES),
             active_displayed_images: Vec::new(),
-            active_thumb_images: Vec::new(),
+            thumb_window: Default::default(),
             active_displayed_doc_id: -1,
             active_displayed_scale_q: 0,
             last_retain_window: None,
@@ -293,7 +285,7 @@ impl ReaderState {
 
     fn clear_active_display(&mut self) {
         self.active_displayed_images.clear();
-        self.active_thumb_images.clear();
+        self.thumb_window = Default::default();
         self.active_displayed_doc_id = -1;
         self.active_displayed_scale_q = 0;
         self.last_retain_window = None;
@@ -334,12 +326,6 @@ impl ReaderUiModels {
     fn update_page_row(&self, idx: usize, slot: ReaderPageSlot) {
         if idx < self.pages.row_count() {
             self.pages.set_row_data(idx, slot);
-        }
-    }
-
-    fn update_thumb_row(&self, idx: usize, item: ReaderThumbItem) {
-        if idx < self.thumbs.row_count() {
-            self.thumbs.set_row_data(idx, item);
         }
     }
 }
@@ -440,32 +426,7 @@ impl ReaderManager {
                         }
                     }
                     RenderEvent::ThumbReady { key, pixmap } => {
-                        if !st.tabs.iter().any(|t| t.id == key.doc_id) {
-                            return;
-                        }
-                        st.thumb_cache.insert(key, pixmap.clone());
-                        let is_active = st.active_displayed_doc_id == key.doc_id
-                            && st.active_tab().is_some_and(|t| {
-                                t.id == key.doc_id
-                                    && t.rotation_deg % 360 == key.rotation_deg
-                                    && t.eye_care_mode == key.eye_care_mode
-                            });
-                        if is_active && key.page_idx < st.active_thumb_images.len() {
-                            st.active_thumb_images[key.page_idx] = Some(pixmap.clone());
-                            let img = Image::from_rgba8_premultiplied(pixmap);
-                            with_ui_models(|_, thumbs| {
-                                if key.page_idx < thumbs.row_count() {
-                                    thumbs.set_row_data(
-                                        key.page_idx,
-                                        ReaderThumbItem {
-                                            page_number: (key.page_idx + 1) as i32,
-                                            has_image: true,
-                                            thumb_image: img,
-                                        },
-                                    );
-                                }
-                            });
-                        }
+                        st.receive_thumbnail(key, pixmap);
                     }
                     RenderEvent::Failed { key, error } => {
                         log_warn!(
@@ -516,7 +477,7 @@ impl ReaderManager {
 
         ui.set_reader_sidebar_open(initial_sidebar_open);
 
-        Rc::new(Self {
+        let reader = Rc::new(Self {
             state,
             pool,
             ui_weak,
@@ -524,7 +485,14 @@ impl ReaderManager {
             in_flight_exports: Arc::new(Mutex::new(HashSet::new())),
             zoom_timer: Rc::new(Timer::default()),
             toast_timer: Rc::new(Timer::default()),
-        })
+        });
+        let weak = Rc::downgrade(&reader);
+        ui.on_reader_thumbnail_viewport_changed(move |id, top, bottom| {
+            if let Some(reader) = weak.upgrade() {
+                reader.thumbnail_viewport_changed(id, top, bottom);
+            }
+        });
+        reader
     }
 
     pub fn open_paths(self: &Rc<Self>, paths: Vec<PathBuf>, initial_password: Option<String>) {
@@ -570,9 +538,13 @@ impl ReaderManager {
                 if let Some(ui) = self.ui_weak.upgrade() {
                     ui.set_app_mode(1);
                     sync_all_reader_ui(&ui, &mut st, &self.models, activated_existing_scroll);
-                    if activated_existing_scroll.is_some() {
-                        schedule_renders_locked(&ui, &mut st, &self.models, &self.pool, RenderUpdate::WithThumbnails);
-                    }
+                    schedule_renders_locked(
+                        &ui,
+                        &mut st,
+                        &self.models,
+                        &self.pool,
+                        RenderUpdate::WithThumbnails,
+                    );
                 }
             }
         }
@@ -714,20 +686,23 @@ impl ReaderManager {
                     }
                 }
 
-                let scroll_to = if st.active_tab_id == tab_id {
-                    Some(0.0)
-                } else {
-                    None
-                };
+                if st.active_tab_id != tab_id {
+                    sync_tabs_model(&ui, &st);
+                    return;
+                }
                 with_ui_models(|pages, thumbs| {
                     let models = ReaderUiModels {
                         pages: Rc::clone(pages),
                         thumbs: Rc::clone(thumbs),
                     };
-                    sync_all_reader_ui(&ui, &mut st, &models, scroll_to);
-                    if st.active_tab_id == tab_id {
-                        schedule_renders_locked(&ui, &mut st, &models, &pool_bg, RenderUpdate::WithThumbnails);
-                    }
+                    sync_all_reader_ui(&ui, &mut st, &models, Some(0.0));
+                    schedule_renders_locked(
+                        &ui,
+                        &mut st,
+                        &models,
+                        &pool_bg,
+                        RenderUpdate::WithThumbnails,
+                    );
                 });
             });
         });
@@ -1019,9 +994,7 @@ impl ReaderManager {
         st.sidebar_open = open;
         if let Some(ui) = self.ui_weak.upgrade() {
             ui.set_reader_sidebar_open(open);
-            if open {
-                schedule_renders_locked(&ui, &mut st, &self.models, &self.pool, RenderUpdate::WithThumbnails);
-            }
+            self.refresh_thumbnails(&mut st);
         }
     }
 
@@ -1033,9 +1006,7 @@ impl ReaderManager {
         }
         if let Some(ui) = self.ui_weak.upgrade() {
             ui.set_reader_sidebar_tab(clamped);
-            if clamped == 0 {
-                schedule_renders_locked(&ui, &mut st, &self.models, &self.pool, RenderUpdate::WithThumbnails);
-            }
+            self.refresh_thumbnails(&mut st);
         }
     }
 
@@ -1285,33 +1256,24 @@ fn sync_all_reader_ui(
         let count = doc.page_count();
         ui.set_reader_page_count(count as i32);
 
-        let scale = tab.base_scale() * st.dpi_scale;
-        let cur_scale_q = PageRenderKey::quantize_scale(scale);
-        if st.active_displayed_doc_id != tab.id
-            || st.active_displayed_images.len() != count
-            || st.active_displayed_scale_q != cur_scale_q
-        {
+        if st.active_displayed_doc_id != tab.id || st.active_displayed_images.len() != count {
+            let scale = tab.base_scale() * st.dpi_scale;
             st.active_displayed_doc_id = tab.id;
-            st.active_displayed_scale_q = cur_scale_q;
+            st.active_displayed_scale_q = PageRenderKey::quantize_scale(scale);
             st.active_displayed_images = vec![None; count];
-            st.active_thumb_images = vec![None; count];
+            st.thumb_window = Default::default();
+            models.thumbs.set_vec(Vec::new());
             st.last_retain_window = None;
-            let retain = st.current_retain_window();
-            for i in 0..count {
-                if retain.is_some_and(|(_, rs, re)| i >= rs && i <= re) {
-                    let pkey = PageRenderKey::from_params(tab.id, i, scale, tab.rotation_deg, tab.eye_care_mode);
-                    if let Some(pm) = st.page_cache.get(&pkey) {
-                        st.active_displayed_images[i] = Some(pm);
-                    }
-                }
-                let tkey = ThumbRenderKey {
-                    doc_id: tab.id,
-                    page_idx: i,
-                    rotation_deg: tab.rotation_deg % 360,
-                    eye_care_mode: tab.eye_care_mode,
-                };
-                if let Some(pm) = st.thumb_cache.get(&tkey) {
-                    st.active_thumb_images[i] = Some(pm);
+            if let Some((_, start, end)) = st.current_retain_window() {
+                for i in start..=end {
+                    let key = PageRenderKey::from_params(
+                        tab.id,
+                        i,
+                        scale,
+                        tab.rotation_deg,
+                        tab.eye_care_mode,
+                    );
+                    st.active_displayed_images[i] = st.page_cache.get(&key);
                 }
             }
         }
@@ -1342,7 +1304,6 @@ fn sync_all_reader_ui(
         ui.set_reader_seals(ModelRc::from(Rc::new(VecModel::from(seals))));
 
         rebuild_active_pages_model(ui, st, models);
-        rebuild_active_thumbs_model(st, models);
     } else {
         ui.set_reader_page_count(0);
         models.clear();
@@ -1470,7 +1431,7 @@ mod tests {
         out
     }
 
-    fn load_synthetic_doc(page_count: usize) -> Arc<LoadedDocument> {
+    pub(super) fn load_synthetic_doc(page_count: usize) -> Arc<LoadedDocument> {
         let dir = std::env::temp_dir().join(format!(
             "ceb2pdf_reader_test_{}_{}",
             std::process::id(),
@@ -1522,8 +1483,8 @@ mod tests {
         assert!(!plan.dirty_page_rows.is_empty());
         assert!(!plan.dirty_thumb_rows.is_empty());
         assert!(st.active_displayed_images[0].is_some());
-        assert!(st.active_thumb_images[0].is_some());
-        assert!(st.active_thumb_images[count - 1].is_some());
+        assert!(st.thumb_window.images[0].is_some());
+        assert!(st.thumb_window.images[count - 1].is_some());
     }
 
     #[test]

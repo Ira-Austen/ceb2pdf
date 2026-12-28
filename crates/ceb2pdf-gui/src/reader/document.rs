@@ -111,7 +111,7 @@ impl LoadedDocument {
     }
 
     /// Extract plain text from a single page without cross-page paragraph merging.
-    /// Intended to be called on a background thread (full-doc layout parse can take seconds).
+    /// Keep PDF object indexing and single-page layout on a background thread.
     pub fn page_plain_text(&self, page_idx: usize) -> String {
         extract_page_plain_text(&self.pdf_bytes, page_idx).unwrap_or_default()
     }

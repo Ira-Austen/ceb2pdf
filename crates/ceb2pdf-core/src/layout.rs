@@ -13,6 +13,9 @@ use crate::pdf::{
 };
 use crate::stamp::{SealStamp, encode_rgba_png};
 
+mod page_text;
+pub use page_text::extract_page_plain_text;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TextAlign {
     Left,
@@ -238,61 +241,6 @@ pub struct DocumentLayout {
     pub pages: Vec<PageLayout>,
 }
 
-impl DocumentLayout {
-    /// Extract plain UTF-8 text from a single page (0-based index) in reading order.
-    /// Returns an empty string when `page_index_0based` is out of bounds or contains no text.
-    pub fn page_plain_text(&self, page_index_0based: usize) -> String {
-        let Some(page) = self.pages.get(page_index_0based) else {
-            return String::new();
-        };
-
-        let mut lines: Vec<String> = Vec::new();
-        let push_para = |dst: &mut Vec<String>, para: &ParagraphBlock| {
-            let text: String = para.runs.iter().map(|r| r.text.as_str()).collect();
-            let trimmed = text.trim();
-            if !trimmed.is_empty() {
-                dst.push(trimmed.replace('\t', "    "));
-            }
-        };
-
-        for elem in &page.elements {
-            match elem {
-                PageElement::Paragraph(para) => push_para(&mut lines, para),
-                PageElement::Table(tbl) => {
-                    for row in &tbl.rows {
-                        let mut cell_texts: Vec<String> = Vec::with_capacity(row.cells.len());
-                        for cell in &row.cells {
-                            let mut parts = Vec::new();
-                            for para in &cell.paragraphs {
-                                push_para(&mut parts, para);
-                            }
-                            cell_texts.push(parts.join(" "));
-                        }
-                        let row_line = cell_texts.join("\t");
-                        if !row_line.trim().is_empty() {
-                            lines.push(row_line);
-                        }
-                    }
-                }
-                PageElement::BottomRuledBox(box_blk) => {
-                    for row_paras in &box_blk.rows {
-                        let mut parts = Vec::new();
-                        for para in row_paras {
-                            push_para(&mut parts, para);
-                        }
-                        if !parts.is_empty() {
-                            lines.push(parts.join("    "));
-                        }
-                    }
-                }
-                PageElement::Image(_) | PageElement::HorizontalRule(_) => {}
-            }
-        }
-
-        lines.join("\n")
-    }
-}
-
 #[derive(Debug, Clone)]
 struct FooterHit {
     page_number: usize,
@@ -437,23 +385,27 @@ pub fn extract_document_layout(
     stamps: &[SealStamp],
     include_stamps: bool,
 ) -> Result<DocumentLayout> {
-    extract_document_layout_impl(decrypted_pdf, stamps, include_stamps, true)
+    extract_document_layout_impl(decrypted_pdf, stamps, include_stamps, LayoutScope::Document)
 }
 
-/// Extract plain UTF-8 text from a single page without cross-page paragraph merging
-/// so copied text matches what is visually displayed on that page.
-pub fn extract_page_plain_text(decrypted_pdf: &[u8], page_index_0based: usize) -> Result<String> {
-    let layout = extract_document_layout_impl(decrypted_pdf, &[], false, false)?;
-    Ok(layout.page_plain_text(page_index_0based))
+#[derive(Clone, Copy)]
+enum LayoutScope {
+    Document,
+    PageText(usize),
 }
 
 fn extract_document_layout_impl(
     decrypted_pdf: &[u8],
     stamps: &[SealStamp],
     include_stamps: bool,
-    merge_cross_page_paragraphs: bool,
+    scope: LayoutScope,
 ) -> Result<DocumentLayout> {
-    let (objects, page_ids) = parse_decrypted_pdf_objects(decrypted_pdf)?;
+    let (objects, all_pages) = parse_decrypted_pdf_objects(decrypted_pdf)?;
+    // Select before reading fonts, decompressing content or building any page layouts.
+    let (first_index, page_ids) = match scope {
+        LayoutScope::Document => (0, all_pages.as_slice()),
+        LayoutScope::PageText(i) => (i, all_pages.get(i..=i).unwrap_or_default()),
+    };
 
     let mut raw_pages = Vec::with_capacity(page_ids.len());
     let mut body_left_samples: Vec<f64> = Vec::new();
@@ -480,7 +432,7 @@ fn extract_document_layout_impl(
             first_page_h = page_h;
         }
 
-        let (fonts, xobjects) = parse_page_resources(page_bytes, &objects);
+        let (fonts, xobjects) = parse_page_resources(page_bytes, &objects, scope);
         let content_streams = collect_page_content_streams(page_bytes, &objects);
 
         let mut spans = Vec::new();
@@ -504,7 +456,7 @@ fn extract_document_layout_impl(
         // Electronic seals become floating page-anchored overlays (exact PDF coordinates).
         let mut floating_seals = Vec::new();
         if include_stamps {
-            let page_no = (idx + 1) as u32;
+            let page_no = (first_index + idx + 1) as u32;
             for stamp in stamps.iter().filter(|s| s.page == page_no) {
                 if let Ok(png) = stamp.to_png_bytes() {
                     let w = (stamp.rect.right - stamp.rect.left).max(20.0);
@@ -582,7 +534,7 @@ fn extract_document_layout_impl(
 
         // Also seed font stats on short documents (e.g. single-page English/table docs) if empty.
         raw_pages.push(RawPageData {
-            page_number: idx + 1,
+            page_number: first_index + idx + 1,
             page_w,
             page_h,
             spans,
@@ -731,7 +683,6 @@ fn extract_document_layout_impl(
     }
 
     // Merge paragraphs split mid-sentence across continuous flowing page boundaries.
-    if merge_cross_page_paragraphs {
     for i in 0..page_count.saturating_sub(1) {
         if pages[i].explicit_break_after {
             continue;
@@ -773,10 +724,12 @@ fn extract_document_layout_impl(
             }
         }
     }
-    }
 
     // Purely geometric detection of a trailing rule-bounded block flush to the bottom page margin.
-    if let Some(last_page) = pages.last_mut() {
+    if let Some(last_page) = pages
+        .last_mut()
+        .filter(|page| matches!(scope, LayoutScope::Document) || page.page_number == all_pages.len())
+    {
         let last_lowest_y = page_meta.last().map(|m| m.0).unwrap_or(f64::INFINITY);
         collapse_trailing_ruled_box(last_page, margins, last_lowest_y);
     }
@@ -1027,6 +980,7 @@ fn split_page_number_pattern(sample: &str) -> (String, String) {
 fn parse_page_resources(
     page_bytes: &[u8],
     objects: &BTreeMap<u32, (u16, Vec<u8>)>,
+    scope: LayoutScope,
 ) -> (HashMap<String, PdfFontInfo>, HashMap<String, PdfImageAsset>) {
     let mut fonts = HashMap::new();
     let mut images = HashMap::new();
@@ -1054,6 +1008,11 @@ fn parse_page_resources(
                 }
             }
         }
+    }
+
+    // Page text uses font mappings but never embeds or re-encodes a raster image.
+    if matches!(scope, LayoutScope::PageText(_)) {
+        return (fonts, images);
     }
 
     if let Some(xpos) = find_key_value(res_slice, b"/XObject") {

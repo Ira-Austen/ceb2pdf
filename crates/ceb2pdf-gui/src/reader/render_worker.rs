@@ -133,8 +133,6 @@ pub enum RenderJob {
         key: ThumbRenderKey,
         doc: Arc<LoadedDocument>,
         max_width_px: f32,
-        generation: u64,
-        gen_token: Arc<AtomicU64>,
     },
 }
 
@@ -289,17 +287,14 @@ impl RenderWorkerPool {
                             key,
                             doc,
                             max_width_px,
-                            generation,
-                            gen_token,
                         } => {
                             let _guard = InFlightGuard {
                                 shared: Arc::clone(&s),
                                 page_key: None,
                                 thumb_key: Some(key),
                             };
-                            if gen_token.load(Ordering::Relaxed) != generation {
-                                continue;
-                            }
+                            // Zoom changes invalidate full pages only. Thumbnails are keyed
+                            // by document, rotation and colour mode, checked on delivery.
                             let (pw, _ph) = doc.page_size_rotated(key.page_idx, key.rotation_deg);
                             let scale = (max_width_px / pw.max(1.0)).clamp(0.08, 0.5);
                             let bg = eye_care_bg_rgba(key.eye_care_mode);
@@ -308,12 +303,7 @@ impl RenderWorkerPool {
                                     if key.eye_care_mode == 2 {
                                         apply_dark_eye_care(&mut pm);
                                     }
-                                    if gen_token.load(Ordering::Relaxed) == generation {
-                                        cb_t(RenderEvent::ThumbReady {
-                                            key,
-                                            pixmap: pm,
-                                        });
-                                    }
+                                    cb_t(RenderEvent::ThumbReady { key, pixmap: pm });
                                 }
                                 Err(e) => {
                                     log_warn!(
@@ -354,10 +344,11 @@ impl RenderWorkerPool {
         }
     }
 
-    pub fn submit_thumbs_for_doc(&self, doc_id: i32, jobs: Vec<RenderJob>) {
+    pub fn submit_thumbs(&self, jobs: Vec<RenderJob>) {
         let (lock, cvar) = &*self.shared;
         if let Ok(mut q) = lock.lock() {
-            q.low_priority.retain(|j| job_doc_id(j) != doc_id);
+            // Only the active sidebar can request thumbnails.
+            q.low_priority.clear();
             let mut seen = HashSet::new();
             for j in jobs {
                 if let RenderJob::Thumb { key, .. } = &j {

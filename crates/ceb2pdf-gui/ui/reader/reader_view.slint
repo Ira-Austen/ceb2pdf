@@ -98,6 +98,7 @@ export component ReaderView inherits Rectangle {
     in property <[TocPreviewItem]> toc-items: [];
     in property <[ReaderSealItem]> seals: [];
     in property <float> max-page-width: 0;
+    in property <float> canvas-height: 0;
 
     // Scroll Sync (Rust bumps `scroll-request-seq` to jump Flickable cleanly)
     in property <int> scroll-request-seq: 0;
@@ -135,6 +136,7 @@ export component ReaderView inherits Rectangle {
     callback rotate-cw();
     callback set-eye-care-mode(int);
     callback viewport-changed(float, float, float);
+    callback thumbnail-viewport-changed(int, float, float);
     callback unlock-document(string);
     callback copy-current-page();
     callback export-pdf();
@@ -874,6 +876,10 @@ export component ReaderView inherits Rectangle {
                         if root.sidebar-tab == 0 : ThumbnailSidebarPane {
                             vertical-stretch: 1;
                             thumbs: root.thumbs;
+                            page-count: root.page-count;
+                            viewport-changed(top, bottom) => {
+                                root.thumbnail-viewport-changed(root.active-tab-id, top, bottom);
+                            }
                             doc-status: root.doc-status;
                             current-page: root.current-page;
                             active-tab-id: root.active-tab-id;
@@ -1110,7 +1116,9 @@ export component ReaderView inherits Rectangle {
                         height: 100%;
                         visible: root.has-doc && root.doc-status == 1;
                         content-width: max(self.width, root.max-page-width * 1px + 48px);
-                        content-height: page-stack.preferred-height;
+                        // The repeated layout can still have only its padding on a tab switch.
+                        // Use the same geometry that Rust used to calculate the scroll target.
+                        content-height: root.doc-status == 1 ? root.canvas-height * 1px : 0px;
 
                         changed content-y => {
                             if (root.has-doc && root.doc-status == 1) {
@@ -1122,10 +1130,10 @@ export component ReaderView inherits Rectangle {
                             }
                         }
 
-                        page-stack := VerticalLayout {
+                        VerticalLayout {
                             width: max(canvas-flick.width, root.max-page-width * 1px + 48px);
                             padding-top: 20px;
-                            padding-bottom: 36px;
+                            padding-bottom: self.padding-top + self.spacing;
                             padding-left: 24px;
                             padding-right: 24px;
                             spacing: 16px;

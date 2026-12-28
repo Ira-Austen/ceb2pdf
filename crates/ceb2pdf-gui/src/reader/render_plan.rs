@@ -2,8 +2,9 @@
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use super::render_worker::{HIGH_RES_BUDGET_BYTES, PageRenderKey, RenderJob, ThumbRenderKey};
-use super::{LoadedDocument, ReaderState, ReaderTab, THUMB_MAX_WIDTH_PX};
+use super::render_worker::{HIGH_RES_BUDGET_BYTES, PageRenderKey, RenderJob};
+use super::thumbnails::plan_thumbnails;
+use super::{LoadedDocument, ReaderState, ReaderTab};
 
 const PREFETCH_RADIUS: usize = 2;
 
@@ -60,11 +61,10 @@ impl PageWindow {
 }
 
 pub(super) struct RenderPlan {
-    pub doc_id: i32,
     pub high_jobs: Vec<RenderJob>,
     pub thumb_jobs: Vec<RenderJob>,
     pub dirty_page_rows: Vec<usize>,
-    pub dirty_thumb_rows: Vec<usize>,
+    pub dirty_thumb_rows: std::ops::Range<usize>,
     pub retain_window: (usize, usize),
 }
 
@@ -85,7 +85,7 @@ pub(super) fn hydrate_and_plan_renders(
         st.active_displayed_doc_id = tab.id;
         st.active_displayed_scale_q = cur_scale_q;
         st.active_displayed_images = vec![None; count];
-        st.active_thumb_images = vec![None; count];
+        st.thumb_window = Default::default();
         st.last_retain_window = None;
     } else if st.active_displayed_scale_q != cur_scale_q {
         st.active_displayed_scale_q = cur_scale_q;
@@ -143,36 +143,13 @@ pub(super) fn hydrate_and_plan_renders(
         }
     }
 
-    let mut thumb_jobs = Vec::new();
-    let mut dirty_thumb_rows = Vec::new();
-    if include_thumbs && st.sidebar_open && tab.sidebar_tab == 0 {
-        for (idx, slot) in st.active_thumb_images.iter_mut().enumerate() {
-            if slot.is_some() {
-                continue;
-            }
-            let key = ThumbRenderKey {
-                doc_id: tab.id,
-                page_idx: idx,
-                rotation_deg: tab.rotation_deg % 360,
-                eye_care_mode: tab.eye_care_mode,
-            };
-            if let Some(pm) = st.thumb_cache.get(&key) {
-                *slot = Some(pm);
-                dirty_thumb_rows.push(idx);
-                continue;
-            }
-            thumb_jobs.push(RenderJob::Thumb {
-                key,
-                doc: Arc::clone(doc),
-                max_width_px: THUMB_MAX_WIDTH_PX,
-                generation,
-                gen_token: Arc::clone(&tab.gen_token),
-            });
-        }
-    }
+    let (thumb_jobs, dirty_thumb_rows) = if include_thumbs {
+        plan_thumbnails(st)
+    } else {
+        (Vec::new(), 0..0)
+    };
 
     Some(RenderPlan {
-        doc_id: tab.id,
         high_jobs,
         thumb_jobs,
         dirty_page_rows,

@@ -98,6 +98,7 @@ export component AppWindow inherits Window {
     in property <[TocPreviewItem]> reader-toc-items: [];
     in property <[ReaderSealItem]> reader-seals: [];
     in property <float> reader-max-page-width: 0;
+    in property <float> reader-canvas-height: 0;
     in property <int> reader-scroll-request-seq: 0;
     in property <float> reader-scroll-target-x: 0;
     in property <float> reader-scroll-target-y: 0;
@@ -228,6 +229,7 @@ export component AppWindow inherits Window {
     callback reader-rotate-cw();
     callback reader-set-eye-care-mode(int);
     callback reader-viewport-changed(float, float, float);
+    callback reader-thumbnail-viewport-changed(int, float, float);
     callback reader-unlock-document(string);
     callback reader-copy-current-page();
     callback reader-export-pdf();
@@ -429,6 +431,7 @@ export component AppWindow inherits Window {
             toc-items: root.reader-toc-items;
             seals: root.reader-seals;
             max-page-width: root.reader-max-page-width;
+            canvas-height: root.reader-canvas-height;
             scroll-request-seq: root.reader-scroll-request-seq;
             scroll-target-x: root.reader-scroll-target-x;
             scroll-target-y: root.reader-scroll-target-y;
@@ -453,6 +456,7 @@ export component AppWindow inherits Window {
             rotate-cw => { root.reader-rotate-cw(); }
             set-eye-care-mode(m) => { root.reader-set-eye-care-mode(m); }
             viewport-changed(sy, vh, vw) => { root.reader-viewport-changed(sy, vh, vw); }
+            thumbnail-viewport-changed(id, top, bottom) => { root.reader-thumbnail-viewport-changed(id, top, bottom); }
             unlock-document(pw) => { root.reader-unlock-document(pw); }
             copy-current-page => { root.reader-copy-current-page(); }
             export-pdf => { root.reader-export-pdf(); }
