@@ -2,6 +2,24 @@
 
 本项目的所有重要变更都将记录在此文件中。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 
+## [v0.4.0] - 2026-12-28
+
+### ✨ 内置多标签 CEB / CEBX 阅读器
+- **WPS PDF 风格双视图切换**：支持批量转换工作台与多标签文档阅读器无缝切换，文件列表卡片支持一键「预览」。
+- **纯 Rust 高清渲染与交互**：基于 `hayro` 实现页面按需渲染与 LRU 缓存；左侧可折叠面板提供缩略图（支持随主画布滚动自动跟随）、目录大纲与电子签章预览；配备可拖动悬浮滚动条、WPS 风格缩放比例预设下拉框、白纸 / 护眼 / 夜间模式、复制本页文本、口令解锁及一键「转 PDF」（主操作）/「转 Word」。
+
+### 🔗 跨平台右键「打开方式」与单实例多标签
+- **用户级文件关联**：Windows（`HKCU`，无需管理员权限）、Linux（用户级 `shared-mime-info` 魔数与后缀定义 + `mimeapps.list` + `.desktop` + `file://` URI 解码）、macOS（`.app` `CFBundleDocumentTypes` + `lsregister`）均支持右键直接用 `ceb2pdf` 打开 `.ceb` / `.cebx` 至阅读器。
+- **单实例 IPC 合并标签**：通过 Windows Named Pipe / Unix Domain Socket 将后续打开的文件合并至同一窗口新标签页（保留 `--new-window` 与 `--convert` 参数）。
+
+### 🐧 银河麒麟 / 统信 UOS 桌面适配与视觉打磨
+- **未激活窗口悬停与滚轮修复**：通过纯 Rust `x11rb` XInput2 桥接规避 KWin / `ukui-kwin` / `deepin-kwin` 被动抓取下丢弃未聚焦滚轮与移动事件的问题。
+- **未激活状态实时跟随系统深浅色**：新增后台事件驱动监听（`gsettings monitor` / `dbus-monitor` + 兜底轮询），退出时自动清理子进程。
+- **自绘标题栏精修与 10px 窗口圆角**：重绘标题栏右上角三件套细线矢量图标并改为整数像素居中；在保持窗口不透明的前提下补齐 Slint 圆角裁剪外壳、细线边框与 X11 `SHAPE` / `_NET_WM_WINDOW_RADIUS` 圆角支持（最大化自动恢复直角）。
+- **银河麒麟 Peony 打开方式修复**：为 `application/x-ceb` 补齐 `Founder CEB` 魔数与 `application/octet-stream` 子类声明，规范 `.desktop` `Exec=`/`TryExec=`/`%U` 与 `mimeapps.list` 默认关联，避免误拉起 `pluma`。
+
+---
+
 ## [v0.3.6] - 2026-12-27
 
 ### 🐛 修复
