@@ -1,25 +1,18 @@
 //! Deduplicated, directory-safe background export helpers for the reader.
 
+use ceb2pdf_core::output::{OutputPaths, write_bytes_atomic};
 use std::collections::HashSet;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::thread;
 
 use ceb2pdf_core::docx::DocxOptions;
 use ceb2pdf_core::pdf::PdfOptions;
-use ceb2pdf_core::{ConvertOptions, OutputFormat, convert_file_with_options};
+use ceb2pdf_core::{ConvertOptions, OutputFormat, convert_file_to_directory};
 
 use super::ReaderManager;
 use crate::{AppWindow, ReaderToastKind};
-
-fn output_ext(format: OutputFormat) -> &'static str {
-    match format {
-        OutputFormat::Docx => "docx",
-        OutputFormat::Markdown => "md",
-        _ => "pdf",
-    }
-}
 
 fn format_label(format: OutputFormat) -> &'static str {
     match format {
@@ -29,23 +22,12 @@ fn format_label(format: OutputFormat) -> &'static str {
     }
 }
 
-fn resolve_export_file_path(
-    input_path: &Path,
-    custom_output_dir: Option<&Path>,
-    format: OutputFormat,
-) -> anyhow::Result<Option<PathBuf>> {
-    let Some(dir) = custom_output_dir else {
-        return Ok(None);
-    };
-    // Explicitly ensure the target directory exists so `convert_file_with_options`
-    // never mistakes a deleted/unmounted directory for an extensionless output file.
-    fs::create_dir_all(dir)
-        .map_err(|e| anyhow::anyhow!("无法创建输出目录 {}：{}", dir.display(), e))?;
-    let stem = input_path
-        .file_stem()
-        .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "output".to_string());
-    Ok(Some(dir.join(format!("{}.{}", stem, output_ext(format)))))
+fn can_reuse_reader_pdf(format: OutputFormat, pdf_opts: &PdfOptions) -> bool {
+    format == OutputFormat::Pdf
+        && pdf_opts.normalize_fonts
+        && pdf_opts.embed_stamps
+        && pdf_opts.embed_toc
+        && !pdf_opts.verify_streams
 }
 
 struct ExportGuard {
@@ -79,7 +61,7 @@ impl ReaderManager {
         pdf_opts_template: PdfOptions,
         docx_opts: DocxOptions,
     ) {
-        let (input_path, password) = {
+        let (input_path, password, doc_pdf_bytes) = {
             let st = self.state.lock().unwrap();
             let Some(tab) = st.active_tab() else {
                 return;
@@ -87,7 +69,8 @@ impl ReaderManager {
             if tab.status != 1 {
                 return;
             }
-            (tab.path.clone(), tab.unlocked_password.clone())
+            let pdf_bytes = tab.doc.as_ref().map(|d| Arc::clone(&d.pdf_bytes));
+            (tab.path.clone(), tab.unlocked_password.clone(), pdf_bytes)
         };
 
         let Some(ui) = self.ui_weak.upgrade() else {
@@ -107,20 +90,12 @@ impl ReaderManager {
             key,
         };
 
-        let explicit_out =
-            match resolve_export_file_path(&input_path, custom_output_dir.as_deref(), format) {
-                Ok(p) => p,
-                Err(err) => {
-                    show_export_error(&ui, err);
-                    return;
-                }
-            };
-
         ui.invoke_show_reader_toast(
             format!("正在导出 {label}...").into(),
             ReaderToastKind::Progress,
         );
 
+        let reuse_pdf = can_reuse_reader_pdf(format, &pdf_opts_template);
         let opts = ConvertOptions {
             format,
             pdf: PdfOptions {
@@ -133,13 +108,31 @@ impl ReaderManager {
         let ui_weak = self.ui_weak.clone();
         thread::spawn(move || {
             let _guard = guard;
-            let res = convert_file_with_options(&input_path, explicit_out.as_deref(), &opts);
+            // Perform directory creation and file writing entirely off the UI thread.
+            let res: anyhow::Result<Option<PathBuf>> = (|| {
+                let output_dir = custom_output_dir.as_deref();
+                if let Some(dir) = output_dir {
+                    fs::create_dir_all(dir).map_err(|e| {
+                        anyhow::anyhow!("无法创建输出目录 {}：{}", dir.display(), e)
+                    })?;
+                }
+                if reuse_pdf && let Some(bytes) = doc_pdf_bytes {
+                    let target =
+                        OutputPaths::in_directory(&input_path, output_dir, OutputFormat::Pdf)
+                            .pdf
+                            .expect("PDF output requested");
+                    write_bytes_atomic(&target, &bytes)?;
+                    return Ok(Some(target));
+                }
+                let conv = convert_file_to_directory(&input_path, output_dir, &opts)?;
+                Ok(conv.written_files.into_iter().next())
+            })();
             let _ = slint::invoke_from_event_loop(move || {
                 let Some(ui) = ui_weak.upgrade() else {
                     return;
                 };
                 match res {
-                    Ok(conv) => show_export_result(&ui, conv.written_files.into_iter().next()),
+                    Ok(output) => show_export_result(&ui, output),
                     Err(err) => show_export_error(&ui, err),
                 }
             });

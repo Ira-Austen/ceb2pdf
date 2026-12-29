@@ -15,24 +15,40 @@ use objc2_foundation::{NSArray, NSObject, NSObjectProtocol, NSURL};
 
 type OpenCallback = dyn Fn(Vec<PathBuf>) + Send + Sync + 'static;
 
-static PENDING_PATHS: OnceLock<Mutex<Vec<PathBuf>>> = OnceLock::new();
-static CALLBACK: OnceLock<Mutex<Option<Arc<OpenCallback>>>> = OnceLock::new();
+struct OpenFileState {
+    pending: Vec<PathBuf>,
+    callback: Option<Arc<OpenCallback>>,
+}
+
+static OPEN_STATE: OnceLock<Mutex<OpenFileState>> = OnceLock::new();
 static DELEGATE_GUARD: OnceLock<Mutex<usize>> = OnceLock::new();
+
+fn open_state() -> &'static Mutex<OpenFileState> {
+    OPEN_STATE.get_or_init(|| {
+        Mutex::new(OpenFileState {
+            pending: Vec::new(),
+            callback: None,
+        })
+    })
+}
 
 fn push_paths(paths: Vec<PathBuf>) {
     if paths.is_empty() {
         return;
     }
-    let cb_opt = CALLBACK
-        .get()
-        .and_then(|lock| lock.lock().ok())
-        .and_then(|g| g.clone());
+    let cb_opt = {
+        let Ok(mut st) = open_state().lock() else {
+            return;
+        };
+        if let Some(ref cb) = st.callback {
+            Some(Arc::clone(cb))
+        } else {
+            st.pending.extend(paths);
+            return;
+        }
+    };
     if let Some(cb) = cb_opt {
         cb(paths);
-        return;
-    }
-    if let Ok(mut pending) = PENDING_PATHS.get_or_init(|| Mutex::new(Vec::new())).lock() {
-        pending.extend(paths);
     }
 }
 
@@ -60,8 +76,11 @@ unsafe extern "C-unwind" fn open_urls_trampoline(
     if urls.is_null() {
         return;
     }
-    let urls_ref = unsafe { &*urls };
-    push_paths(collect_file_urls(urls_ref));
+    // Never unwind a Rust panic across Objective-C AppKit frames.
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let urls_ref = unsafe { &*urls };
+        push_paths(collect_file_urls(urls_ref));
+    }));
 }
 
 #[derive(Debug, Default)]
@@ -107,13 +126,16 @@ pub fn install() {
         let method_sel = sel!(application:openURLs:);
         let imp: Imp = unsafe {
             std::mem::transmute::<
-                unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut NSApplication, *mut NSArray<NSURL>),
+                unsafe extern "C-unwind" fn(
+                    *mut AnyObject,
+                    Sel,
+                    *mut NSApplication,
+                    *mut NSArray<NSURL>,
+                ),
                 Imp,
             >(open_urls_trampoline)
         };
-        let added = unsafe {
-            objc2::ffi::class_addMethod(cls, method_sel, imp, c"v@:@@".as_ptr())
-        };
+        let added = unsafe { objc2::ffi::class_addMethod(cls, method_sel, imp, c"v@:@@".as_ptr()) };
         if added.as_bool() {
             // Refresh AppKit's cached respondsToSelector flags on the existing delegate.
             app.setDelegate(None);
@@ -138,7 +160,10 @@ pub fn install() {
     app.setDelegate(Some(&proto));
     let raw = Retained::into_raw(proto) as usize;
     let _ = DELEGATE_GUARD.set(Mutex::new(raw));
-    log_info!("macos_open_file", "installed fallback Ceb2PdfOpenFileDelegate");
+    log_info!(
+        "macos_open_file",
+        "installed fallback Ceb2PdfOpenFileDelegate"
+    );
 }
 
 /// Register the runtime callback and drain any file paths delivered before UI initialization.
@@ -146,17 +171,19 @@ pub fn set_handler<F>(handler: F)
 where
     F: Fn(Vec<PathBuf>) + Send + Sync + 'static,
 {
-    let pending: Vec<PathBuf> = PENDING_PATHS
-        .get_or_init(|| Mutex::new(Vec::new()))
-        .lock()
-        .map(|mut g| std::mem::take(&mut *g))
-        .unwrap_or_default();
-
     let cb_arc: Arc<OpenCallback> = Arc::new(handler);
-    let cb_slot = CALLBACK.get_or_init(|| Mutex::new(None));
-    if let Ok(mut guard) = cb_slot.lock() {
-        *guard = Some(Arc::clone(&cb_arc));
-    }
+    let pending: Vec<PathBuf> = match open_state().lock() {
+        Ok(mut st) => {
+            // Store callback FIRST while holding the same lock so no concurrent event is dropped.
+            st.callback = Some(Arc::clone(&cb_arc));
+            std::mem::take(&mut st.pending)
+        }
+        Err(e) => {
+            let mut st = e.into_inner();
+            st.callback = Some(Arc::clone(&cb_arc));
+            std::mem::take(&mut st.pending)
+        }
+    };
     if !pending.is_empty() {
         cb_arc(pending);
     }

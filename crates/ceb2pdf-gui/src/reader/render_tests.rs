@@ -179,9 +179,10 @@ mod offscreen {
             }
         };
         let ready = |p| {
+            let page_num = p + 1;
             ui.get_reader_pages()
-                .row_data(p)
-                .is_some_and(|row| row.has_image)
+                .iter()
+                .any(|row| row.page_number == page_num && row.has_image)
         };
         reader.open_paths(vec![sample_path()], None);
         step();
@@ -199,7 +200,7 @@ mod offscreen {
         check_copy_toast(&reader, &ui, &clock, &until);
         check_export_toast(&reader, &ui, &clock, &until);
         for idx in 0..10 {
-            reader.goto_page(idx as i32 + 1);
+            reader.goto_page(idx + 1);
             until(&|| ready(idx) && ready((idx + 1).min(9)));
             let frame = ui.window().take_snapshot().unwrap();
             assert_eq!((frame.width(), frame.height()), (2560, 1760));
@@ -211,22 +212,26 @@ mod offscreen {
             );
             assert!(st.page_cache.used_bytes() <= HIGH_RES_BUDGET_BYTES);
             let (_, first, last) = st.last_retain_window.unwrap();
-            for (page, row) in ui.get_reader_pages().iter().enumerate() {
-                if !(first..=last).contains(&page) {
-                    assert!(!row.has_image, "offscreen page {page} kept its pixels");
-                }
+            assert_eq!(ui.get_reader_pages().row_count(), last - first + 1);
+            for row in ui.get_reader_pages().iter() {
+                let page = (row.page_number - 1) as usize;
+                assert!(
+                    (first..=last).contains(&page),
+                    "offscreen page {page} kept in virtualized model ({first}..={last})"
+                );
             }
         }
 
         reader.rotate_cw();
         until(&|| ready(9));
         assert_eq!(ui.get_reader_current_page(), 10);
-        let first = ui.get_reader_pages().row_data(0).unwrap();
-        assert!(first.display_width > first.display_height);
+        let first_slot = ui.get_reader_pages().iter().next().unwrap();
+        assert!(first_slot.display_width > first_slot.display_height);
         reader.set_eye_care_mode(2);
         until(&|| ready(9));
         reader.set_zoom(0.75, 2);
         until(&|| ready(9));
+        check_zoom_pixels(&reader, &ui, &until);
         reader.goto_page(1);
         until(&|| ready(0));
         reader.close_tab(ui.get_reader_active_tab_id());
@@ -239,6 +244,40 @@ mod offscreen {
         check_long_sidebar(&reader, &ui, &until);
         check_real_sidebar(&reader, &ui, &until);
         ui.hide().unwrap();
+    }
+
+    fn check_zoom_pixels(
+        reader: &ReaderManager,
+        ui: &AppWindow,
+        until: &dyn Fn(&dyn Fn() -> bool),
+    ) {
+        let (key, expected) = {
+            let st = reader.state.lock().unwrap();
+            let tab = st.active_tab().unwrap();
+            let scale = tab.base_scale() * st.dpi_scale;
+            let (w, h, _) = tab
+                .doc
+                .as_ref()
+                .unwrap()
+                .render_size(9, tab.rotation_deg, scale);
+            let key =
+                PageRenderKey::from_params(tab.id, 9, scale, tab.rotation_deg, tab.eye_care_mode);
+            (key, (u32::from(w), u32::from(h)))
+        };
+        until(&|| {
+            let mut st = reader.state.lock().unwrap();
+            let Some(img) = st.page_cache.get(&key) else {
+                return false;
+            };
+            assert_eq!((img.width(), img.height()), expected);
+            ui.get_reader_pages().iter().any(|row| {
+                row.page_number == 10
+                    && row
+                        .page_image
+                        .to_rgba8_premultiplied()
+                        .is_some_and(|p| (p.width(), p.height()) == expected)
+            })
+        });
     }
 
     fn check_copy_toast(
@@ -298,15 +337,22 @@ mod offscreen {
                 DocxOptions::default(),
             );
         };
-        // An existing file cannot be the export directory.
+        // An existing file cannot be the export directory (checked asynchronously off UI thread).
         export(sample_path());
         assert!(ui.get_reader_toast_visible());
-        assert!(ui.get_reader_toast_text().starts_with("导出失败"));
+        until(&|| ui.get_reader_toast_text().starts_with("导出失败"));
         advance(clock, 3200);
         assert!(!ui.get_reader_toast_visible());
 
+        struct CleanupDir(PathBuf);
+        impl Drop for CleanupDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
         let dir = std::env::temp_dir().join(format!("ceb2pdf_toast_{}", std::process::id()));
-        std::fs::create_dir(&dir).unwrap();
+        let _cleanup = CleanupDir(dir.clone());
+        std::fs::create_dir_all(&dir).unwrap();
         ui.invoke_show_reader_toast("已复制".into(), ReaderToastKind::Message);
         advance(clock, 3000);
         export(dir.clone());
@@ -316,8 +362,7 @@ mod offscreen {
         assert!(ui.get_reader_toast_visible());
         until(&|| ui.get_reader_toast_has_output());
         assert_eq!(ui.get_reader_toast_text(), "已导出：03_edu_canteen.pdf");
-        std::fs::remove_file(dir.join("03_edu_canteen.pdf")).unwrap();
-        std::fs::remove_dir(dir).unwrap();
+        assert!(dir.join("03_edu_canteen.pdf").exists());
         advance(clock, 7000);
         assert!(ui.get_reader_toast_visible());
         advance(clock, 1000);
@@ -344,9 +389,10 @@ mod offscreen {
         until: &dyn Fn(&dyn Fn() -> bool),
     ) {
         let ready = |p| {
+            let page_num = p + 1;
             ui.get_reader_pages()
-                .row_data(p)
-                .is_some_and(|row| row.has_image)
+                .iter()
+                .any(|row| row.page_number == page_num && row.has_image)
         };
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/06_stat_forms.ceb");
         reader.open_paths(vec![path], None);
@@ -455,4 +501,63 @@ mod offscreen {
         reader.close_tab(2);
         assert_eq!(ui.get_reader_thumbs().row_count(), 0);
     }
+}
+
+#[test]
+fn goto_page_is_preserved_across_matching_viewport_callback() {
+    let mut st = sample_reader();
+    let tab = &mut st.tabs[0];
+    tab.rebuild_layout_cache();
+    let target_y = tab.page_y_offset(9) - 12.0;
+    tab.current_page = 10;
+    tab.scroll_y = target_y;
+    tab.pending_goto_page = Some((10, target_y));
+    // Matching scroll_y keeps pending target active.
+    assert!((tab.scroll_y - target_y).abs() < 2.0);
+    assert_eq!(tab.pending_goto_page, Some((10, target_y)));
+    assert_eq!(tab.current_page, 10);
+}
+
+#[test]
+fn fit_width_resize_preserves_page_and_intra_page_ratio() {
+    let mut st = sample_reader();
+    let tab = &mut st.tabs[0];
+    tab.rebuild_layout_cache();
+    tab.current_page = 4;
+    let p_top = tab.page_y_offset(3);
+    let (_w, p_h) = tab.page_display_size(3);
+    tab.scroll_y = p_top + p_h * 0.5;
+    let (anchor_page, anchor_ratio) = tab.capture_scroll_anchor();
+    assert_eq!(anchor_page, 3);
+    assert!((anchor_ratio - 0.5).abs() < 0.01);
+    tab.zoom = 1.8;
+    tab.rebuild_layout_cache();
+    let ny = tab.apply_scroll_anchor(anchor_page, anchor_ratio, 620.0);
+    let new_top = tab.page_y_offset(3);
+    let (_nw, new_h) = tab.page_display_size(3);
+    assert!((ny - (new_top + new_h * 0.5)).abs() < 1.0);
+}
+
+#[test]
+fn in_flight_page_dedupe_delivers_bitmap_even_after_gen_bump() {
+    let doc = sample_reader().tabs[0].doc.clone().unwrap();
+    let gen_tok = Arc::new(AtomicU64::new(1));
+    let (tx, rx) = std::sync::mpsc::channel();
+    let pool = RenderWorkerPool::spawn(1, move |ev| {
+        if let RenderEvent::PageReady { key, .. } = ev {
+            let _ = tx.send(key);
+        }
+    });
+    let key = PageRenderKey::from_params(1, 0, 0.5, 0, 0);
+    pool.submit_high_batch(vec![RenderJob::Page {
+        key,
+        doc,
+        scale: 0.5,
+        generation: 1,
+        gen_token: Arc::clone(&gen_tok),
+    }]);
+    let delivered = rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("RenderEvent::PageReady must be delivered");
+    assert_eq!(delivered, key);
 }

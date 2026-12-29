@@ -1,8 +1,11 @@
 use std::collections::HashMap;
-use std::io::Read;
 
 use anyhow::{Context, Result, bail};
-use flate2::read::ZlibDecoder;
+
+use crate::zlib_util::{DEFAULT_MAX_STREAM_BYTES, read_zlib_bounded};
+
+const MAX_XML_DEPTH: usize = 256;
+const MAX_SXC_REPEAT: usize = 1_000_000;
 
 #[derive(Debug, Clone, Default)]
 pub struct XmlNode {
@@ -115,7 +118,7 @@ impl<'a> XmlParser<'a> {
 
     fn parse_document(&mut self) -> Result<XmlNode> {
         self.skip_misc();
-        self.parse_element()
+        self.parse_element(0)
     }
 
     fn parse_name(&mut self) -> String {
@@ -128,7 +131,10 @@ impl<'a> XmlParser<'a> {
         }
         let raw_name = &self.src[start..self.pos];
         // Strip optional XML namespace prefix if present (keeps local tag name consistent with BSG)
-        raw_name.to_string()
+        raw_name
+            .rsplit_once(':')
+            .map_or(raw_name, |(_, local)| local)
+            .to_string()
     }
 
     fn parse_attr_value(&mut self) -> Result<String> {
@@ -152,7 +158,10 @@ impl<'a> XmlParser<'a> {
         Ok(unescape_xml(raw_val))
     }
 
-    fn parse_element(&mut self) -> Result<XmlNode> {
+    fn parse_element(&mut self, depth: usize) -> Result<XmlNode> {
+        if depth > MAX_XML_DEPTH {
+            bail!("XML nesting depth exceeds limit ({})", MAX_XML_DEPTH);
+        }
         if !self.rest().starts_with('<') {
             bail!("Expected '<' at byte offset {}", self.pos);
         }
@@ -203,11 +212,18 @@ impl<'a> XmlParser<'a> {
                 }
                 if r.starts_with("</") {
                     self.pos += 2;
-                    let _close = self.parse_name();
+                    let close = self.parse_name();
+                    if close != name {
+                        bail!(
+                            "Mismatched XML closing tag </{}> for opening <{}>",
+                            close,
+                            name
+                        );
+                    }
                     if let Some(gt) = self.rest().find('>') {
                         self.pos += gt + 1;
                     } else {
-                        self.pos = self.src.len();
+                        bail!("Unterminated XML closing tag </{}>", close);
                     }
                     break;
                 } else if r.starts_with("<!--") {
@@ -217,8 +233,7 @@ impl<'a> XmlParser<'a> {
                         self.pos = self.src.len();
                         break;
                     }
-                } else if r.starts_with("<![CDATA[") {
-                    let after = &r[9..];
+                } else if let Some(after) = r.strip_prefix("<![CDATA[") {
                     if let Some(end) = after.find("]]>") {
                         text.push_str(&after[..end]);
                         self.pos += 9 + end + 3;
@@ -235,7 +250,7 @@ impl<'a> XmlParser<'a> {
                         break;
                     }
                 } else if r.starts_with('<') {
-                    children.push(self.parse_element()?);
+                    children.push(self.parse_element(depth + 1)?);
                 } else {
                     let next_lt = r.find('<').unwrap_or(r.len());
                     let chunk = &r[..next_lt];
@@ -268,33 +283,35 @@ fn unescape_xml(input: &str) -> String {
     while let Some(amp) = rest.find('&') {
         out.push_str(&rest[..amp]);
         let after = &rest[amp + 1..];
-        if let Some(semi) = after.find(';') {
+        let next_semi = after.find(';');
+        let next_amp = after.find('&');
+        // Stop before another '&' so a bare '&' never swallows a following valid entity.
+        let valid_semi = match (next_semi, next_amp) {
+            (Some(s), Some(a)) if a < s => None,
+            (s, _) => s,
+        };
+        if let Some(semi) = valid_semi {
             let ent = &after[..semi];
-            match ent {
-                "amp" => out.push('&'),
-                "lt" => out.push('<'),
-                "gt" => out.push('>'),
-                "quot" => out.push('"'),
-                "apos" => out.push('\''),
+            let decoded_char = match ent {
+                "amp" => Some('&'),
+                "lt" => Some('<'),
+                "gt" => Some('>'),
+                "quot" => Some('"'),
+                "apos" => Some('\''),
                 _ if ent.starts_with("#x") || ent.starts_with("#X") => {
-                    if let Ok(code) = u32::from_str_radix(&ent[2..], 16) {
-                        if let Some(ch) = char::from_u32(code) {
-                            out.push(ch);
-                        }
-                    }
+                    u32::from_str_radix(&ent[2..], 16)
+                        .ok()
+                        .and_then(char::from_u32)
                 }
-                _ if ent.starts_with('#') => {
-                    if let Ok(code) = ent[1..].parse::<u32>() {
-                        if let Some(ch) = char::from_u32(code) {
-                            out.push(ch);
-                        }
-                    }
-                }
-                other => {
-                    out.push('&');
-                    out.push_str(other);
-                    out.push(';');
-                }
+                _ if ent.starts_with('#') => ent[1..].parse::<u32>().ok().and_then(char::from_u32),
+                _ => None,
+            };
+            if let Some(ch) = decoded_char {
+                out.push(ch);
+            } else {
+                out.push('&');
+                out.push_str(ent);
+                out.push(';');
             }
             rest = &after[semi + 1..];
         } else {
@@ -319,12 +336,18 @@ enum BsgNode {
         min_occ: u32,
         max_occ: u32,
         attrs: Vec<usize>,
+        opt_attr_slots: Vec<Option<usize>>,
+        opt_attr_count: usize,
         children: Vec<usize>,
+        opt_child_slots: Vec<Option<usize>>,
+        opt_child_count: usize,
     },
     Seq {
         min_occ: u32,
         max_occ: u32,
         children: Vec<usize>,
+        opt_child_slots: Vec<Option<usize>>,
+        opt_child_count: usize,
     },
     Choice {
         min_occ: u32,
@@ -375,6 +398,15 @@ impl BsgSchema {
         let guid: [u8; 16] = bsg[0x16..0x26].try_into().unwrap();
         let mut pos = 0x26usize;
         let count = read_u32_le(bsg, &mut pos)? as usize;
+        // Each BSG node is at least 3 bytes (kind + min metadata).
+        let max_nodes = bsg.len().saturating_sub(pos) / 3;
+        if count > max_nodes {
+            bail!(
+                "BSG node count {} exceeds input bounds (max {})",
+                count,
+                max_nodes
+            );
+        }
         let mut nodes = Vec::with_capacity(count);
 
         for i in 0..count {
@@ -399,47 +431,37 @@ impl BsgSchema {
                     let min_occ = read_u32_le(bsg, &mut pos)?;
                     let max_occ = read_u32_le(bsg, &mut pos)?;
                     let _flag = read_u8(bsg, &mut pos)?;
-                    let ac = read_u32_le(bsg, &mut pos)? as usize;
-                    let mut attrs = Vec::with_capacity(ac);
-                    for _ in 0..ac {
-                        attrs.push(read_u32_le(bsg, &mut pos)? as usize);
-                    }
-                    let cc = read_u32_le(bsg, &mut pos)? as usize;
-                    let mut children = Vec::with_capacity(cc);
-                    for _ in 0..cc {
-                        children.push(read_u32_le(bsg, &mut pos)? as usize);
-                    }
+                    let attrs = read_index_vec(bsg, &mut pos, "BSG attr")?;
+                    let children = read_index_vec(bsg, &mut pos, "BSG child")?;
                     nodes.push(BsgNode::Elem {
                         name,
                         dtype,
                         min_occ,
                         max_occ,
                         attrs,
+                        opt_attr_slots: Vec::new(),
+                        opt_attr_count: 0,
                         children,
+                        opt_child_slots: Vec::new(),
+                        opt_child_count: 0,
                     });
                 }
                 3 => {
                     let min_occ = read_u32_le(bsg, &mut pos)?;
                     let max_occ = read_u32_le(bsg, &mut pos)?;
-                    let cc = read_u32_le(bsg, &mut pos)? as usize;
-                    let mut children = Vec::with_capacity(cc);
-                    for _ in 0..cc {
-                        children.push(read_u32_le(bsg, &mut pos)? as usize);
-                    }
+                    let children = read_index_vec(bsg, &mut pos, "BSG seq child")?;
                     nodes.push(BsgNode::Seq {
                         min_occ,
                         max_occ,
                         children,
+                        opt_child_slots: Vec::new(),
+                        opt_child_count: 0,
                     });
                 }
                 4 => {
                     let min_occ = read_u32_le(bsg, &mut pos)?;
                     let max_occ = read_u32_le(bsg, &mut pos)?;
-                    let cc = read_u32_le(bsg, &mut pos)? as usize;
-                    let mut children = Vec::with_capacity(cc);
-                    for _ in 0..cc {
-                        children.push(read_u32_le(bsg, &mut pos)? as usize);
-                    }
+                    let children = read_index_vec(bsg, &mut pos, "BSG choice child")?;
                     nodes.push(BsgNode::Choice {
                         min_occ,
                         max_occ,
@@ -450,7 +472,130 @@ impl BsgSchema {
             }
         }
 
+        // Validate every referenced attr/child index up front so decoding never panics.
+        for (idx, node) in nodes.iter().enumerate() {
+            match node {
+                BsgNode::Elem {
+                    attrs, children, ..
+                } => {
+                    for &a in attrs {
+                        if a >= nodes.len() {
+                            bail!(
+                                "BSG node {} attr index {} out of range ({})",
+                                idx,
+                                a,
+                                nodes.len()
+                            );
+                        }
+                    }
+                    for &c in children {
+                        if c >= nodes.len() {
+                            bail!(
+                                "BSG node {} child index {} out of range ({})",
+                                idx,
+                                c,
+                                nodes.len()
+                            );
+                        }
+                    }
+                }
+                BsgNode::Seq { children, .. } | BsgNode::Choice { children, .. } => {
+                    for &c in children {
+                        if c >= nodes.len() {
+                            bail!(
+                                "BSG node {} child index {} out of range ({})",
+                                idx,
+                                c,
+                                nodes.len()
+                            );
+                        }
+                    }
+                }
+                BsgNode::Attr { .. } => {}
+            }
+        }
+
+        // Precompute optional bitmask slots once instead of building HashMaps per element.
+        let attr_required: Vec<bool> = nodes
+            .iter()
+            .map(|n| matches!(n, BsgNode::Attr { required: true, .. }))
+            .collect();
+        let node_min_occ: Vec<u32> = nodes.iter().map(BsgNode::min_occ).collect();
+        for node in &mut nodes {
+            match node {
+                BsgNode::Elem {
+                    attrs,
+                    opt_attr_slots,
+                    opt_attr_count,
+                    children,
+                    opt_child_slots,
+                    opt_child_count,
+                    ..
+                } => {
+                    let mut bit = 0usize;
+                    *opt_attr_slots = attrs
+                        .iter()
+                        .map(|&a| {
+                            if !attr_required[a] {
+                                let slot = bit;
+                                bit += 1;
+                                Some(slot)
+                            } else {
+                                None
+                            }
+                        })
+                        .collect();
+                    *opt_attr_count = bit;
+
+                    let mut cbit = 0usize;
+                    *opt_child_slots = children
+                        .iter()
+                        .map(|&c| {
+                            if node_min_occ[c] == 0 {
+                                let slot = cbit;
+                                cbit += 1;
+                                Some(slot)
+                            } else {
+                                None
+                            }
+                        })
+                        .collect();
+                    *opt_child_count = cbit;
+                }
+                BsgNode::Seq {
+                    children,
+                    opt_child_slots,
+                    opt_child_count,
+                    ..
+                } => {
+                    let mut cbit = 0usize;
+                    *opt_child_slots = children
+                        .iter()
+                        .map(|&c| {
+                            if node_min_occ[c] == 0 {
+                                let slot = cbit;
+                                cbit += 1;
+                                Some(slot)
+                            } else {
+                                None
+                            }
+                        })
+                        .collect();
+                    *opt_child_count = cbit;
+                }
+                _ => {}
+            }
+        }
+
         let tcount = read_u32_le(bsg, &mut pos)? as usize;
+        let max_roots = bsg.len().saturating_sub(pos) / 4;
+        if tcount > max_roots {
+            bail!(
+                "BSG root count {} exceeds remaining bytes (max {})",
+                tcount,
+                max_roots
+            );
+        }
         let mut roots_sorted = Vec::with_capacity(tcount);
         for _ in 0..tcount {
             let idx = read_u32_le(bsg, &mut pos)? as usize;
@@ -485,24 +630,27 @@ pub fn decode_sxc(raw: &[u8], schema: &BsgSchema) -> Result<XmlNode> {
         bail!("SXC stream 2 too short");
     }
     let s2_bytes = zlib_decompress_slice(raw, so2 + 2, sl2 - 2, "SXC stream 2")?;
-    if s2_bytes.len() % 4 != 0 || s2_bytes.len() < 8 {
+    if !s2_bytes.len().is_multiple_of(4) || s2_bytes.len() < 8 {
         bail!("SXC stream 2 metadata malformed");
     }
     let vals: Vec<u32> = s2_bytes
-        .chunks_exact(4)
-        .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|c| u32::from_le_bytes(*c))
         .collect();
 
     let n_single = vals[0] as usize;
     let n_grouped = vals[1] as usize;
     let mut vi = 2usize;
-    let mut cpos = so1;
     let s1_end = so1
         .checked_add(sl1)
         .context("SXC stream 1 offset overflow")?;
     if s1_end > raw.len() {
         bail!("SXC stream 1 out of bounds");
     }
+    let s1_slice = &raw[..s1_end];
+    let mut cpos = so1;
 
     let mut cols: HashMap<u32, (Vec<u8>, usize)> = HashMap::new();
     for _ in 0..n_single {
@@ -512,8 +660,10 @@ pub fn decode_sxc(raw: &[u8], schema: &BsgSchema) -> Result<XmlNode> {
         let nid = vals[vi];
         let clen = vals[vi + 1] as usize;
         vi += 2;
-        let data = zlib_decompress_slice(raw, cpos, clen, "SXC single column")?;
-        cpos += clen;
+        let data = zlib_decompress_slice(s1_slice, cpos, clen, "SXC single column")?;
+        cpos = cpos
+            .checked_add(clen)
+            .context("SXC single column offset overflow")?;
         cols.insert(nid, (data, 0));
     }
 
@@ -524,8 +674,10 @@ pub fn decode_sxc(raw: &[u8], schema: &BsgSchema) -> Result<XmlNode> {
         let ncols = vals[vi] as usize;
         let clen = vals[vi + 1] as usize;
         vi += 2;
-        let part_data = zlib_decompress_slice(raw, cpos, clen, "SXC grouped columns")?;
-        cpos += clen;
+        let part_data = zlib_decompress_slice(s1_slice, cpos, clen, "SXC grouped columns")?;
+        cpos = cpos
+            .checked_add(clen)
+            .context("SXC grouped column offset overflow")?;
         let mut ppos = 0usize;
         for _ in 0..ncols {
             if vi + 2 > vals.len() {
@@ -556,7 +708,7 @@ pub fn decode_sxc(raw: &[u8], schema: &BsgSchema) -> Result<XmlNode> {
         .roots_sorted
         .get(root_idx)
         .with_context(|| format!("SXC root index {} out of range", root_idx))?;
-    decoder.decode_elem(root_nid)
+    decoder.decode_elem(root_nid, 0)
 }
 
 struct SxcDecoder<'a> {
@@ -601,21 +753,26 @@ impl<'a> SxcDecoder<'a> {
         }
     }
 
-    fn read_bitmask(&mut self, n: usize) -> Result<Vec<bool>> {
+    fn read_bitmask_bytes(&mut self, n: usize) -> Result<Vec<u8>> {
         if n == 0 {
             return Ok(Vec::new());
         }
-        let nbytes = (n + 7) / 8;
-        let mut bits = Vec::with_capacity(n);
-        for _ in 0..nbytes {
-            let b = self.read_u8()?;
-            for k in (0..8).rev() {
-                if bits.len() < n {
-                    bits.push(((b >> k) & 1) != 0);
-                }
-            }
+        let nbytes = n.div_ceil(8);
+        let end = self
+            .pos
+            .checked_add(nbytes)
+            .context("SXC bitmask overflow")?;
+        if end > self.s0.len() {
+            bail!("SXC stream 0 unexpected EOF reading bitmask");
         }
-        Ok(bits)
+        let slice = self.s0[self.pos..end].to_vec();
+        self.pos = end;
+        Ok(slice)
+    }
+
+    #[inline]
+    fn bit_is_set(bytes: &[u8], bit_idx: usize) -> bool {
+        ((bytes[bit_idx / 8] >> (7 - (bit_idx % 8))) & 1) != 0
     }
 
     fn read_val(&mut self, nid: u32, dtype: u8) -> Result<Option<String>> {
@@ -673,98 +830,88 @@ impl<'a> SxcDecoder<'a> {
         Ok(Some(s))
     }
 
-    fn decode_elem(&mut self, nid: usize) -> Result<XmlNode> {
-        let (name, dtype, attrs, children) = match &self.schema.nodes[nid] {
-            BsgNode::Elem {
-                name,
-                dtype,
-                attrs,
-                children,
-                ..
-            } => (name.clone(), *dtype, attrs.clone(), children.clone()),
-            _ => bail!("Expected BSG element node at {}", nid),
+    fn decode_elem(&mut self, nid: usize, depth: usize) -> Result<XmlNode> {
+        if depth > MAX_XML_DEPTH {
+            bail!("SXC nesting depth exceeds limit ({})", MAX_XML_DEPTH);
+        }
+        let BsgNode::Elem {
+            name,
+            dtype,
+            attrs,
+            opt_attr_slots,
+            opt_attr_count,
+            children,
+            opt_child_slots,
+            opt_child_count,
+            ..
+        } = &self.schema.nodes[nid]
+        else {
+            bail!("Expected BSG element node at {}", nid);
         };
 
-        let opt_attrs: Vec<usize> = attrs
-            .iter()
-            .copied()
-            .filter(|&a| matches!(self.schema.nodes[a], BsgNode::Attr { required: false, .. }))
-            .collect();
-        let opt_children: Vec<usize> = children
-            .iter()
-            .copied()
-            .filter(|&c| self.schema.nodes[c].min_occ() == 0)
-            .collect();
+        let bits = self.read_bitmask_bytes(*opt_attr_count + *opt_child_count)?;
 
-        let bits = self.read_bitmask(opt_attrs.len() + opt_children.len())?;
-
-        let mut present_attrs: HashMap<usize, bool> = HashMap::new();
-        for &a in &attrs {
-            if matches!(self.schema.nodes[a], BsgNode::Attr { required: true, .. }) {
-                present_attrs.insert(a, true);
-            }
-        }
-        for (&a, &bit) in opt_attrs.iter().zip(bits.iter().take(opt_attrs.len())) {
-            if bit {
-                present_attrs.insert(a, true);
-            }
-        }
-
-        let mut present_children: HashMap<usize, bool> = HashMap::new();
-        for &c in &children {
-            if self.schema.nodes[c].min_occ() > 0 {
-                present_children.insert(c, true);
-            }
-        }
-        for (&c, &bit) in opt_children.iter().zip(bits.iter().skip(opt_attrs.len())) {
-            if bit {
-                present_children.insert(c, true);
-            }
-        }
-
-        let mut attr_vec = Vec::new();
-        for a in attrs {
-            if present_attrs.contains_key(&a) {
-                if let BsgNode::Attr {
+        let mut attr_vec = Vec::with_capacity(attrs.len());
+        for (&a, &slot) in attrs.iter().zip(opt_attr_slots.iter()) {
+            let present = match slot {
+                None => true,
+                Some(bit) => Self::bit_is_set(&bits, bit),
+            };
+            if present
+                && let BsgNode::Attr {
                     name: aname,
                     dtype: adtype,
                     ..
                 } = &self.schema.nodes[a]
-                {
-                    let val = self.read_val(a as u32, *adtype)?.unwrap_or_default();
-                    attr_vec.push((aname.clone(), val));
-                }
+            {
+                let val = self.read_val(a as u32, *adtype)?.unwrap_or_default();
+                attr_vec.push((aname.clone(), val));
             }
         }
 
         let text = if children.is_empty() {
-            self.read_val(nid as u32, dtype)?.unwrap_or_default()
+            self.read_val(nid as u32, *dtype)?.unwrap_or_default()
         } else {
             String::new()
         };
 
         let mut child_elems = Vec::new();
-        for c in children {
-            if present_children.contains_key(&c) {
-                self.decode_child(c, &mut child_elems)?;
+        for (&c, &slot) in children.iter().zip(opt_child_slots.iter()) {
+            let present = match slot {
+                None => true,
+                Some(bit) => Self::bit_is_set(&bits, *opt_attr_count + bit),
+            };
+            if present {
+                self.decode_child(c, &mut child_elems, depth + 1)?;
             }
         }
 
         Ok(XmlNode {
-            name,
+            name: name.clone(),
             attrs: attr_vec,
             text,
             children: child_elems,
         })
     }
 
-    fn decode_child(&mut self, cid: usize, out: &mut Vec<XmlNode>) -> Result<()> {
-        let max_occ = self.schema.nodes[cid].max_occ();
+    fn decode_child(&mut self, cid: usize, out: &mut Vec<XmlNode>, depth: usize) -> Result<()> {
+        if depth > MAX_XML_DEPTH {
+            bail!("SXC nesting depth exceeds limit ({})", MAX_XML_DEPTH);
+        }
+        let node = &self.schema.nodes[cid];
+        let max_occ = node.max_occ();
         let cnt = if max_occ == 1 { 1 } else { self.read_varint()? };
-        match self.schema.nodes[cid].clone() {
+        if cnt > MAX_SXC_REPEAT {
+            bail!(
+                "SXC repeat count {} exceeds limit ({})",
+                cnt,
+                MAX_SXC_REPEAT
+            );
+        }
+        match node {
             BsgNode::Elem { .. } => {
                 for _ in 0..cnt {
-                    out.push(self.decode_elem(cid)?);
+                    out.push(self.decode_elem(cid, depth)?);
                 }
             }
             BsgNode::Choice { children, .. } => {
@@ -779,33 +926,26 @@ impl<'a> SxcDecoder<'a> {
                     }
                     let chosen = children[choice_idx - 1];
                     match self.schema.nodes[chosen] {
-                        BsgNode::Elem { .. } => out.push(self.decode_elem(chosen)?),
-                        _ => self.decode_child(chosen, out)?,
+                        BsgNode::Elem { .. } => out.push(self.decode_elem(chosen, depth)?),
+                        _ => self.decode_child(chosen, out, depth + 1)?,
                     }
                 }
             }
-            BsgNode::Seq { children, .. } => {
+            BsgNode::Seq {
+                children,
+                opt_child_slots,
+                opt_child_count,
+                ..
+            } => {
                 for _ in 0..cnt {
-                    let opt: Vec<usize> = children
-                        .iter()
-                        .copied()
-                        .filter(|&g| self.schema.nodes[g].min_occ() == 0)
-                        .collect();
-                    let bits = self.read_bitmask(opt.len())?;
-                    let mut pres: HashMap<usize, bool> = HashMap::new();
-                    for &g in &children {
-                        if self.schema.nodes[g].min_occ() > 0 {
-                            pres.insert(g, true);
-                        }
-                    }
-                    for (&g, &bit) in opt.iter().zip(bits.iter()) {
-                        if bit {
-                            pres.insert(g, true);
-                        }
-                    }
-                    for &g in &children {
-                        if pres.contains_key(&g) {
-                            self.decode_child(g, out)?;
+                    let bits = self.read_bitmask_bytes(*opt_child_count)?;
+                    for (&g, &slot) in children.iter().zip(opt_child_slots.iter()) {
+                        let present = match slot {
+                            None => true,
+                            Some(bit) => Self::bit_is_set(&bits, bit),
+                        };
+                        if present {
+                            self.decode_child(g, out, depth + 1)?;
                         }
                     }
                 }
@@ -814,6 +954,24 @@ impl<'a> SxcDecoder<'a> {
         }
         Ok(())
     }
+}
+
+fn read_index_vec(buf: &[u8], pos: &mut usize, label: &str) -> Result<Vec<usize>> {
+    let n = read_u32_le(buf, pos)? as usize;
+    let max_n = buf.len().saturating_sub(*pos) / 4;
+    if n > max_n {
+        bail!(
+            "{} count {} exceeds remaining bytes (max {})",
+            label,
+            n,
+            max_n
+        );
+    }
+    let mut out = Vec::with_capacity(n);
+    for _ in 0..n {
+        out.push(read_u32_le(buf, pos)? as usize);
+    }
+    Ok(out)
 }
 
 fn read_u8(buf: &[u8], pos: &mut usize) -> Result<u8> {
@@ -840,8 +998,10 @@ fn read_utf16le_len_str(buf: &[u8], pos: &mut usize) -> Result<String> {
         bail!("BSG UTF-16 string truncated at 0x{:x}", *pos);
     }
     let u16s: Vec<u16> = buf[*pos..*pos + byte_len]
-        .chunks_exact(2)
-        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|c| u16::from_le_bytes(*c))
         .collect();
     *pos += byte_len;
     Ok(String::from_utf16_lossy(&u16s))
@@ -854,11 +1014,8 @@ fn zlib_decompress_slice(raw: &[u8], off: usize, len: usize, label: &str) -> Res
     if end > raw.len() {
         bail!("{} out of bounds ({}..{} > {})", label, off, end, raw.len());
     }
-    let mut out = Vec::new();
-    ZlibDecoder::new(&raw[off..end])
-        .read_to_end(&mut out)
-        .with_context(|| format!("Failed to decompress {}", label))?;
-    Ok(out)
+    read_zlib_bounded(&raw[off..end], DEFAULT_MAX_STREAM_BYTES)
+        .with_context(|| format!("Failed to decompress {}", label))
 }
 
 #[cfg(test)]
@@ -866,10 +1023,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn plain_xml_entities_cdata_and_whitespace() {
+    fn plain_xml_entities_cdata_ns_and_whitespace() {
         let raw = "\u{feff}<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
             <!-- comment -->\
-            <Root attr=\"a&amp;b\" q='&#x4E2D;'><TextCode x=\"1\"> </TextCode><Raw><![CDATA[<ok>&]]></Raw></Root>"
+            <cebx:Root attr=\"a&amp;b\" q='&#x4E2D;'><TextCode x=\"1\"> </TextCode><Raw><![CDATA[<ok>&]]></Raw><Amp>A & B &lt; C</Amp><Bad>&#999999999;</Bad></cebx:Root>"
             .as_bytes();
         let node = parse_plain_xml(raw).unwrap();
         assert_eq!(node.name, "Root");
@@ -877,5 +1034,47 @@ mod tests {
         assert_eq!(node.attr("q"), Some("中"));
         assert_eq!(node.child("TextCode").unwrap().text, " ");
         assert_eq!(node.child("Raw").unwrap().text, "<ok>&");
+        assert_eq!(node.child("Amp").unwrap().text, "A & B < C");
+        assert_eq!(node.child("Bad").unwrap().text, "&#999999999;");
+    }
+
+    #[test]
+    fn plain_xml_rejects_mismatched_tag_and_deep_nesting() {
+        assert!(parse_plain_xml(b"<A></B>").is_err());
+        let deep = format!(
+            "{}{}",
+            "<a>".repeat(MAX_XML_DEPTH + 10),
+            "</a>".repeat(MAX_XML_DEPTH + 10)
+        );
+        assert!(parse_plain_xml(deep.as_bytes()).is_err());
+    }
+
+    #[test]
+    fn bsg_rejects_oob_child_index_and_inflated_count() {
+        let mut bsg = Vec::new();
+        bsg.extend_from_slice(b"@CEBX");
+        bsg.extend_from_slice(&[0u8; 17]);
+        bsg.extend_from_slice(&[0u8; 16]); // guid
+        bsg.extend_from_slice(&u32::MAX.to_le_bytes()); // inflated count
+        assert!(BsgSchema::parse(&bsg).is_err());
+
+        // 1 elem referencing child index 99
+        let mut bsg2 = Vec::new();
+        bsg2.extend_from_slice(b"@CEBX");
+        bsg2.extend_from_slice(&[0u8; 17]);
+        bsg2.extend_from_slice(&[0u8; 16]);
+        bsg2.extend_from_slice(&1u32.to_le_bytes()); // 1 node
+        bsg2.push(2); // Elem
+        bsg2.extend_from_slice(&1u32.to_le_bytes()); // name len = 1
+        bsg2.extend_from_slice(&b"A\0"[..]);
+        bsg2.push(0); // dtype
+        bsg2.extend_from_slice(&1u32.to_le_bytes()); // min_occ
+        bsg2.extend_from_slice(&1u32.to_le_bytes()); // max_occ
+        bsg2.push(0); // flag
+        bsg2.extend_from_slice(&0u32.to_le_bytes()); // 0 attrs
+        bsg2.extend_from_slice(&1u32.to_le_bytes()); // 1 child
+        bsg2.extend_from_slice(&99u32.to_le_bytes()); // invalid idx
+        bsg2.extend_from_slice(&0u32.to_le_bytes()); // 0 roots
+        assert!(BsgSchema::parse(&bsg2).is_err());
     }
 }

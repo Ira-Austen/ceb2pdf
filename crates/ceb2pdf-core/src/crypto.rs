@@ -3,6 +3,8 @@ use des::TdesEde3;
 use des::cipher::{BlockDecrypt, BlockEncrypt, KeyInit, generic_array::GenericArray};
 use idea::Idea;
 use num_bigint::BigUint;
+use std::fmt;
+use std::sync::atomic::{Ordering, compiler_fence};
 
 /// Public-document 512-bit RSA modulus (little-endian, 64 bytes) from CEBWrapper.dll (sub_1012D800).
 /// Used exclusively for non-DRM CEB files that store their wrapped key in Section 4 with Section 5 bit 31 set.
@@ -20,6 +22,26 @@ const PUBLIC_CEB_RSA_D: [u8; 64] = [
     0x5b, 0x18, 0xc5, 0x46, 0x97, 0xd8, 0x6e, 0xcc, 0x63, 0x97, 0x00, 0xe6, 0x42, 0xbc, 0x91, 0x75,
     0x7e, 0x52, 0x2d, 0xc5, 0xef, 0x4c, 0x95, 0xcc, 0xd7, 0x46, 0xd2, 0xd2, 0x59, 0xdb, 0x00, 0xc5,
 ];
+
+const MAX_RSA_SECTION4_LEN: usize = 1024;
+
+#[inline]
+pub(crate) fn zeroize_bytes(buf: &mut [u8]) {
+    for b in buf.iter_mut() {
+        // SAFETY: `b` is a valid, uniquely borrowed mutable byte.
+        unsafe { std::ptr::write_volatile(b, 0) };
+    }
+    compiler_fence(Ordering::SeqCst);
+}
+
+#[inline]
+fn zeroize_u32s(buf: &mut [u32]) {
+    for w in buf.iter_mut() {
+        // SAFETY: `w` is a valid, uniquely borrowed mutable u32.
+        unsafe { std::ptr::write_volatile(w, 0) };
+    }
+    compiler_fence(Ordering::SeqCst);
+}
 
 /// Decode CEB Section 1 using Section 3 key.
 /// Matches CEBWrapper.dll sub_10003920 / sub_10001480 / sub_100013B0:
@@ -61,7 +83,7 @@ pub fn decode_section1(section1: &[u8], section3: &[u8]) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-/// Unwrap the non-DRM content stream key from Section 4 & Section 5.
+/// Unwrap Section 4 content key using Section 5 algorithm indicator.
 /// Matches CEBWrapper.dll sub_10002F90 + sub_1012D800 + sub_10123310.
 pub fn unwrap_content_key(section4: &[u8], section5: &[u8]) -> Result<(u32, Vec<u8>)> {
     if section5.len() != 4 {
@@ -78,13 +100,21 @@ pub fn unwrap_content_key(section4: &[u8], section5: &[u8]) -> Result<(u32, Vec<
         return Ok((raw_alg as u32, section4.to_vec()));
     }
 
+    if section4.len() < 64 || section4.len() > MAX_RSA_SECTION4_LEN {
+        bail!(
+            "Invalid RSA-wrapped Section 4 length ({} bytes, expected 64..={})",
+            section4.len(),
+            MAX_RSA_SECTION4_LEN
+        );
+    }
+
     let alg_id = (raw_alg as u32) & 0x7FFF_FFFF;
     let n = BigUint::from_bytes_le(&PUBLIC_CEB_RSA_N);
     let d = BigUint::from_bytes_le(&PUBLIC_CEB_RSA_D);
 
     let block_size = 64usize;
     let out_block = block_size - 1; // 63 bytes per RSA block
-    let mut unwrapped = Vec::new();
+    let mut unwrapped = Vec::with_capacity(section4.len());
     for chunk in section4.chunks(block_size) {
         let c = BigUint::from_bytes_le(chunk);
         let m = c.modpow(&d, &n);
@@ -98,13 +128,16 @@ pub fn unwrap_content_key(section4: &[u8], section5: &[u8]) -> Result<(u32, Vec<
     }
     let key_len = u32::from_le_bytes(unwrapped[0..4].try_into().unwrap()) as usize;
     if key_len == 0 || key_len >= 32 || 4 + key_len > unwrapped.len() {
+        zeroize_bytes(&mut unwrapped);
         bail!(
             "Invalid unwrapped key length {} (payload {} bytes)",
             key_len,
             unwrapped.len()
         );
     }
-    Ok((alg_id, unwrapped[4..4 + key_len].to_vec()))
+    let key = unwrapped[4..4 + key_len].to_vec();
+    zeroize_bytes(&mut unwrapped);
+    Ok((alg_id, key))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -151,81 +184,111 @@ impl StreamAlgorithm {
     }
 }
 
+enum InnerCipher {
+    Tdes(Box<TdesEde3>),
+    Idea(Box<Idea>),
+    Rc5(Rc5),
+}
+
 pub struct ContentCipher {
     pub alg: StreamAlgorithm,
-    key: Vec<u8>,
+    iv: [u8; 8],
+    cipher: InnerCipher,
+}
+
+impl fmt::Debug for ContentCipher {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ContentCipher")
+            .field("alg", &self.alg)
+            .field("iv", &"<redacted>")
+            .finish()
+    }
+}
+
+impl Drop for ContentCipher {
+    fn drop(&mut self) {
+        zeroize_bytes(&mut self.iv);
+    }
 }
 
 impl ContentCipher {
-    pub fn new(alg_id: u32, key: Vec<u8>) -> Result<Self> {
+    pub fn new(alg_id: u32, mut key: Vec<u8>) -> Result<Self> {
         let alg = StreamAlgorithm::from_id(alg_id)?;
         if key.len() < 16 {
+            zeroize_bytes(&mut key);
             bail!(
                 "Content cipher key too short ({} bytes, expected >= 16)",
                 key.len()
             );
         }
-        Ok(Self { alg, key })
+        let iv: [u8; 8] = key[0..8].try_into().unwrap();
+        let cipher = match alg {
+            StreamAlgorithm::TdesOfb | StreamAlgorithm::TdesCfb | StreamAlgorithm::TdesCbcCts => {
+                InnerCipher::Tdes(Box::new(make_tdes(&key)))
+            }
+            StreamAlgorithm::IdeaOfb | StreamAlgorithm::IdeaCfb | StreamAlgorithm::IdeaCbcCts => {
+                InnerCipher::Idea(Box::new(make_idea(&key)))
+            }
+            StreamAlgorithm::Rc5Ofb | StreamAlgorithm::Rc5Cfb | StreamAlgorithm::Rc5CbcCts => {
+                InnerCipher::Rc5(Rc5::new(&key))
+            }
+        };
+        zeroize_bytes(&mut key);
+        Ok(Self { alg, iv, cipher })
     }
 
     /// Decrypt an entire PDF stream in independent 256-byte chunks
     /// (matching DFEParserKernel.dll sub_102338E0 / sub_10233AD0).
     pub fn decrypt_pdf_stream(&self, data: &[u8]) -> Vec<u8> {
-        let mut out = Vec::with_capacity(data.len());
-        for chunk in data.chunks(256) {
-            out.extend_from_slice(&self.decrypt_chunk(chunk));
+        let mut out = vec![0u8; data.len()];
+        for (src, dst) in data.chunks(256).zip(out.chunks_mut(256)) {
+            self.decrypt_chunk_into(src, dst);
         }
         out
     }
 
-    fn decrypt_chunk(&self, chunk: &[u8]) -> Vec<u8> {
-        let iv: [u8; 8] = self.key[0..8].try_into().unwrap();
-        match self.alg {
-            StreamAlgorithm::TdesOfb => {
-                let c = make_tdes(&self.key);
-                ofb_decrypt(chunk, iv, |b| tdes_enc(&c, b))
+    fn decrypt_chunk_into(&self, chunk: &[u8], dst: &mut [u8]) {
+        match (self.alg, &self.cipher) {
+            (StreamAlgorithm::TdesOfb, InnerCipher::Tdes(c)) => {
+                ofb_decrypt_into(chunk, dst, self.iv, |b| tdes_enc(c, b));
             }
-            StreamAlgorithm::TdesCfb => {
-                let c = make_tdes(&self.key);
-                cfb_decrypt(chunk, iv, |b| tdes_enc(&c, b))
+            (StreamAlgorithm::TdesCfb, InnerCipher::Tdes(c)) => {
+                cfb_decrypt_into(chunk, dst, self.iv, |b| tdes_enc(c, b));
             }
-            StreamAlgorithm::TdesCbcCts => {
+            (StreamAlgorithm::TdesCbcCts, InnerCipher::Tdes(c)) => {
                 if chunk.len() <= 8 {
-                    return chunk.to_vec();
+                    dst.copy_from_slice(chunk);
+                } else {
+                    cbc_cts_decrypt_into(chunk, dst, self.iv, |b| tdes_dec(c, b));
                 }
-                let c = make_tdes(&self.key);
-                cbc_cts_decrypt(chunk, iv, |b| tdes_dec(&c, b))
             }
-            StreamAlgorithm::IdeaOfb => {
-                let c = make_idea(&self.key);
-                ofb_decrypt(chunk, iv, |b| idea_enc(&c, b))
+            (StreamAlgorithm::IdeaOfb, InnerCipher::Idea(c)) => {
+                ofb_decrypt_into(chunk, dst, self.iv, |b| idea_enc(c, b));
             }
-            StreamAlgorithm::IdeaCfb => {
-                let c = make_idea(&self.key);
-                cfb_decrypt(chunk, iv, |b| idea_enc(&c, b))
+            (StreamAlgorithm::IdeaCfb, InnerCipher::Idea(c)) => {
+                cfb_decrypt_into(chunk, dst, self.iv, |b| idea_enc(c, b));
             }
-            StreamAlgorithm::IdeaCbcCts => {
+            (StreamAlgorithm::IdeaCbcCts, InnerCipher::Idea(c)) => {
                 if chunk.len() <= 8 {
-                    return chunk.to_vec();
+                    dst.copy_from_slice(chunk);
+                } else {
+                    cbc_cts_decrypt_into(chunk, dst, self.iv, |b| idea_dec(c, b));
                 }
-                let c = make_idea(&self.key);
-                cbc_cts_decrypt(chunk, iv, |b| idea_dec(&c, b))
             }
-            StreamAlgorithm::Rc5Ofb => {
-                let c = Rc5::new(&self.key);
-                ofb_decrypt(chunk, iv, |b| c.encrypt_block(b))
+            (StreamAlgorithm::Rc5Ofb, InnerCipher::Rc5(c)) => {
+                ofb_decrypt_into(chunk, dst, self.iv, |b| c.encrypt_block(b));
             }
-            StreamAlgorithm::Rc5Cfb => {
-                let c = Rc5::new(&self.key);
-                cfb_decrypt(chunk, iv, |b| c.encrypt_block(b))
+            (StreamAlgorithm::Rc5Cfb, InnerCipher::Rc5(c)) => {
+                cfb_decrypt_into(chunk, dst, self.iv, |b| c.encrypt_block(b));
             }
-            StreamAlgorithm::Rc5CbcCts => {
+            (StreamAlgorithm::Rc5CbcCts, InnerCipher::Rc5(c)) => {
                 if chunk.len() <= 8 {
-                    return chunk.to_vec();
+                    dst.copy_from_slice(chunk);
+                } else {
+                    cbc_cts_decrypt_into(chunk, dst, self.iv, |b| c.decrypt_block(b));
                 }
-                let c = Rc5::new(&self.key);
-                cbc_cts_decrypt(chunk, iv, |b| c.decrypt_block(b))
             }
+            _ => unreachable!("ContentCipher alg/cipher invariant violated"),
         }
     }
 }
@@ -234,15 +297,19 @@ fn make_tdes(key: &[u8]) -> TdesEde3 {
     let mut k = [0u8; 24];
     let n = key.len().min(24);
     k[..n].copy_from_slice(&key[..n]);
-    TdesEde3::new(GenericArray::from_slice(&k))
+    let cipher = TdesEde3::new(GenericArray::from_slice(&k));
+    zeroize_bytes(&mut k);
+    cipher
 }
 
+#[inline]
 fn tdes_enc(c: &TdesEde3, block: [u8; 8]) -> [u8; 8] {
     let mut arr = GenericArray::clone_from_slice(&block);
     c.encrypt_block(&mut arr);
     arr.into()
 }
 
+#[inline]
 fn tdes_dec(c: &TdesEde3, block: [u8; 8]) -> [u8; 8] {
     let mut arr = GenericArray::clone_from_slice(&block);
     c.decrypt_block(&mut arr);
@@ -253,15 +320,19 @@ fn make_idea(key: &[u8]) -> Idea {
     let mut k = [0u8; 16];
     let n = key.len().min(16);
     k[..n].copy_from_slice(&key[..n]);
-    Idea::new(GenericArray::from_slice(&k))
+    let cipher = Idea::new(GenericArray::from_slice(&k));
+    zeroize_bytes(&mut k);
+    cipher
 }
 
+#[inline]
 fn idea_enc(c: &Idea, block: [u8; 8]) -> [u8; 8] {
     let mut arr = GenericArray::clone_from_slice(&block);
     c.encrypt_block(&mut arr);
     arr.into()
 }
 
+#[inline]
 fn idea_dec(c: &Idea, block: [u8; 8]) -> [u8; 8] {
     let mut arr = GenericArray::clone_from_slice(&block);
     c.decrypt_block(&mut arr);
@@ -269,11 +340,10 @@ fn idea_dec(c: &Idea, block: [u8; 8]) -> [u8; 8] {
 }
 
 /// Standard 64-bit OFB (matches Crypto++ OFB in CEBWrapper.dll sub_10123920).
-fn ofb_decrypt<F>(data: &[u8], iv: [u8; 8], enc: F) -> Vec<u8>
+fn ofb_decrypt_into<F>(data: &[u8], out: &mut [u8], iv: [u8; 8], enc: F)
 where
     F: Fn([u8; 8]) -> [u8; 8],
 {
-    let mut out = vec![0u8; data.len()];
     let mut state = iv;
     for (src, dst) in data.chunks(8).zip(out.chunks_mut(8)) {
         state = enc(state);
@@ -281,15 +351,13 @@ where
             dst[i] = src[i] ^ state[i];
         }
     }
-    out
 }
 
 /// Standard 64-bit CFB decryption (matches Crypto++ CFBDecryption in CEBWrapper.dll sub_10123870).
-fn cfb_decrypt<F>(data: &[u8], iv: [u8; 8], enc: F) -> Vec<u8>
+fn cfb_decrypt_into<F>(data: &[u8], out: &mut [u8], iv: [u8; 8], enc: F)
 where
     F: Fn([u8; 8]) -> [u8; 8],
 {
-    let mut out = vec![0u8; data.len()];
     let mut feedback = iv;
     for (src, dst) in data.chunks(8).zip(out.chunks_mut(8)) {
         let ks = enc(feedback);
@@ -298,15 +366,17 @@ where
             feedback[i] = src[i];
         }
     }
-    out
 }
 
 /// Crypto++ CBC-CTS decryption (matches CEBWrapper.dll sub_1012B560 + sub_1012B4D0).
-fn cbc_cts_decrypt<F>(data: &[u8], iv: [u8; 8], dec: F) -> Vec<u8>
+fn cbc_cts_decrypt_into<F>(data: &[u8], out: &mut [u8], iv: [u8; 8], dec: F)
 where
     F: Fn([u8; 8]) -> [u8; 8],
 {
-    let mut out = vec![0u8; data.len()];
+    if data.len() < 8 {
+        out[..data.len()].copy_from_slice(data);
+        return;
+    }
     let mut prev = iv;
     let mut pos = 0usize;
     while data.len() - pos > 16 {
@@ -326,7 +396,7 @@ where
         for i in 0..8 {
             out[pos + i] = d[i] ^ prev[i];
         }
-        return out;
+        return;
     }
 
     // Final two blocks: Cn-1 (8 bytes) and Cn (tail_len = 1..=8 bytes)
@@ -346,12 +416,17 @@ where
     for i in 0..8 {
         out[pos + i] = p_n1[i] ^ prev[i];
     }
-    out
 }
 
 /// RC5-32/12/16 matching CEBWrapper.dll sub_101266B0.
 struct Rc5 {
     s: [u32; 26], // 2 * 12 + 2
+}
+
+impl Drop for Rc5 {
+    fn drop(&mut self) {
+        zeroize_u32s(&mut self.s);
+    }
 }
 
 impl Rc5 {
@@ -364,6 +439,7 @@ impl Rc5 {
         for i in 0..4 {
             l[i] = u32::from_le_bytes(kbytes[i * 4..i * 4 + 4].try_into().unwrap());
         }
+        zeroize_bytes(&mut kbytes);
 
         let mut s = [0u32; 26];
         s[0] = 0xB7E1_5163;
@@ -386,6 +462,7 @@ impl Rc5 {
             i = (i + 1) % 26;
             j = (j + 1) % 4;
         }
+        zeroize_u32s(&mut l);
         Self { s }
     }
 
@@ -436,7 +513,6 @@ mod tests {
         let rc5 = Rc5::new(b"0123456789abcdef");
         let iv = *b"12345678";
         let pt = b"Hello world, CBC-CTS test!"; // 26 bytes (non-multiple of 8)
-        // Encrypt with CBC-CTS (CS3)
         let mut prev = iv;
         let mut c0 = [0u8; 8];
         for i in 0..8 {
@@ -460,9 +536,7 @@ mod tests {
         let mut last_in = [0u8; 8];
         last_in[0] = pt[24] ^ d2[0];
         last_in[1] = pt[25] ^ d2[1];
-        for i in 2..8 {
-            last_in[i] = d2[i];
-        }
+        last_in[2..8].copy_from_slice(&d2[2..8]);
         let cn_1 = rc5.encrypt_block(last_in);
         let mut ct = Vec::new();
         ct.extend_from_slice(&c0);
@@ -470,7 +544,34 @@ mod tests {
         ct.extend_from_slice(&cn_1);
         ct.extend_from_slice(&d2[..2]);
 
-        let dec = cbc_cts_decrypt(&ct, iv, |b| rc5.decrypt_block(b));
+        let mut dec = vec![0u8; ct.len()];
+        cbc_cts_decrypt_into(&ct, &mut dec, iv, |b| rc5.decrypt_block(b));
         assert_eq!(dec, pt);
+
+        // Short input (< 8 bytes) must not panic
+        let mut short_out = vec![0u8; 5];
+        cbc_cts_decrypt_into(b"12345", &mut short_out, iv, |b| rc5.decrypt_block(b));
+        assert_eq!(&short_out, b"12345");
+    }
+
+    #[test]
+    fn unwrap_content_key_rejects_oversized_section4() {
+        let big = vec![0u8; MAX_RSA_SECTION4_LEN + 64];
+        assert!(unwrap_content_key(&big, &(-1i32).to_le_bytes()).is_err());
+        assert!(unwrap_content_key(&[0u8; 16], &(-1i32).to_le_bytes()).is_err());
+    }
+
+    #[test]
+    fn content_cipher_multi_chunk_and_debug_redacted() {
+        let cipher = ContentCipher::new(7, b"0123456789abcdef".to_vec()).unwrap();
+        let dbg = format!("{cipher:?}");
+        assert!(dbg.contains("<redacted>"));
+        assert!(!dbg.contains("01234567"));
+
+        let data: Vec<u8> = (0..600).map(|i| (i * 37) as u8).collect();
+        let dec = cipher.decrypt_pdf_stream(&data);
+        // OFB is symmetric: decrypting twice restores original bytes.
+        let restored = cipher.decrypt_pdf_stream(&dec);
+        assert_eq!(restored, data);
     }
 }

@@ -1,0 +1,123 @@
+import { Theme } from "../theme.slint";
+import { InteractiveVScrollbar } from "../components/scrollbar.slint";
+import { ReaderSealItem } from "types.slint";
+
+export component SealsSidebarPane inherits Rectangle {
+    in property <int> doc-status: 0;
+    in property <[ReaderSealItem]> seals: [];
+    in property <string> doc-version: "";
+    in property <string> doc-cipher: "";
+    in property <string> doc-fonts: "";
+    callback goto-page(int);
+
+    clip: true;
+
+    seal-flick := Flickable {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        height: parent.height;
+        content-width: self.width;
+        content-height: seal-col.preferred-height + 8px;
+
+        seal-col := VerticalLayout {
+            width: parent.width;
+            padding-right: 10px;
+            spacing: 10px;
+
+            for s in root.seals : Rectangle {
+                border-radius: 8px;
+                background: Theme.card-bg;
+                border-width: 1px;
+                border-color: seal-ta.has-hover ? Theme.accent : Theme.card-border;
+                seal-ta := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => { root.goto-page(s.page); }
+                }
+                VerticalLayout {
+                    padding: 10px;
+                    spacing: 6px;
+                    Rectangle {
+                        height: 76px;
+                        border-radius: 6px;
+                        background: #FFFFFF;
+                        border-width: 1px;
+                        border-color: #E5E8EF;
+                        Image {
+                            width: 140px;
+                            height: 64px;
+                            x: (parent.width - self.width) / 2;
+                            y: 6px;
+                            source: s.seal-image;
+                            image-fit: contain;
+                        }
+                    }
+                    Text {
+                        text: s.signer;
+                        font-size: 12px;
+                        font-weight: 500;
+                        color: Theme.text-primary;
+                    }
+                    Text {
+                        text: s.meta-text + "（点击跳转）";
+                        font-size: 10px;
+                        color: Theme.text-muted;
+                        wrap: word-wrap;
+                    }
+                }
+            }
+
+            if root.doc-status != 1 : Text {
+                text: root.doc-status == 0 ? "正在解析签章信息..." : "文档解锁或加载后显示签章";
+                font-size: 11px;
+                color: Theme.text-muted;
+                horizontal-alignment: center;
+                wrap: word-wrap;
+            }
+
+            if root.doc-status == 1 && root.seals.length == 0 : Text {
+                text: "未检测到 Section 255 电子签章";
+                font-size: 11px;
+                color: Theme.text-muted;
+                horizontal-alignment: center;
+            }
+
+            Rectangle { height: 1px; background: Theme.sidebar-divider; }
+
+            VerticalLayout {
+                spacing: 4px;
+                Text {
+                    text: "文档信息";
+                    font-size: 11px;
+                    font-weight: 600;
+                    color: Theme.text-secondary;
+                }
+                if root.doc-version != "" : Text {
+                    text: "版本：" + root.doc-version;
+                    font-size: 11px;
+                    color: Theme.text-muted;
+                }
+                if root.doc-cipher != "" : Text {
+                    text: "加密：" + root.doc-cipher;
+                    font-size: 11px;
+                    color: Theme.text-muted;
+                }
+                if root.doc-fonts != "" : Text {
+                    text: "字体：" + root.doc-fonts;
+                    font-size: 11px;
+                    color: Theme.text-muted;
+                    wrap: word-wrap;
+                }
+            }
+        }
+    }
+
+    if seal-flick.content-height > seal-flick.height : InteractiveVScrollbar {
+        x: parent.width - self.width;
+        y: 0px;
+        height: parent.height;
+        content-height: seal-flick.content-height;
+        viewport-height: seal-flick.height;
+        content-y <=> seal-flick.content-y;
+    }
+}

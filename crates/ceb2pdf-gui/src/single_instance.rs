@@ -17,22 +17,40 @@ pub struct IpcCommand {
     pub paths: Vec<PathBuf>,
 }
 
+// Preserve UTF-8 to keep long batches compact. Escape delimiters, literal percent
+// signs and any non-ASCII bytes of a non-UTF-8 Unix path.
+fn append_encoded_path(out: &mut Vec<u8>, bytes: &[u8]) {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let utf8 = std::str::from_utf8(bytes).is_ok();
+    for &b in bytes {
+        if b == b'%' || b.is_ascii_control() || (!utf8 && !b.is_ascii()) {
+            out.extend_from_slice(&[b'%', HEX[(b >> 4) as usize], HEX[(b & 0x0F) as usize]]);
+        } else {
+            out.push(b);
+        }
+    }
+}
+
 impl IpcCommand {
     pub fn encode(&self) -> String {
-        let mut out = String::new();
-        out.push_str(if self.mode_convert {
-            "MODE=convert\n"
+        let mut out = if self.mode_convert {
+            b"MODE=convert\n".to_vec()
         } else {
-            "MODE=reader\n"
-        });
+            b"MODE=reader\n".to_vec()
+        };
         for p in &self.paths {
-            let s = p.to_string_lossy().replace(['\r', '\n'], "");
-            out.push_str("PATH=");
-            out.push_str(&s);
-            out.push('\n');
+            out.extend_from_slice(b"PATH=");
+            #[cfg(unix)]
+            {
+                use std::os::unix::ffi::OsStrExt;
+                append_encoded_path(&mut out, p.as_os_str().as_bytes());
+            }
+            #[cfg(not(unix))]
+            append_encoded_path(&mut out, p.to_string_lossy().as_bytes());
+            out.push(b'\n');
         }
-        out.push_str("END\n");
-        out
+        out.extend_from_slice(b"END\n");
+        String::from_utf8(out).expect("non-UTF-8 path bytes are percent-encoded")
     }
 
     pub fn decode(raw: &str) -> Self {
@@ -45,9 +63,21 @@ impl IpcCommand {
             }
             if let Some(m) = line.strip_prefix("MODE=") {
                 mode_convert = m == "convert";
-            } else if let Some(p) = line.strip_prefix("PATH=") {
-                if !p.is_empty() {
-                    paths.push(PathBuf::from(p));
+            } else if let Some(p) = line.strip_prefix("PATH=")
+                && !p.is_empty()
+            {
+                let decoded = crate::xdg_assoc::percent_decode_bytes(p);
+                #[cfg(unix)]
+                {
+                    use std::ffi::OsString;
+                    use std::os::unix::ffi::OsStringExt;
+                    paths.push(PathBuf::from(OsString::from_vec(decoded)));
+                }
+                #[cfg(not(unix))]
+                {
+                    paths.push(PathBuf::from(
+                        String::from_utf8_lossy(&decoded).into_owned(),
+                    ));
                 }
             }
         }
@@ -65,6 +95,7 @@ pub enum InstanceRole {
     Primary(InstanceGuard),
 }
 
+#[derive(Default)]
 pub struct InstanceGuard {
     #[cfg(unix)]
     sock_path: Option<PathBuf>,
@@ -118,13 +149,18 @@ pub fn try_handoff_or_listen_named<F>(
 where
     F: Fn(IpcCommand) + Send + Sync + 'static,
 {
+    let payload = cmd.encode();
+    if payload.len() > MAX_IPC_BYTES {
+        // Keep this entire batch local rather than forwarding a truncated file list.
+        return InstanceRole::Primary(InstanceGuard::default());
+    }
     #[cfg(target_os = "windows")]
     {
-        win::try_handoff_or_listen(channel, cmd, on_command)
+        win::try_handoff_or_listen(channel, &payload, on_command)
     }
     #[cfg(unix)]
     {
-        unix::try_handoff_or_listen(channel, cmd, on_command)
+        unix::try_handoff_or_listen(channel, &payload, on_command)
     }
     #[cfg(not(any(target_os = "windows", unix)))]
     {
@@ -143,11 +179,12 @@ mod win {
 
     use windows_sys::Win32::Foundation::{
         CloseHandle, ERROR_ACCESS_DENIED, ERROR_IO_PENDING, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED,
-        GENERIC_READ, GENERIC_WRITE, GetLastError, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
+        GENERIC_READ, GENERIC_WRITE, GetLastError, HANDLE, INVALID_HANDLE_VALUE, WAIT_FAILED,
+        WAIT_OBJECT_0, WAIT_TIMEOUT,
     };
     use windows_sys::Win32::Storage::FileSystem::{
-        CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED,
-        FlushFileBuffers, OPEN_EXISTING, PIPE_ACCESS_DUPLEX, ReadFile, WriteFile,
+        CreateFileW, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, FlushFileBuffers,
+        OPEN_EXISTING, PIPE_ACCESS_DUPLEX, ReadFile, WriteFile,
     };
     use windows_sys::Win32::System::IO::{CancelIo, GetOverlappedResult, OVERLAPPED};
     use windows_sys::Win32::System::Pipes::{
@@ -155,7 +192,7 @@ mod win {
         PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
         WaitNamedPipeW,
     };
-    use windows_sys::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+    use windows_sys::Win32::System::Threading::{CreateEventW, ResetEvent, WaitForSingleObject};
 
     use super::{InstanceGuard, InstanceRole, IpcCommand, MAX_IPC_BYTES};
 
@@ -163,30 +200,26 @@ mod win {
 
     fn pipe_path(channel: &str) -> Vec<u16> {
         let s = format!(r"\\.\pipe\{}", channel);
-        OsStr::new(&s).encode_wide().chain(std::iter::once(0)).collect()
+        OsStr::new(&s)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect()
     }
 
-    fn write_all_handle(h: HANDLE, mut data: &[u8]) -> bool {
+    fn write_all_overlapped_timeout(h: HANDLE, event: HANDLE, mut data: &[u8]) -> bool {
         while !data.is_empty() {
-            let mut written: u32 = 0;
-            let ok = unsafe {
-                WriteFile(
-                    h,
-                    data.as_ptr(),
-                    data.len() as u32,
-                    &mut written,
-                    ptr::null_mut(),
-                )
+            let Some(n) = write_overlapped_timeout(h, event, data) else {
+                return false;
             };
-            if ok == 0 || written == 0 {
+            if n == 0 {
                 return false;
             }
-            data = &data[written as usize..];
+            data = &data[n..];
         }
         true
     }
 
-    fn send_to_existing(pipe_w: &[u16], cmd: &IpcCommand) -> bool {
+    fn send_to_existing(pipe_w: &[u16], payload: &str) -> bool {
         let mut h = INVALID_HANDLE_VALUE;
         for attempt in 0..4 {
             h = unsafe {
@@ -196,7 +229,7 @@ mod win {
                     0,
                     ptr::null(),
                     OPEN_EXISTING,
-                    FILE_ATTRIBUTE_NORMAL,
+                    FILE_FLAG_OVERLAPPED,
                     ptr::null_mut(),
                 )
             };
@@ -214,27 +247,26 @@ mod win {
             return false;
         }
 
-        let payload = cmd.encode();
-        let wrote_ok = write_all_handle(h, payload.as_bytes());
+        // Manual-reset event required for OVERLAPPED::hEvent.
+        let event = unsafe { CreateEventW(ptr::null(), 1, 0, ptr::null()) };
+        if event.is_null() {
+            unsafe { CloseHandle(h) };
+            return false;
+        }
+
+        let wrote_ok = write_all_overlapped_timeout(h, event, payload.as_bytes());
         let mut ack_ok = false;
         if wrote_ok {
             let _ = unsafe { FlushFileBuffers(h) };
             let mut ack = [0u8; 8];
-            let mut read_n: u32 = 0;
-            let r = unsafe {
-                ReadFile(
-                    h,
-                    ack.as_mut_ptr(),
-                    ack.len() as u32,
-                    &mut read_n,
-                    ptr::null_mut(),
-                )
-            };
-            if r != 0 {
-                ack_ok = ack[..read_n as usize].starts_with(b"OK\n");
+            if let Some(read_n) = read_overlapped_timeout(h, event, &mut ack) {
+                ack_ok = ack[..read_n].starts_with(b"OK\n");
             }
         }
-        unsafe { CloseHandle(h) };
+        unsafe {
+            CloseHandle(event);
+            CloseHandle(h);
+        }
         wrote_ok && ack_ok
     }
 
@@ -264,18 +296,11 @@ mod win {
     }
 
     fn read_overlapped_timeout(h: HANDLE, event: HANDLE, dst: &mut [u8]) -> Option<usize> {
+        unsafe { ResetEvent(event) };
         let mut ov: OVERLAPPED = unsafe { std::mem::zeroed() };
         ov.hEvent = event;
         let mut read_n: u32 = 0;
-        let r = unsafe {
-            ReadFile(
-                h,
-                dst.as_mut_ptr(),
-                dst.len() as u32,
-                &mut read_n,
-                &mut ov,
-            )
-        };
+        let r = unsafe { ReadFile(h, dst.as_mut_ptr(), dst.len() as u32, &mut read_n, &mut ov) };
         if r != 0 {
             return Some(read_n as usize);
         }
@@ -284,58 +309,51 @@ mod win {
             return None;
         }
         let wait = unsafe { WaitForSingleObject(event, IPC_TIMEOUT_MS) };
-        if wait != WAIT_OBJECT_0 {
-            unsafe {
-                CancelIo(h);
-                let _ = GetOverlappedResult(h, &ov, &mut read_n, 1);
-            }
-            return None;
+        if wait == WAIT_OBJECT_0 && unsafe { GetOverlappedResult(h, &ov, &mut read_n, 0) } != 0 {
+            return Some(read_n as usize);
         }
-        let done = unsafe { GetOverlappedResult(h, &ov, &mut read_n, 0) };
-        if done != 0 {
-            Some(read_n as usize)
-        } else {
-            None
+        // Always cancel and wait synchronously before `ov`/`dst` leave scope to avoid stack UAF.
+        unsafe {
+            CancelIo(h);
+            let _ = GetOverlappedResult(h, &ov, &mut read_n, 1);
         }
+        None
     }
 
-    fn write_overlapped_timeout(h: HANDLE, event: HANDLE, data: &[u8]) {
+    fn write_overlapped_timeout(h: HANDLE, event: HANDLE, data: &[u8]) -> Option<usize> {
+        unsafe { ResetEvent(event) };
         let mut ov: OVERLAPPED = unsafe { std::mem::zeroed() };
         ov.hEvent = event;
         let mut written: u32 = 0;
-        let r = unsafe {
-            WriteFile(
-                h,
-                data.as_ptr(),
-                data.len() as u32,
-                &mut written,
-                &mut ov,
-            )
-        };
-        if r == 0 && unsafe { GetLastError() } == ERROR_IO_PENDING {
-            if unsafe { WaitForSingleObject(event, IPC_TIMEOUT_MS) } == WAIT_OBJECT_0 {
-                unsafe {
-                    let _ = GetOverlappedResult(h, &ov, &mut written, 0);
-                }
-            } else {
-                unsafe {
-                    CancelIo(h);
-                    let _ = GetOverlappedResult(h, &ov, &mut written, 1);
-                }
-            }
+        let r = unsafe { WriteFile(h, data.as_ptr(), data.len() as u32, &mut written, &mut ov) };
+        if r != 0 {
+            return Some(written as usize);
         }
+        let err = unsafe { GetLastError() };
+        if err != ERROR_IO_PENDING {
+            return None;
+        }
+        let wait = unsafe { WaitForSingleObject(event, IPC_TIMEOUT_MS) };
+        if wait == WAIT_OBJECT_0 && unsafe { GetOverlappedResult(h, &ov, &mut written, 0) } != 0 {
+            return Some(written as usize);
+        }
+        unsafe {
+            CancelIo(h);
+            let _ = GetOverlappedResult(h, &ov, &mut written, 1);
+        }
+        None
     }
 
     fn has_end_sentinel(buf: &[u8]) -> bool {
         buf == b"END\n" || buf.ends_with(b"\nEND\n")
     }
 
-    pub fn try_handoff_or_listen<F>(channel: &str, cmd: &IpcCommand, on_command: F) -> InstanceRole
+    pub fn try_handoff_or_listen<F>(channel: &str, payload: &str, on_command: F) -> InstanceRole
     where
         F: Fn(IpcCommand) + Send + Sync + 'static,
     {
         let pipe_w = pipe_path(channel);
-        if send_to_existing(&pipe_w, cmd) {
+        if send_to_existing(&pipe_w, payload) {
             return InstanceRole::ForwardedToPrimary;
         }
 
@@ -345,7 +363,7 @@ mod win {
             if first_err == ERROR_ACCESS_DENIED || first_err == ERROR_PIPE_BUSY {
                 for _ in 0..5 {
                     unsafe { WaitNamedPipeW(pipe_w.as_ptr(), 300) };
-                    if send_to_existing(&pipe_w, cmd) {
+                    if send_to_existing(&pipe_w, payload) {
                         return InstanceRole::ForwardedToPrimary;
                     }
                 }
@@ -355,26 +373,23 @@ mod win {
         }
 
         let cb = Arc::new(on_command);
-        let pipe_bg = pipe_w.clone();
         let initial_handle = first_h as usize;
         let _ = thread::Builder::new()
             .name("ceb-ipc-win".to_string())
             .spawn(move || {
-                let mut current_h = initial_handle as HANDLE;
-                let event = unsafe { CreateEventW(ptr::null(), 0, 0, ptr::null()) };
-                loop {
-                    let h = if current_h != INVALID_HANDLE_VALUE {
-                        let tmp = current_h;
-                        current_h = INVALID_HANDLE_VALUE;
-                        tmp
-                    } else {
-                        let (next_h, _) = create_pipe_instance(&pipe_bg, false);
-                        if next_h == INVALID_HANDLE_VALUE {
-                            break;
-                        }
-                        next_h
-                    };
+                // Keep the single pipe instance alive across connections via DisconnectNamedPipe
+                // so there is never a zero-instance window causing split-brain dual primaries.
+                let h = initial_handle as HANDLE;
+                let event = unsafe { CreateEventW(ptr::null(), 1, 0, ptr::null()) };
+                if event.is_null() {
+                    log_warn!("ipc", "CreateEventW failed for IPC listener");
+                    unsafe { CloseHandle(h) };
+                    return;
+                }
 
+                let mut consecutive_failures: u32 = 0;
+                loop {
+                    unsafe { ResetEvent(event) };
                     let mut ov_conn: OVERLAPPED = unsafe { std::mem::zeroed() };
                     ov_conn.hEvent = event;
                     let connected = unsafe { ConnectNamedPipe(h, &mut ov_conn) };
@@ -386,23 +401,49 @@ mod win {
                         loop {
                             let w = unsafe { WaitForSingleObject(event, 1000) };
                             if w == WAIT_OBJECT_0 {
-                                break unsafe { GetOverlappedResult(h, &ov_conn, &mut dummy, 0) != 0 };
+                                let ok =
+                                    unsafe { GetOverlappedResult(h, &ov_conn, &mut dummy, 0) != 0 };
+                                if !ok {
+                                    unsafe {
+                                        CancelIo(h);
+                                        let _ = GetOverlappedResult(h, &ov_conn, &mut dummy, 1);
+                                    }
+                                }
+                                break ok;
+                            } else if w == WAIT_FAILED {
+                                unsafe {
+                                    CancelIo(h);
+                                    let _ = GetOverlappedResult(h, &ov_conn, &mut dummy, 1);
+                                }
+                                break false;
+                            } else if w == WAIT_TIMEOUT {
+                                continue;
                             }
                         }
                     } else {
                         false
                     };
                     if !ok_conn {
-                        unsafe { CloseHandle(h) };
+                        unsafe {
+                            let _ = DisconnectNamedPipe(h);
+                        }
+                        consecutive_failures = consecutive_failures.saturating_add(1);
+                        if consecutive_failures >= 20 {
+                            log_warn!(
+                                "ipc",
+                                "ConnectNamedPipe failed {} consecutive times; stopping listener",
+                                consecutive_failures
+                            );
+                            break;
+                        }
+                        thread::sleep(std::time::Duration::from_millis(50));
                         continue;
                     }
+                    consecutive_failures = 0;
 
                     let mut buf = Vec::new();
                     let mut chunk = [0u8; 1024];
-                    loop {
-                        let Some(read_n) = read_overlapped_timeout(h, event, &mut chunk) else {
-                            break;
-                        };
+                    while let Some(read_n) = read_overlapped_timeout(h, event, &mut chunk) {
                         if read_n == 0 {
                             break;
                         }
@@ -413,21 +454,17 @@ mod win {
                     }
                     let completed = has_end_sentinel(&buf);
                     if completed {
-                        write_overlapped_timeout(h, event, b"OK\n");
+                        let _ = write_all_overlapped_timeout(h, event, b"OK\n");
                         let _ = unsafe { FlushFileBuffers(h) };
                     }
                     unsafe {
                         let _ = DisconnectNamedPipe(h);
-                        CloseHandle(h);
                     }
 
                     if completed {
                         let text = String::from_utf8_lossy(&buf);
                         cb(IpcCommand::decode(&text));
                     }
-                }
-                if !event.is_null() {
-                    unsafe { CloseHandle(event) };
                 }
             });
 
@@ -438,7 +475,7 @@ mod win {
 #[cfg(unix)]
 mod unix {
     use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
     use std::os::unix::net::{UnixListener, UnixStream};
     use std::path::PathBuf;
     use std::sync::Arc;
@@ -450,19 +487,74 @@ mod unix {
     const MAX_SUN_PATH_LEN: usize = 100;
     const IPC_TIMEOUT: Duration = Duration::from_secs(2);
 
-    fn socket_path(channel: &str) -> PathBuf {
+    fn socket_path(channel: &str) -> Option<PathBuf> {
         let fname = format!("{channel}.sock");
         if let Some(dir) = std::env::var_os("XDG_RUNTIME_DIR").filter(|s| !s.is_empty()) {
             let candidate = PathBuf::from(dir).join(&fname);
             if candidate.as_os_str().len() <= MAX_SUN_PATH_LEN {
-                return candidate;
+                return Some(candidate);
             }
         }
-        let tmp_candidate = std::env::temp_dir().join(&fname);
-        if tmp_candidate.as_os_str().len() <= MAX_SUN_PATH_LEN {
-            return tmp_candidate;
+        // Use a verified private 0o700 per-user directory so the socket is never exposed to
+        // other users or placed inside a pre-created symlink/directory owned by another user.
+        let uid = unsafe { libc::geteuid() };
+        let user_dir = PathBuf::from(format!("/tmp/ceb2pdf-{uid}"));
+        match std::fs::create_dir(&user_dir) {
+            Ok(()) => {}
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
+            Err(e) => {
+                log_warn!(
+                    "ipc",
+                    "failed to create private IPC dir {}: {}",
+                    user_dir.display(),
+                    e
+                );
+                return None;
+            }
         }
-        PathBuf::from("/tmp").join(fname)
+        let Ok(meta) = std::fs::symlink_metadata(&user_dir) else {
+            return None;
+        };
+        if meta.file_type().is_symlink() || !meta.is_dir() || meta.uid() != uid {
+            log_warn!(
+                "ipc",
+                "refusing insecure IPC dir {} (symlink={}, is_dir={}, uid={}, expected={})",
+                user_dir.display(),
+                meta.file_type().is_symlink(),
+                meta.is_dir(),
+                meta.uid(),
+                uid
+            );
+            return None;
+        }
+        if std::fs::set_permissions(&user_dir, std::fs::Permissions::from_mode(0o700)).is_err() {
+            return None;
+        }
+        let Ok(verified) = std::fs::symlink_metadata(&user_dir) else {
+            return None;
+        };
+        if verified.file_type().is_symlink()
+            || !verified.is_dir()
+            || verified.uid() != uid
+            || (verified.mode() & 0o777) != 0o700
+        {
+            log_warn!(
+                "ipc",
+                "IPC dir {} failed final ownership/mode check",
+                user_dir.display()
+            );
+            return None;
+        }
+        let user_candidate = user_dir.join(&fname);
+        if user_candidate.as_os_str().len() <= MAX_SUN_PATH_LEN {
+            return Some(user_candidate);
+        }
+        log_warn!(
+            "ipc",
+            "IPC socket path {} exceeds sun_path limit",
+            user_candidate.display()
+        );
+        None
     }
 
     enum ConnectOutcome {
@@ -471,7 +563,7 @@ mod unix {
         OtherError,
     }
 
-    fn send_to_existing(path: &PathBuf, cmd: &IpcCommand) -> ConnectOutcome {
+    fn send_to_existing(path: &PathBuf, payload: &str) -> ConnectOutcome {
         let mut stream = match UnixStream::connect(path) {
             Ok(s) => s,
             Err(e) if matches!(e.kind(), ErrorKind::ConnectionRefused | ErrorKind::NotFound) => {
@@ -481,7 +573,6 @@ mod unix {
         };
         let _ = stream.set_read_timeout(Some(IPC_TIMEOUT));
         let _ = stream.set_write_timeout(Some(IPC_TIMEOUT));
-        let payload = cmd.encode();
         if stream.write_all(payload.as_bytes()).is_err() {
             return ConnectOutcome::OtherError;
         }
@@ -495,13 +586,19 @@ mod unix {
         }
     }
 
-    pub fn try_handoff_or_listen<F>(channel: &str, cmd: &IpcCommand, on_command: F) -> InstanceRole
+    pub fn try_handoff_or_listen<F>(channel: &str, payload: &str, on_command: F) -> InstanceRole
     where
         F: Fn(IpcCommand) + Send + Sync + 'static,
     {
-        let path = socket_path(channel);
+        let Some(path) = socket_path(channel) else {
+            log_warn!(
+                "ipc",
+                "no safe Unix socket path available; continuing without single-instance IPC"
+            );
+            return InstanceRole::Primary(InstanceGuard { sock_path: None });
+        };
         // Anti-zombie rule: only remove socket when connect explicitly returns ConnectionRefused.
-        match send_to_existing(&path, cmd) {
+        match send_to_existing(&path, payload) {
             ConnectOutcome::Sent => return InstanceRole::ForwardedToPrimary,
             ConnectOutcome::Refused => {
                 if std::fs::symlink_metadata(&path).is_ok() {
@@ -509,14 +606,38 @@ mod unix {
                 }
             }
             ConnectOutcome::OtherError => {
-                log_warn!("ipc", "socket {} returned transient/other error; not unlinking", path.display());
+                log_warn!(
+                    "ipc",
+                    "socket {} returned transient/other error; not unlinking",
+                    path.display()
+                );
             }
         }
 
         let listener = match UnixListener::bind(&path) {
             Ok(l) => l,
+            Err(e) if e.kind() == ErrorKind::AddrInUse => {
+                // Another instance won the bind race simultaneously; retry forwarding briefly.
+                for _ in 0..5 {
+                    thread::sleep(Duration::from_millis(60));
+                    if matches!(send_to_existing(&path, payload), ConnectOutcome::Sent) {
+                        return InstanceRole::ForwardedToPrimary;
+                    }
+                }
+                log_warn!(
+                    "ipc",
+                    "UnixListener::bind({}) AddrInUse after retries",
+                    path.display()
+                );
+                return InstanceRole::Primary(InstanceGuard { sock_path: None });
+            }
             Err(e) => {
-                log_warn!("ipc", "UnixListener::bind({}) failed: {}", path.display(), e);
+                log_warn!(
+                    "ipc",
+                    "UnixListener::bind({}) failed: {}",
+                    path.display(),
+                    e
+                );
                 return InstanceRole::Primary(InstanceGuard { sock_path: None });
             }
         };
@@ -562,6 +683,68 @@ mod tests {
     use super::*;
     use std::sync::mpsc;
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn path_percent_escapes_are_decoded_exactly_once() {
+        let wire = "MODE=reader\nPATH=C:\\文件\\报告%2520原件.ceb\nEND\n";
+        let cmd = IpcCommand {
+            mode_convert: false,
+            paths: vec![PathBuf::from(r"C:\文件\报告%20原件.ceb")],
+        };
+        assert_eq!(IpcCommand::decode(wire), cmd);
+        assert_eq!(cmd.encode(), wire);
+        assert_eq!(
+            IpcCommand::decode("PATH=报告%20原件.ceb\nEND\n").paths,
+            [PathBuf::from("报告 原件.ceb")]
+        );
+    }
+
+    #[test]
+    fn large_chinese_batch_fits_the_ipc_limit() {
+        let cmd = IpcCommand {
+            mode_convert: true,
+            paths: (0..100)
+                .map(|i| PathBuf::from(format!("{}-{i}.ceb", "报".repeat(80))))
+                .collect(),
+        };
+        assert!(cmd.encode().len() <= MAX_IPC_BYTES);
+        assert_eq!(IpcCommand::decode(&cmd.encode()), cmd);
+    }
+
+    #[test]
+    fn path_argument_with_multibyte_character_at_byte_seven() {
+        assert!(
+            crate::app_state::resolve_cli_path(std::ffi::OsStr::new(
+                r"C:\文件\missing_ceb2pdf_test.ceb"
+            ))
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn path_escapes_preserve_line_boundaries_and_raw_bytes() {
+        let mut encoded = Vec::new();
+        append_encoded_path(&mut encoded, b"/tmp/\xff%20\n.ceb");
+        assert_eq!(encoded, b"/tmp/%FF%2520%0A.ceb");
+
+        let cmd = IpcCommand {
+            mode_convert: false,
+            paths: vec![
+                PathBuf::from("/tmp/报告%20\nEND\r\n.ceb"),
+                #[cfg(unix)]
+                {
+                    use std::os::unix::ffi::OsStringExt;
+                    std::ffi::OsString::from_vec(b"/tmp/\xff.ceb".to_vec()).into()
+                },
+            ],
+        };
+        let payload = cmd.encode();
+        assert!(payload.contains("PATH=/tmp/报告%2520%0AEND%0D%0A.ceb\n"));
+        #[cfg(unix)]
+        assert!(payload.contains("PATH=/tmp/%FF.ceb\n"));
+        assert_eq!(payload.matches("\nEND\n").count(), 1);
+        assert_eq!(IpcCommand::decode(&payload), cmd);
+    }
 
     #[test]
     fn ipc_command_encode_decode_roundtrip() {
@@ -611,6 +794,7 @@ mod tests {
             paths: vec![
                 PathBuf::from(r"C:\docs\WEEKEND"),
                 PathBuf::from("demo_file.ceb"),
+                PathBuf::from("文件%20原件.ceb"),
             ],
         };
         let secondary = try_handoff_or_listen_named(&ch, &sent, |_| {});

@@ -1,5 +1,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, ValueEnum};
@@ -9,8 +11,11 @@ use ceb2pdf_core::docx::DocxOptions;
 use ceb2pdf_core::pdf::PdfOptions;
 use ceb2pdf_core::toc::TocNode;
 use ceb2pdf_core::{
-    ConvertOptions, DocumentFormat, OutputFormat, convert_file_with_options, inspect_bytes,
+    ConvertOptions, DocumentFormat, OutputFormat, ProtectionKind, convert_file_with_options,
+    inspect_bytes, is_ceb_path,
 };
+
+const MAX_DIR_DEPTH: usize = 64;
 
 #[derive(Copy, Clone, Debug, ValueEnum)]
 enum CliFormat {
@@ -83,6 +88,10 @@ struct Cli {
     /// Print verbose diagnostic details (timing, MediaBox, seal placement coordinates) to stderr
     #[arg(short, long)]
     verbose: bool,
+
+    /// Number of parallel worker threads for batch conversion (1..=16)
+    #[arg(short = 'j', long, default_value_t = 1)]
+    jobs: usize,
 }
 
 fn main() -> Result<()> {
@@ -116,20 +125,33 @@ fn main() -> Result<()> {
     };
 
     let multi_inputs = files.len() > 1 || cli.inputs.iter().any(|p| p.is_dir());
-    let mut ok_count = 0usize;
-    let mut err_count = 0usize;
+    let output_dir_override = prepare_output_override(cli.output.as_deref(), multi_inputs)?;
+    let out_override = output_dir_override.as_deref();
+    if multi_inputs {
+        ceb2pdf_core::output::prepare_batch_outputs(
+            files
+                .iter()
+                .map(|input| (input.as_path(), out_override, opts.format)),
+        )?;
+    }
 
-    for input in &files {
-        let out_override = match cli.output.as_deref() {
-            Some(out) if multi_inputs => Some(out),
-            Some(out) => Some(out),
-            None => None,
-        };
+    let ok_count = AtomicUsize::new(0);
+    let err_count = AtomicUsize::new(0);
+    let next_idx = AtomicUsize::new(0);
+    let io_lock = Mutex::new(());
+    let worker_count = cli.jobs.clamp(1, 16).min(files.len());
+
+    let run_one = |input: &Path| {
         let started = std::time::Instant::now();
-        match convert_file_with_options(input, out_override, &opts) {
+        let result = if multi_inputs {
+            ceb2pdf_core::convert_file_to_directory(input, out_override, &opts)
+        } else {
+            convert_file_with_options(input, out_override, &opts)
+        };
+        match result {
             Ok(res) => {
                 let elapsed_ms = started.elapsed().as_millis();
-                ok_count += 1;
+                ok_count.fetch_add(1, Ordering::Relaxed);
                 let outs: Vec<String> = res
                     .written_files
                     .iter()
@@ -153,6 +175,7 @@ fn main() -> Result<()> {
                 } else {
                     format!(", {}", extras.join(", "))
                 };
+                let _g = io_lock.lock().unwrap_or_else(|e| e.into_inner());
                 println!(
                     "OK: {} -> {} ({} pages, {} streams{})",
                     input.display(),
@@ -200,16 +223,58 @@ fn main() -> Result<()> {
                 }
             }
             Err(e) => {
-                err_count += 1;
+                err_count.fetch_add(1, Ordering::Relaxed);
+                let _g = io_lock.lock().unwrap_or_else(|e| e.into_inner());
                 eprintln!("ERR: {}: {:#}", input.display(), e);
             }
         }
+    };
+
+    if worker_count == 1 {
+        for input in &files {
+            run_one(input);
+        }
+    } else {
+        std::thread::scope(|scope| {
+            for _ in 0..worker_count {
+                scope.spawn(|| {
+                    loop {
+                        let i = next_idx.fetch_add(1, Ordering::Relaxed);
+                        if i >= files.len() {
+                            break;
+                        }
+                        run_one(&files[i]);
+                    }
+                });
+            }
+        });
     }
 
-    if err_count > 0 {
-        bail!("Converted {} file(s), {} failed", ok_count, err_count);
+    let ok_total = ok_count.load(Ordering::Relaxed);
+    let err_total = err_count.load(Ordering::Relaxed);
+    if err_total > 0 {
+        bail!("Converted {} file(s), {} failed", ok_total, err_total);
     }
     Ok(())
+}
+
+/// Ensure multi-input `-o <dir>` targets are created as directories before conversion so
+/// `convert_file_with_options` never treats a nonexistent output directory as a single file.
+fn prepare_output_override(output: Option<&Path>, multi_inputs: bool) -> Result<Option<PathBuf>> {
+    let Some(out) = output else {
+        return Ok(None);
+    };
+    if multi_inputs {
+        if out.is_file() {
+            bail!(
+                "Output path {} is an existing file, expected a directory for multiple inputs",
+                out.display()
+            );
+        }
+        fs::create_dir_all(out)
+            .with_context(|| format!("Failed to create output directory {}", out.display()))?;
+    }
+    Ok(Some(out.to_path_buf()))
 }
 
 fn print_info(path: &Path) -> Result<()> {
@@ -235,32 +300,24 @@ fn print_info(path: &Path) -> Result<()> {
             );
         }
     }
-    let protection = match info.format {
-        DocumentFormat::Cebx => {
-            if info.is_drm {
-                "DRM-protected CEBX (DRMSecurity - NOT supported)"
-            } else if info
-                .pdf
-                .as_ref()
-                .and_then(|p| p.encrypt_filter.as_deref())
-                == Some("CEBX_LOCAL_SECURITY")
-            {
-                "Password-protected CEBX (<LocalSecurity>)"
-            } else {
-                "Non-DRM public CEBX"
-            }
+    let protection = match (info.format, info.protection_kind()) {
+        (DocumentFormat::Cebx, ProtectionKind::Drm) => {
+            "DRM-protected CEBX (DRMSecurity - NOT supported)"
         }
-        DocumentFormat::Ceb => {
-            if info.is_drm {
-                "DRM-protected (Section 10 / Apabi Rights - NOT supported)"
-            } else {
-                match info.pdf.as_ref().and_then(|p| p.encrypt_filter.as_deref()) {
-                    Some("SECURITY_CEB") => "Password-protected CEB (/Filter /SECURITY_CEB)",
-                    Some("Standard") => "Password-protected PDF (/Filter /Standard)",
-                    _ => "Non-DRM public CEB",
-                }
-            }
+        (DocumentFormat::Cebx, ProtectionKind::CebxLocalSecurity) => {
+            "Password-protected CEBX (<LocalSecurity>)"
         }
+        (DocumentFormat::Cebx, _) => "Non-DRM public CEBX",
+        (DocumentFormat::Ceb, ProtectionKind::Drm) => {
+            "DRM-protected (Section 10 / Apabi Rights - NOT supported)"
+        }
+        (DocumentFormat::Ceb, ProtectionKind::CebSecurity) => {
+            "Password-protected CEB (/Filter /SECURITY_CEB)"
+        }
+        (DocumentFormat::Ceb, ProtectionKind::PdfStandard) => {
+            "Password-protected PDF (/Filter /Standard)"
+        }
+        (DocumentFormat::Ceb, _) => "Non-DRM public CEB",
     };
     println!("Protection: {}", protection);
     if let Some(alg) = info.stream_algorithm {
@@ -312,7 +369,10 @@ fn print_info(path: &Path) -> Result<()> {
         }
     }
     if !info.toc_tree.is_empty() {
-        println!("Catalog / TOC Bookmarks ({} entries):", info.toc_entries.len());
+        println!(
+            "Catalog / TOC Bookmarks ({} entries):",
+            info.toc_entries.len()
+        );
         print_toc_nodes(&info.toc_tree, 1);
     }
     if let Some(meta) = info.metadata {
@@ -357,7 +417,7 @@ fn collect_inputs(inputs: &[PathBuf], recursive: bool) -> Result<Vec<PathBuf>> {
     let mut out = Vec::new();
     for p in inputs {
         if p.is_dir() {
-            collect_dir(p, recursive, &mut out)?;
+            collect_dir(p, recursive, 0, &mut out)?;
         } else {
             out.push(p.clone());
         }
@@ -365,21 +425,95 @@ fn collect_inputs(inputs: &[PathBuf], recursive: bool) -> Result<Vec<PathBuf>> {
     Ok(out)
 }
 
-fn collect_dir(dir: &Path, recursive: bool, out: &mut Vec<PathBuf>) -> Result<()> {
+fn collect_dir(dir: &Path, recursive: bool, depth: usize, out: &mut Vec<PathBuf>) -> Result<()> {
+    if depth > MAX_DIR_DEPTH {
+        return Ok(());
+    }
     for entry in fs::read_dir(dir).with_context(|| format!("Failed to read {}", dir.display()))? {
         let entry = entry?;
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() {
+            continue;
+        }
         let path = entry.path();
-        if path.is_dir() {
+        if ft.is_dir() {
             if recursive {
-                collect_dir(&path, true, out)?;
+                collect_dir(&path, true, depth + 1, out)?;
             }
-        } else if path
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|e| e.eq_ignore_ascii_case("ceb") || e.eq_ignore_ascii_case("cebx"))
-        {
+        } else if ft.is_file() && is_ceb_path(&path) {
             out.push(path);
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct TempDir(PathBuf);
+    impl TempDir {
+        fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!(
+                "ceb2pdf_cli_test_{}_{}",
+                name,
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn prepare_output_override_creates_dir_for_multi_inputs_and_rejects_file() {
+        let tmp = TempDir::new("out_dir");
+        let new_dir = tmp.0.join("nested_out");
+        assert!(!new_dir.exists());
+        let res = prepare_output_override(Some(&new_dir), true).unwrap();
+        assert_eq!(res.as_deref(), Some(new_dir.as_path()));
+        assert!(new_dir.is_dir());
+
+        let file = tmp.0.join("existing.txt");
+        fs::write(&file, b"hi").unwrap();
+        assert!(prepare_output_override(Some(&file), true).is_err());
+        assert!(prepare_output_override(Some(&file), false).is_ok());
+    }
+
+    #[test]
+    fn collect_dir_filters_extensions_and_respects_depth() {
+        let tmp = TempDir::new("collect");
+        fs::write(tmp.0.join("a.CEB"), b"").unwrap();
+        fs::write(tmp.0.join("b.cebx"), b"").unwrap();
+        fs::write(tmp.0.join("c.pdf"), b"").unwrap();
+        let sub = tmp.0.join("sub");
+        fs::create_dir_all(&sub).unwrap();
+        fs::write(sub.join("d.ceb"), b"").unwrap();
+
+        let mut flat = Vec::new();
+        collect_dir(&tmp.0, false, 0, &mut flat).unwrap();
+        assert_eq!(flat.len(), 2);
+
+        let mut rec = Vec::new();
+        collect_dir(&tmp.0, true, 0, &mut rec).unwrap();
+        assert_eq!(rec.len(), 3);
+
+        let mut capped = Vec::new();
+        collect_dir(&tmp.0, true, MAX_DIR_DEPTH + 1, &mut capped).unwrap();
+        assert!(capped.is_empty());
+    }
+
+    #[test]
+    fn cli_parses_jobs_flag() {
+        let cli = Cli::try_parse_from(["ceb2pdf-cli", "-j", "4", "a.ceb", "b.ceb"]).unwrap();
+        assert_eq!(cli.jobs, 4);
+        assert_eq!(cli.inputs.len(), 2);
+    }
 }

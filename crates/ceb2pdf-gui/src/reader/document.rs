@@ -7,7 +7,7 @@ use std::sync::Arc;
 use anyhow::{Context, Result, bail};
 use ceb2pdf_core::layout::extract_page_plain_text;
 use ceb2pdf_core::pdf::PdfOptions;
-use ceb2pdf_core::{CebInfo, PasswordError, convert_to_pdf_bytes, inspect_bytes};
+use ceb2pdf_core::{CebInfo, PasswordError, inspect_and_convert_to_pdf_bytes};
 use hayro::hayro_interpret::TransformExt;
 use hayro::hayro_syntax::Pdf;
 use hayro::kurbo::Affine;
@@ -16,7 +16,14 @@ use hayro::vello_cpu::{PixmapMut, RasterizerSettings, RenderContext, Resources, 
 use hayro::{RenderCache, RenderSettings, render_into};
 use slint::{Rgba8Pixel, SharedPixelBuffer};
 
-use super::font_resolver::build_interpreter_settings;
+use super::font_resolver::shared_interpreter_settings;
+
+/// Worker-local reusable rendering buffers (`vello_cpu::Resources`).
+/// (`hayro::RenderCache<'a>` borrows `&'a Pdf`, so it stays scoped to each render call.)
+#[derive(Default)]
+pub struct RenderScratch {
+    resources: Resources,
+}
 
 /// Maximum pixel dimension along either axis for full-page rendering so
 /// Slint's CPU software renderer stays responsive and avoids OOM on tall/narrow pages.
@@ -57,9 +64,7 @@ pub type RenderedPixmap = SharedPixelBuffer<Rgba8Pixel>;
 
 pub enum OpenOutcome {
     Loaded(Arc<LoadedDocument>),
-    PasswordRequired {
-        error_hint: Option<String>,
-    },
+    PasswordRequired { error_hint: Option<String> },
     UnsupportedDrm,
 }
 
@@ -103,7 +108,12 @@ impl LoadedDocument {
     }
 
     /// Use the same rounded pixel dimensions for prefetch budgeting and rasterization.
-    pub fn render_size(&self, page_idx: usize, rotation: u16, requested_scale: f32) -> (u16, u16, f32) {
+    pub fn render_size(
+        &self,
+        page_idx: usize,
+        rotation: u16,
+        requested_scale: f32,
+    ) -> (u16, u16, f32) {
         let (w, h) = self.page_size_rotated(page_idx, rotation);
         let scale = clamped_render_scale(w, h, requested_scale);
         let pixels = |pt: f32| (pt * scale).round().max(1.0) as u16;
@@ -117,6 +127,7 @@ impl LoadedDocument {
     }
 
     /// Render a single page into a premultiplied RGBA8 bitmap with optional extra CW rotation.
+    #[cfg(test)]
     pub fn render_page(
         &self,
         page_idx: usize,
@@ -124,10 +135,35 @@ impl LoadedDocument {
         extra_rotation_deg: u16,
         bg_rgba: [u8; 4],
     ) -> Result<RenderedPixmap> {
+        let mut scratch = RenderScratch::default();
+        self.render_page_with_scratch(
+            0,
+            page_idx,
+            requested_scale,
+            extra_rotation_deg,
+            bg_rgba,
+            &mut scratch,
+        )
+    }
+
+    /// Render a single page reusing worker-local `Resources`, `RenderCache`, and global `InterpreterSettings`.
+    pub fn render_page_with_scratch(
+        &self,
+        _doc_id: i32,
+        page_idx: usize,
+        requested_scale: f32,
+        extra_rotation_deg: u16,
+        bg_rgba: [u8; 4],
+        scratch: &mut RenderScratch,
+    ) -> Result<RenderedPixmap> {
         let pages = self.pdf.pages();
-        let page = pages
-            .get(page_idx)
-            .with_context(|| format!("Page index {} out of bounds (total {})", page_idx, pages.len()))?;
+        let page = pages.get(page_idx).with_context(|| {
+            format!(
+                "Page index {} out of bounds (total {})",
+                page_idx,
+                pages.len()
+            )
+        })?;
 
         let rot = extra_rotation_deg % 360;
         let (out_w, out_h, clamped_scale) = self.render_size(page_idx, rot, requested_scale);
@@ -145,14 +181,14 @@ impl LoadedDocument {
             * page.initial_transform(true).to_kurbo();
 
         let cache = RenderCache::new();
-        let interpreter_settings = build_interpreter_settings();
+        let interpreter_settings = shared_interpreter_settings();
         let render_settings = RenderSettings::default();
         let mut ctx = RenderContext::new(out_w, out_h);
 
         render_into(
             page,
             &cache,
-            &interpreter_settings,
+            interpreter_settings,
             &render_settings,
             &mut ctx,
             transform,
@@ -162,10 +198,11 @@ impl LoadedDocument {
         let mut pixels = RenderedPixmap::new(out_w.into(), out_h.into());
         let target = PixmapMut::new(out_w, out_h, pixels.make_mut_bytes())
             .context("Unexpected RGBA buffer size")?;
-        let bg_color = AlphaColor::<Srgb>::from_rgba8(bg_rgba[0], bg_rgba[1], bg_rgba[2], bg_rgba[3]);
+        let bg_color =
+            AlphaColor::<Srgb>::from_rgba8(bg_rgba[0], bg_rgba[1], bg_rgba[2], bg_rgba[3]);
         ctx.render_with(
             target,
-            &mut Resources::default(),
+            &mut scratch.resources,
             RasterizerSettings {
                 target_init: TargetInit::Clear(bg_color),
                 ..Default::default()
@@ -176,19 +213,10 @@ impl LoadedDocument {
     }
 }
 
-/// Inspect and transcode a `.ceb` / `.cebx` file completely in memory for previewing.
+/// Inspect and transcode a `.ceb` / `.cebx` file in a single parse pass in memory.
 pub fn open_document(path: &Path, pdf_opts: &PdfOptions) -> Result<OpenOutcome> {
     let raw = fs::read(path).with_context(|| format!("Failed to read {}", path.display()))?;
-    let info = inspect_bytes(&raw).with_context(|| format!("Failed to inspect {}", path.display()))?;
-
-    if info.is_drm {
-        return Ok(OpenOutcome::UnsupportedDrm);
-    }
-
-    // Do NOT short-circuit before calling `convert_to_pdf_bytes`: permission-only documents
-    // (empty user password) auto-unlock cleanly inside `StandardSecurityHandler` / `cebx`.
-    // Inspection already owns the decoded seal images used by the sidebar.
-    let (pdf_vec, _, _) = match convert_to_pdf_bytes(&raw, pdf_opts) {
+    let (info, converted) = match inspect_and_convert_to_pdf_bytes(&raw, pdf_opts) {
         Ok(res) => res,
         Err(err) => {
             if let Some(pwd_err) = err.downcast_ref::<PasswordError>() {
@@ -202,11 +230,12 @@ pub fn open_document(path: &Path, pdf_opts: &PdfOptions) -> Result<OpenOutcome> 
         }
     };
 
-    let was_password_protected = info
-        .pdf
-        .as_ref()
-        .and_then(|p| p.encrypt_filter.as_deref())
-        .is_some_and(|f| matches!(f, "SECURITY_CEB" | "Standard" | "CEBX_LOCAL_SECURITY"));
+    if info.is_drm {
+        return Ok(OpenOutcome::UnsupportedDrm);
+    }
+
+    let (pdf_vec, _) = converted.context("Failed to produce PDF bytes for preview")?;
+    let was_password_protected = info.is_password_protected();
 
     let pdf_bytes = Arc::new(pdf_vec);
     let pdf = Pdf::new(Arc::clone(&pdf_bytes))
@@ -316,7 +345,9 @@ mod tests {
 
     fn count_non_white(pm: &RenderedPixmap) -> usize {
         pm.as_bytes()
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .filter(|px| px[0] < 245 || px[1] < 245 || px[2] < 245)
             .count()
     }
@@ -351,7 +382,10 @@ mod tests {
 
     #[test]
     fn sanitize_page_size_and_scale_cap_tall_and_invalid_boxes() {
-        assert_eq!(sanitize_page_size_pt(f32::NAN, f32::INFINITY), (595.0, 842.0));
+        assert_eq!(
+            sanitize_page_size_pt(f32::NAN, f32::INFINITY),
+            (595.0, 842.0)
+        );
         assert_eq!(sanitize_page_size_pt(-10.0, 0.0), (595.0, 842.0));
         assert_eq!(sanitize_page_size_pt(50000.0, 400.0), (20_000.0, 400.0));
 
@@ -404,7 +438,11 @@ mod tests {
                 .render_page(page_idx, 1.5, 0, [255, 255, 255, 255])
                 .unwrap();
             let ink = count_non_white(&pm);
-            assert!(ink > 1000, "{file} p.{} rendered nearly blank (ink={ink})", page_idx + 1);
+            assert!(
+                ink > 1000,
+                "{file} p.{} rendered nearly blank (ink={ink})",
+                page_idx + 1
+            );
             if let Some(rect) = seal_check {
                 let reds = count_red_pixels(&pm, rect);
                 println!("{file} p.{} ink={ink} red_seal_pixels={reds}", page_idx + 1);

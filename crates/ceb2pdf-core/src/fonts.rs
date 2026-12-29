@@ -1,7 +1,7 @@
 use encoding_rs::GBK;
 
 /// Map common Chinese GBK font names used in Founder CEB files to standard cross-platform PostScript names.
-fn map_chinese_font_alias(name: &str) -> Option<&'static str> {
+pub(crate) fn map_chinese_font_alias(name: &str) -> Option<&'static str> {
     let trimmed = name.trim();
     match trimmed {
         "宋体" | "SimSun" => Some("SimSun"),
@@ -35,15 +35,14 @@ fn decode_pdf_name_bytes(name_no_slash: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(name_no_slash.len());
     let mut i = 0;
     while i < name_no_slash.len() {
-        if name_no_slash[i] == b'#' && i + 2 < name_no_slash.len() {
-            if let (Some(hi), Some(lo)) = (
-                hex_val(name_no_slash[i + 1]),
-                hex_val(name_no_slash[i + 2]),
-            ) {
-                out.push((hi << 4) | lo);
-                i += 3;
-                continue;
-            }
+        if name_no_slash[i] == b'#'
+            && i + 2 < name_no_slash.len()
+            && let (Some(hi), Some(lo)) =
+                (hex_val(name_no_slash[i + 1]), hex_val(name_no_slash[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
         }
         out.push(name_no_slash[i]);
         i += 1;
@@ -52,7 +51,7 @@ fn decode_pdf_name_bytes(name_no_slash: &[u8]) -> Vec<u8> {
 }
 
 /// Encode bytes as a valid PDF name token (without leading `/`).
-fn encode_pdf_name_bytes(bytes: &[u8]) -> Vec<u8> {
+pub(crate) fn encode_pdf_name_bytes(bytes: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(bytes.len() * 2);
     for &b in bytes {
         if (0x21..=0x7E).contains(&b) && !is_pdf_delimiter(b) && b != b'#' {
@@ -87,28 +86,28 @@ pub fn is_pdf_whitespace(b: u8) -> bool {
     matches!(b, 0x00 | 0x09 | 0x0A | 0x0C | 0x0D | 0x20)
 }
 
-/// Normalize a single PDF font name (without leading `/`).
-/// Handles optional subset prefix (`ABCDEF+...`), GBK hex names, and standard CJK aliases.
-pub fn normalize_font_name(raw_name: &[u8]) -> Option<Vec<u8>> {
-    // Only touch names that actually contain `#XX` or non-ASCII bytes.
-    if !raw_name.contains(&b'#') && raw_name.iter().all(|&b| b < 0x80) {
-        return None;
-    }
-
-    let decoded = decode_pdf_name_bytes(raw_name);
-    if decoded.iter().all(|&b| b < 0x80) {
-        return None;
-    }
-
-    // Preserve 6-letter subset prefix (e.g. "ABCDEF+") if present.
-    let (prefix, rest) = if decoded.len() > 7
+fn split_subset_prefix(decoded: &[u8]) -> (&[u8], &[u8]) {
+    if decoded.len() > 7
         && decoded[6] == b'+'
         && decoded[..6].iter().all(|b| b.is_ascii_uppercase())
     {
         (&decoded[..7], &decoded[7..])
     } else {
-        (&[][..], &decoded[..])
+        (&[][..], decoded)
+    }
+}
+
+/// Normalize a single PDF font name (without leading `/`).
+/// Handles optional subset prefix (`ABCDEF+...`), Founder/GDI `+suffix`, GBK hex names,
+/// and standard CJK/ASCII aliases.
+pub fn normalize_font_name(raw_name: &[u8]) -> Option<Vec<u8>> {
+    let decoded = if raw_name.contains(&b'#') {
+        decode_pdf_name_bytes(raw_name)
+    } else {
+        raw_name.to_vec()
     };
+
+    let (prefix, rest) = split_subset_prefix(&decoded);
 
     // If it's already valid UTF-8, still check alias map; otherwise decode as GBK.
     let (text, was_gbk) = match std::str::from_utf8(rest) {
@@ -116,10 +115,11 @@ pub fn normalize_font_name(raw_name: &[u8]) -> Option<Vec<u8>> {
         Err(_) => (GBK.decode(rest).0.into_owned(), true),
     };
 
-    // Handle optional style suffix like ",Bold" / ",Italic" / ",BoldItalic"
-    let (base, style_suffix) = match text.split_once(',') {
+    // Strip optional Founder/GDI `+suffix` (e.g. "仿宋_GB2312+ZBQDNp-1") when checking aliases.
+    let base_with_style = text.split_once('+').map_or(text.as_str(), |(b, _)| b);
+    let (base, style_suffix) = match base_with_style.split_once(',') {
         Some((b, s)) => (b, Some(s)),
-        None => (text.as_str(), None),
+        None => (base_with_style, None),
     };
 
     if let Some(alias) = map_chinese_font_alias(base) {
@@ -130,7 +130,12 @@ pub fn normalize_font_name(raw_name: &[u8]) -> Option<Vec<u8>> {
             out.push(b',');
             out.extend_from_slice(suf.as_bytes());
         }
-        return Some(encode_pdf_name_bytes(&out));
+        // Only emit if the normalized name actually differs from the input bytes.
+        let encoded = encode_pdf_name_bytes(&out);
+        if encoded.as_slice() != raw_name {
+            return Some(encoded);
+        }
+        return None;
     }
 
     if was_gbk {
@@ -143,21 +148,58 @@ pub fn normalize_font_name(raw_name: &[u8]) -> Option<Vec<u8>> {
     None
 }
 
+fn contains_font_key(buf: &[u8]) -> bool {
+    buf.windows(9)
+        .any(|w| w == b"/BaseFont" || w == b"/FontName")
+}
+
 /// Normalize `/BaseFont /...` and `/FontName /...` tokens inside a non-stream PDF object slice.
+/// Skips PDF literal strings `(...)` and `%` comments so string values are never modified.
 pub fn normalize_font_names_in_object(obj_bytes: &[u8]) -> Vec<u8> {
+    if !contains_font_key(obj_bytes) {
+        return obj_bytes.to_vec();
+    }
+
     let mut out = Vec::with_capacity(obj_bytes.len());
     let mut i = 0;
     while i < obj_bytes.len() {
-        let matched_key = if obj_bytes[i..].starts_with(b"/BaseFont") {
-            Some(9usize)
-        } else if obj_bytes[i..].starts_with(b"/FontName") {
-            Some(9usize)
-        } else {
-            None
-        };
+        let b = obj_bytes[i];
+        // Skip PDF comments (`%` until EOL)
+        if b == b'%' {
+            let start = i;
+            while i < obj_bytes.len() && obj_bytes[i] != b'\n' && obj_bytes[i] != b'\r' {
+                i += 1;
+            }
+            out.extend_from_slice(&obj_bytes[start..i]);
+            continue;
+        }
+        // Skip PDF literal strings `(...)` respecting escapes and nested parens
+        if b == b'(' {
+            let start = i;
+            let mut depth = 1usize;
+            i += 1;
+            while i < obj_bytes.len() && depth > 0 {
+                match obj_bytes[i] {
+                    b'\\' => i = (i + 2).min(obj_bytes.len()),
+                    b'(' => {
+                        depth += 1;
+                        i += 1;
+                    }
+                    b')' => {
+                        depth -= 1;
+                        i += 1;
+                    }
+                    _ => i += 1,
+                }
+            }
+            out.extend_from_slice(&obj_bytes[start..i]);
+            continue;
+        }
 
-        if let Some(klen) = matched_key {
-            let after_key = i + klen;
+        let is_font_key =
+            obj_bytes[i..].starts_with(b"/BaseFont") || obj_bytes[i..].starts_with(b"/FontName");
+        if is_font_key {
+            let after_key = i + 9;
             if after_key < obj_bytes.len()
                 && (is_pdf_whitespace(obj_bytes[after_key]) || obj_bytes[after_key] == b'/')
             {
@@ -184,7 +226,7 @@ pub fn normalize_font_names_in_object(obj_bytes: &[u8]) -> Vec<u8> {
                 }
             }
         }
-        out.push(obj_bytes[i]);
+        out.push(b);
         i += 1;
     }
     out
@@ -196,5 +238,48 @@ pub fn display_font_name(raw_name: &[u8]) -> String {
     match std::str::from_utf8(&decoded) {
         Ok(s) => s.to_string(),
         Err(_) => GBK.decode(&decoded).0.into_owned(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_ascii_and_gbk_and_founder_suffix_aliases() {
+        assert_eq!(
+            normalize_font_name(b"FangSong_GB2312").as_deref(),
+            Some(b"FangSong".as_slice())
+        );
+        assert_eq!(
+            normalize_font_name(b"ABCDEF+KaiTi_GB2312,Bold").as_deref(),
+            Some(b"ABCDEF+KaiTi,Bold".as_slice())
+        );
+        // Already canonical name should return None.
+        assert_eq!(normalize_font_name(b"SimSun"), None);
+        // GBK-encoded #XX name for 仿宋_GB2312
+        let (gbk, _, _) = GBK.encode("仿宋_GB2312");
+        let encoded = encode_pdf_name_bytes(&gbk);
+        assert_eq!(
+            normalize_font_name(&encoded).as_deref(),
+            Some(b"FangSong".as_slice())
+        );
+        // Founder GDI +suffix
+        let (gbk2, _, _) = GBK.encode("仿宋_GB2312+ZBQDNp-1");
+        let encoded2 = encode_pdf_name_bytes(&gbk2);
+        assert_eq!(
+            normalize_font_name(&encoded2).as_deref(),
+            Some(b"FangSong".as_slice())
+        );
+    }
+
+    #[test]
+    fn normalize_in_object_skips_strings_and_comments() {
+        let obj = b"<< /Title (/BaseFont /FangSong_GB2312) % /FontName /KaiTi_GB2312\n /BaseFont /FangSong_GB2312 >>";
+        let out = normalize_font_names_in_object(obj);
+        let s = String::from_utf8(out).unwrap();
+        assert!(s.contains("/Title (/BaseFont /FangSong_GB2312)"));
+        assert!(s.contains("% /FontName /KaiTi_GB2312"));
+        assert!(s.ends_with("/BaseFont /FangSong >>"));
     }
 }

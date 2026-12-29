@@ -50,34 +50,93 @@ pub fn pick_folder(title: &str, parent_x11_id: Option<u32>) -> PickOutcome<PathB
     }
 }
 
+/// Normalize Windows paths by converting `/` to `\` and stripping verbatim `\\?\`
+/// prefixes from local drive paths (`\\?\C:\...` -> `C:\...`).
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn normalize_win_path_str(raw: &str) -> String {
+    let mut s = raw.replace('/', "\\");
+    if let Some(rest) = s.strip_prefix(r"\\?\")
+        && rest.len() >= 3
+        && rest.as_bytes()[0].is_ascii_alphabetic()
+        && rest.as_bytes()[1] == b':'
+        && rest.as_bytes()[2] == b'\\'
+    {
+        s = rest.to_string();
+    } else if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        s = format!(r"\\{}", rest);
+    }
+    s
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn normalize_win_path(path: &Path) -> PathBuf {
+    let raw = path.to_string_lossy();
+    let norm = normalize_win_path_str(&raw);
+    if norm == raw.as_ref() {
+        path.to_path_buf()
+    } else {
+        PathBuf::from(norm)
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub(crate) fn normalize_win_path(path: &Path) -> PathBuf {
+    path.to_path_buf()
+}
+
+/// Spawn a detached helper command on Linux and reap its exit status on a background
+/// thread so short-lived launchers like `xdg-open` never linger as zombie processes.
+#[cfg(target_os = "linux")]
+fn spawn_reaped(mut cmd: Command, label: &str) -> bool {
+    match cmd.spawn() {
+        Ok(mut child) => {
+            let label = label.to_string();
+            let _ = std::thread::Builder::new()
+                .name("reap-launcher".to_string())
+                .spawn(move || {
+                    if let Err(e) = child.wait() {
+                        log_debug!("dialog", "wait({label}) failed: {e}");
+                    }
+                });
+            true
+        }
+        Err(e) => {
+            log_warn!("dialog", "{label} spawn failed: {e}");
+            false
+        }
+    }
+}
+
 /// Open a generated file with the OS default application (PDF viewer / Word / WPS).
 pub fn open_file(path: &Path) {
+    let path = normalize_win_path(path);
     log_debug!("dialog", "open_file: {}", path.display());
     #[cfg(target_os = "windows")]
     {
-        if let Err(e) = Command::new("explorer.exe").arg(path).spawn() {
+        if let Err(e) = Command::new("explorer.exe").arg(&path).spawn() {
             log_warn!("dialog", "explorer.exe spawn failed: {}", e);
         }
     }
 
     #[cfg(target_os = "macos")]
     {
-        if let Err(e) = Command::new("open").arg(path).spawn() {
+        if let Err(e) = Command::new("open").arg(&path).spawn() {
             log_warn!("dialog", "open spawn failed: {}", e);
         }
     }
 
     #[cfg(target_os = "linux")]
     {
-        if let Err(e) = Command::new("xdg-open").arg(path).spawn() {
-            log_warn!("dialog", "xdg-open spawn failed: {}", e);
-        }
+        let mut cmd = Command::new("xdg-open");
+        cmd.arg(&path);
+        spawn_reaped(cmd, "xdg-open");
     }
 }
 
 /// Reveal and highlight a file in the native OS file manager
 /// (Windows Explorer, macOS Finder, UOS DDE File Manager, Kylin Peony, or xdg-open).
 pub fn reveal_in_file_manager(path: &Path) {
+    let path = normalize_win_path(path);
     log_debug!("dialog", "reveal_in_file_manager: {}", path.display());
     #[cfg(target_os = "windows")]
     {
@@ -92,7 +151,7 @@ pub fn reveal_in_file_manager(path: &Path) {
 
     #[cfg(target_os = "macos")]
     {
-        if let Err(e) = Command::new("open").arg("-R").arg(path).spawn() {
+        if let Err(e) = Command::new("open").arg("-R").arg(&path).spawn() {
             log_warn!("dialog", "open -R failed: {}", e);
         }
     }
@@ -100,27 +159,21 @@ pub fn reveal_in_file_manager(path: &Path) {
     #[cfg(target_os = "linux")]
     {
         // UOS 20 DDE file manager
-        if Command::new("dde-file-manager")
-            .arg("--show-item")
-            .arg(path)
-            .spawn()
-            .is_ok()
-        {
+        let mut dde = Command::new("dde-file-manager");
+        dde.arg("--show-item").arg(&path);
+        if spawn_reaped(dde, "dde-file-manager") {
             return;
         }
         // Kylin V10 SP1 UKUI Peony file manager
-        if Command::new("peony")
-            .arg("--show-items")
-            .arg(path)
-            .spawn()
-            .is_ok()
-        {
+        let mut peony = Command::new("peony");
+        peony.arg("--show-items").arg(&path);
+        if spawn_reaped(peony, "peony") {
             return;
         }
         if let Some(parent) = path.parent() {
-            if let Err(e) = Command::new("xdg-open").arg(parent).spawn() {
-                log_warn!("dialog", "xdg-open parent dir failed: {}", e);
-            }
+            let mut xdg = Command::new("xdg-open");
+            xdg.arg(parent);
+            spawn_reaped(xdg, "xdg-open parent");
         }
     }
 }
@@ -260,7 +313,7 @@ fn run_picker_cmd(
     backend: &str,
     cmd: &mut Command,
     strict_exit_codes: bool,
-) -> PickOutcome<String> {
+) -> PickOutcome<Vec<u8>> {
     let started = std::time::Instant::now();
     let out = match cmd.output() {
         Ok(o) => o,
@@ -272,8 +325,12 @@ fn run_picker_cmd(
     let elapsed_ms = started.elapsed().as_millis();
     let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
     if out.status.success() {
-        let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
-        if stdout.trim().is_empty() {
+        let stdout = out.stdout;
+        let line_count = stdout
+            .split(|&b| b == b'\n')
+            .filter(|line| !trim_ascii_ws(line).is_empty())
+            .count();
+        if line_count == 0 {
             log_info!(
                 "dialog",
                 "picker={} exit=0 elapsed={}ms outcome=Cancelled(empty)",
@@ -282,7 +339,6 @@ fn run_picker_cmd(
             );
             return PickOutcome::Cancelled;
         }
-        let line_count = stdout.lines().filter(|s| !s.trim().is_empty()).count();
         log_info!(
             "dialog",
             "picker={} exit=0 elapsed={}ms outcome=Selected({})",
@@ -386,7 +442,7 @@ fn is_benign_gui_stderr(stderr: &str) -> bool {
 }
 
 #[cfg(target_os = "linux")]
-fn try_self_gtk_dialog(mode: &str, title: &str, dir: &str) -> PickOutcome<String> {
+fn try_self_gtk_dialog(mode: &str, title: &str, dir: &str) -> PickOutcome<Vec<u8>> {
     let Ok(exe) = std::env::current_exe() else {
         return PickOutcome::Unavailable;
     };
@@ -476,7 +532,7 @@ sys.exit(2)
 "#;
 
 #[cfg(target_os = "linux")]
-fn try_python_dialog(mode: &str, title: &str, dir: &str) -> PickOutcome<String> {
+fn try_python_dialog(mode: &str, title: &str, dir: &str) -> PickOutcome<Vec<u8>> {
     let mut cmd = Command::new("python3");
     cmd.env("GTK_USE_PORTAL", "0")
         .args(["-c", PYTHON_PICKER_SCRIPT, mode, title, dir]);
@@ -485,12 +541,33 @@ fn try_python_dialog(mode: &str, title: &str, dir: &str) -> PickOutcome<String> 
 }
 
 #[cfg(target_os = "linux")]
-fn parse_lines(stdout: String) -> PickOutcome<Vec<PathBuf>> {
+fn trim_ascii_ws(mut bytes: &[u8]) -> &[u8] {
+    while let Some((&first, rest)) = bytes.split_first() {
+        if first.is_ascii_whitespace() {
+            bytes = rest;
+        } else {
+            break;
+        }
+    }
+    while let Some((&last, rest)) = bytes.split_last() {
+        if last.is_ascii_whitespace() {
+            bytes = rest;
+        } else {
+            break;
+        }
+    }
+    bytes
+}
+
+#[cfg(target_os = "linux")]
+fn parse_lines(stdout: Vec<u8>) -> PickOutcome<Vec<PathBuf>> {
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
     let paths: Vec<PathBuf> = stdout
-        .lines()
-        .map(str::trim)
+        .split(|&b| b == b'\n')
+        .map(trim_ascii_ws)
         .filter(|s| !s.is_empty())
-        .map(PathBuf::from)
+        .map(|s| PathBuf::from(OsString::from_vec(s.to_vec())))
         .collect();
     if paths.is_empty() {
         PickOutcome::Cancelled
@@ -575,13 +652,15 @@ fn try_cli_pick_files(parent_x11_id: Option<u32>) -> PickOutcome<Vec<PathBuf>> {
 
 #[cfg(target_os = "linux")]
 fn try_cli_pick_folder(title: &str, parent_x11_id: Option<u32>) -> PickOutcome<PathBuf> {
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
     let dir = start_dir();
-    let parse_one = |s: String| {
-        let p = s.trim();
+    let parse_one = |s: Vec<u8>| {
+        let p = trim_ascii_ws(&s);
         if p.is_empty() {
             PickOutcome::Cancelled
         } else {
-            PickOutcome::Selected(PathBuf::from(p))
+            PickOutcome::Selected(PathBuf::from(OsString::from_vec(p.to_vec())))
         }
     };
 
@@ -662,5 +741,25 @@ libpng warning: iCCP: known incorrect sRGB profile";
         assert!(!is_benign_gui_stderr(
             "Gtk-WARNING **: theme issue\nFatal: segmentation fault"
         ));
+    }
+
+    #[test]
+    fn normalize_win_path_strips_verbatim_prefix_and_normalizes_slashes() {
+        assert_eq!(
+            super::normalize_win_path_str(r"\\?\C:\Users\test/doc.ceb"),
+            r"C:\Users\test\doc.ceb"
+        );
+        assert_eq!(
+            super::normalize_win_path_str(r"\\?\UNC\server\share/doc.ceb"),
+            r"\\server\share\doc.ceb"
+        );
+        assert_eq!(
+            super::normalize_win_path_str(r"D:/work/file.pdf"),
+            r"D:\work\file.pdf"
+        );
+        assert_eq!(
+            super::normalize_win_path_str(r"\\?\Volume{abc}\foo.ceb"),
+            r"\\?\Volume{abc}\foo.ceb"
+        );
     }
 }

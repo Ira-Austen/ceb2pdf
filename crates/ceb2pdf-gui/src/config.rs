@@ -1,5 +1,6 @@
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Portable user preferences stored in `ceb2pdf.ini` right beside the executable
 /// (or beside `ceb2pdf.app` on macOS so the signed bundle stays untouched).
@@ -49,38 +50,116 @@ pub fn portable_dir() -> Option<PathBuf> {
     // On macOS, keep ceb2pdf.ini / logs beside ceb2pdf.app rather than inside the signed bundle.
     if cfg!(target_os = "macos")
         && dir.file_name().and_then(|n| n.to_str()) == Some("MacOS")
+        && let Some(contents) = dir.parent()
+        && contents.file_name().and_then(|n| n.to_str()) == Some("Contents")
+        && let Some(app_bundle) = contents.parent()
+        && app_bundle
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("app"))
+        && let Some(bundle_parent) = app_bundle.parent()
     {
-        if let Some(contents) = dir.parent() {
-            if contents.file_name().and_then(|n| n.to_str()) == Some("Contents") {
-                if let Some(app_bundle) = contents.parent() {
-                    if app_bundle
-                        .extension()
-                        .and_then(|e| e.to_str())
-                        .is_some_and(|e| e.eq_ignore_ascii_case("app"))
-                    {
-                        if let Some(bundle_parent) = app_bundle.parent() {
-                            dir = bundle_parent.to_path_buf();
-                        }
-                    }
-                }
-            }
-        }
+        dir = bundle_parent.to_path_buf();
     }
 
     // On Linux portable archives (<pkg>/bin/ceb2pdf + <pkg>/run.sh), place config & logs at <pkg>/.
-    if cfg!(target_os = "linux") && dir.file_name().and_then(|n| n.to_str()) == Some("bin") {
-        if let Some(pkg_root) = dir.parent() {
-            if pkg_root.join("run.sh").exists() {
-                dir = pkg_root.to_path_buf();
-            }
-        }
+    if cfg!(target_os = "linux")
+        && dir.file_name().and_then(|n| n.to_str()) == Some("bin")
+        && let Some(pkg_root) = dir.parent()
+        && pkg_root.join("run.sh").exists()
+    {
+        dir = pkg_root.to_path_buf();
     }
 
     Some(dir)
 }
 
+fn is_system_install_dir(dir: &Path) -> bool {
+    let s = dir
+        .to_string_lossy()
+        .replace('\\', "/")
+        .to_ascii_lowercase();
+    if cfg!(target_os = "macos") && (s == "/applications" || s.starts_with("/applications/")) {
+        return true;
+    }
+    if cfg!(target_os = "linux")
+        && (s.starts_with("/usr/") || s.starts_with("/opt/") || s == "/usr" || s == "/opt")
+    {
+        return true;
+    }
+    if cfg!(target_os = "windows")
+        && (s.contains("/program files/") || s.contains("/program files (x86)/"))
+    {
+        return true;
+    }
+    false
+}
+
+fn standard_config_dir() -> Option<PathBuf> {
+    if cfg!(target_os = "windows") {
+        std::env::var_os("APPDATA")
+            .filter(|s| !s.is_empty())
+            .map(|p| PathBuf::from(p).join("ceb2pdf"))
+    } else if cfg!(target_os = "macos") {
+        std::env::var_os("HOME")
+            .filter(|s| !s.is_empty())
+            .map(|p| PathBuf::from(p).join("Library/Application Support/ceb2pdf"))
+    } else {
+        std::env::var_os("XDG_CONFIG_HOME")
+            .filter(|s| !s.is_empty())
+            .map(|p| PathBuf::from(p).join("ceb2pdf"))
+            .or_else(|| {
+                std::env::var_os("HOME")
+                    .filter(|s| !s.is_empty())
+                    .map(|p| PathBuf::from(p).join(".config/ceb2pdf"))
+            })
+    }
+}
+
+fn dir_is_writable(dir: &Path) -> bool {
+    static PROBE_SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = PROBE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let probe = dir.join(format!(
+        ".ceb2pdf-write-probe-{}-{}",
+        std::process::id(),
+        seq
+    ));
+    if fs::write(&probe, b"").is_ok() {
+        let _ = fs::remove_file(&probe);
+        true
+    } else {
+        false
+    }
+}
+
 pub fn config_path() -> Option<PathBuf> {
-    portable_dir().map(|d| d.join("ceb2pdf.ini"))
+    if let Some(pdir) = portable_dir()
+        && !is_system_install_dir(&pdir)
+        && dir_is_writable(&pdir)
+    {
+        return Some(pdir.join("ceb2pdf.ini"));
+    }
+    standard_config_dir().map(|d| d.join("ceb2pdf.ini"))
+}
+
+fn write_atomic(path: &Path, content: &str) -> std::io::Result<()> {
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_file_name(format!("ceb2pdf.ini.tmp.{}.{}", std::process::id(), seq));
+    if let Err(err) = fs::write(&tmp, content) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
+    if fs::rename(&tmp, path).is_err() {
+        let _ = fs::remove_file(&tmp);
+        fs::write(path, content)?;
+    }
+    Ok(())
 }
 
 impl AppConfig {
@@ -88,10 +167,10 @@ impl AppConfig {
         let path = config_path();
         let mut cfg = Self::default();
 
-        if let Some(ref p) = path {
-            if let Ok(content) = fs::read_to_string(p) {
-                cfg.apply_ini(&content, true);
-            }
+        if let Some(ref p) = path
+            && let Ok(content) = fs::read_to_string(p)
+        {
+            cfg.apply_ini(&content, true);
         }
 
         (cfg, path)
@@ -153,10 +232,10 @@ impl AppConfig {
                     }
                 }
                 "worker_threads" => {
-                    if let Ok(v) = val.parse::<i32>() {
-                        if v >= 1 {
-                            self.worker_threads = Some(v);
-                        }
+                    if let Ok(v) = val.parse::<i32>()
+                        && v >= 1
+                    {
+                        self.worker_threads = Some(v);
                     }
                 }
                 "log_level" => {
@@ -222,7 +301,7 @@ impl AppConfig {
 
     pub fn save(&self) -> Option<PathBuf> {
         let path = config_path()?;
-        fs::write(&path, self.to_ini_string()).ok()?;
+        write_atomic(&path, &self.to_ini_string()).ok()?;
         Some(path)
     }
 }
@@ -257,5 +336,15 @@ mod tests {
         assert_eq!(parsed.output_format_index, 1);
         assert!(!parsed.single_instance);
         assert!(!parsed.reader_sidebar_open);
+    }
+
+    #[test]
+    fn write_atomic_persists_content_cleanly() {
+        let dir = std::env::temp_dir().join(format!("ceb2pdf_cfg_atomic_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let target = dir.join("ceb2pdf.ini");
+        write_atomic(&target, "theme_mode=2\n").unwrap();
+        assert_eq!(fs::read_to_string(&target).unwrap(), "theme_mode=2\n");
+        let _ = fs::remove_dir_all(&dir);
     }
 }

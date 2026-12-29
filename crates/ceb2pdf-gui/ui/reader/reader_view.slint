@@ -15,13 +15,9 @@ import {
     IconFitWidth,
     IconGrid,
     IconList,
-    IconMoon,
-    IconPlus,
     IconRotateCw,
     IconSidebar,
     IconStamp,
-    IconSun,
-    IconMonitor,
     IconZoomIn,
     IconZoomOut,
 } from "../components/icons.slint";
@@ -32,7 +28,10 @@ import {
     ReaderThumbItem,
     TocPreviewItem,
 } from "types.slint";
+import { ReaderTabBar } from "tab_bar.slint";
 import { ThumbnailSidebarPane } from "thumbnail_sidebar.slint";
+import { TocSidebarPane } from "toc_sidebar.slint";
+import { SealsSidebarPane } from "seals_sidebar.slint";
 import { ZoomDropdownMenu } from "zoom_menu.slint";
 
 component ToolIconBtn inherits Rectangle {
@@ -92,7 +91,7 @@ export component ReaderView inherits Rectangle {
     in property <bool> sidebar-open: true;
     in property <int> sidebar-tab: 0; // 0=Thumbs, 1=Toc, 2=Seals
 
-    // Content Models
+    // Content Models (pages is virtualized to retain window with explicit y-offset)
     in property <[ReaderPageSlot]> pages: [];
     in property <[ReaderThumbItem]> thumbs: [];
     in property <[TocPreviewItem]> toc-items: [];
@@ -110,7 +109,7 @@ export component ReaderView inherits Rectangle {
     in property <bool> toast-visible: false;
     in property <bool> toast-has-output: false;
 
-    // Password Unlock Input (local transient state)
+    // Local transient state
     property <string> unlock-password: "";
     property <bool> show-unlock-password: false;
     property <string> page-input-text: "1";
@@ -145,6 +144,20 @@ export component ReaderView inherits Rectangle {
     callback toast-reveal-output();
     callback dismiss-toast();
 
+    // Coalesce back-to-back width/height changes during diagonal resizes into one event.
+    resize-coalesce-timer := Timer {
+        interval: 16ms;
+        running: false;
+        triggered => {
+            self.running = false;
+            root.viewport-changed(
+                max(0.0, -canvas-flick.content-y / 1px),
+                canvas-host.height / 1px,
+                canvas-host.width / 1px
+            );
+        }
+    }
+
     init => {
         if (root.shortcuts-enabled) {
             focus-scope.focus();
@@ -152,7 +165,7 @@ export component ReaderView inherits Rectangle {
     }
 
     changed shortcuts-enabled => {
-        if (root.shortcuts-enabled && root.doc-status == 1) {
+        if (root.shortcuts-enabled && root.doc-status != 2) {
             focus-scope.focus();
         } else if (!root.shortcuts-enabled) {
             root.zoom-menu-open = false;
@@ -200,6 +213,11 @@ export component ReaderView inherits Rectangle {
         }
     }
 
+    function scroll-by-px(delta: length) {
+        let max-y = max(0px, canvas-flick.content-height - canvas-flick.height);
+        canvas-flick.content-y = clamp(canvas-flick.content-y - delta, -max-y, 0px);
+    }
+
     background: Theme.dark-mode ? #14161B : #E8ECF2;
 
     focus-scope := FocusScope {
@@ -228,19 +246,55 @@ export component ReaderView inherits Rectangle {
                 }
                 return reject;
             }
-            if (root.doc-status != 1 || root.page-input-focused) {
+            if (root.page-input-focused) {
                 return reject;
             }
-            if (ev.modifiers.control && (ev.text == "=" || ev.text == "+")) {
-                root.zoom-in();
+            if (ev.modifiers.control || ev.modifiers.meta) {
+                if (ev.text == "o" || ev.text == "O") {
+                    root.open-file-dialog();
+                    return accept;
+                }
+                if (ev.text == "w" || ev.text == "W") {
+                    if (root.has-doc) {
+                        root.close-tab(root.active-tab-id);
+                        return accept;
+                    }
+                    return reject;
+                }
+                if (root.doc-status != 1) {
+                    return reject;
+                }
+                if (ev.text == "c" || ev.text == "C") {
+                    root.copy-current-page();
+                    return accept;
+                }
+                if (ev.text == "=" || ev.text == "+") {
+                    root.zoom-in();
+                    return accept;
+                }
+                if (ev.text == "-") {
+                    root.zoom-out();
+                    return accept;
+                }
+                if (ev.text == "0") {
+                    root.set-fit-mode(0);
+                    return accept;
+                }
+            }
+            if (root.doc-status != 1) {
+                return reject;
+            }
+            if (ev.text == Key.DownArrow) {
+                root.scroll-by-px(84px);
                 return accept;
             }
-            if (ev.modifiers.control && ev.text == "-") {
-                root.zoom-out();
+            if (ev.text == Key.UpArrow) {
+                root.scroll-by-px(-84px);
                 return accept;
             }
-            if (ev.modifiers.control && ev.text == "0") {
-                root.set-fit-mode(0);
+            if (ev.text == " ") {
+                let step = max(120px, canvas-flick.height * 0.85);
+                root.scroll-by-px(ev.modifiers.shift ? -step : step);
                 return accept;
             }
             if (ev.text == Key.PageDown || ev.text == Key.RightArrow) {
@@ -265,189 +319,19 @@ export component ReaderView inherits Rectangle {
         VerticalLayout {
             spacing: 0px;
 
-            // ============================================================
-            // 1. TOP MULTI-DOCUMENT TAB BAR (40px, WPS PDF style)
-            // ============================================================
-            Rectangle {
-                height: 40px;
-                vertical-stretch: 0;
-                background: Theme.sidebar-bg;
-
-                Rectangle {
-                    x: 0px;
-                    y: parent.height - 1px;
-                    width: parent.width;
-                    height: 1px;
-                    background: Theme.sidebar-divider;
-                }
-
-                HorizontalLayout {
-                    padding-left: 10px;
-                    padding-right: 10px;
-                    spacing: 6px;
-
-                    // Scrollable tab strip + pinned "+" button
-                    HorizontalLayout {
-                        horizontal-stretch: 1;
-                        min-width: 0px;
-                        spacing: 4px;
-
-                        Rectangle {
-                            horizontal-stretch: 1;
-                            min-width: 0px;
-                            clip: true;
-
-                            tab-flick := Flickable {
-                                x: 0px;
-                                y: 0px;
-                                width: parent.width;
-                                height: parent.height;
-                                content-width: max(self.width, tab-row.preferred-width);
-                                content-height: self.height;
-
-                                tab-row := HorizontalLayout {
-                                    padding-top: 8px;
-                                    spacing: 4px;
-                                    alignment: start;
-
-                                    for tab in root.tabs : Rectangle {
-                                        height: 32px;
-                                        min-width: 112px;
-                                        max-width: 210px;
-                                        border-top-left-radius: 7px;
-                                        border-top-right-radius: 7px;
-                                        background: tab.id == root.active-tab-id
-                                            ? Theme.window-bg
-                                            : (tab-ta.has-hover ? Theme.sidebar-item-hover : transparent);
-                                        border-width: tab.id == root.active-tab-id ? 1px : 0px;
-                                        border-color: Theme.sidebar-divider;
-
-                                        tab-ta := TouchArea {
-                                            mouse-cursor: pointer;
-                                            clicked => { root.switch-tab(tab.id); }
-                                        }
-
-                                        HorizontalLayout {
-                                            padding-left: 9px;
-                                            padding-right: 6px;
-                                            spacing: 6px;
-
-                                            VerticalLayout {
-                                                alignment: center;
-                                                Rectangle {
-                                                    height: 16px;
-                                                    border-radius: 3px;
-                                                    background: tab.format-badge == "CEBX"
-                                                        ? (Theme.dark-mode ? #4E55B0 : #5258C4)
-                                                        : (Theme.dark-mode ? #4A5264 : #6B7587);
-                                                    HorizontalLayout {
-                                                        padding-left: 4px;
-                                                        padding-right: 4px;
-                                                        Text {
-                                                            text: tab.format-badge;
-                                                            font-size: 9px;
-                                                            font-weight: 600;
-                                                            color: #FFFFFF;
-                                                            vertical-alignment: center;
-                                                        }
-                                                    }
-                                                }
-                                            }
-
-                                            Text {
-                                                text: tab.title;
-                                                font-size: 12px;
-                                                font-weight: tab.id == root.active-tab-id ? 500 : 400;
-                                                color: tab.id == root.active-tab-id ? Theme.text-primary : Theme.text-secondary;
-                                                horizontal-stretch: 1;
-                                                min-width: 0px;
-                                                overflow: elide;
-                                                vertical-alignment: center;
-                                            }
-
-                                            VerticalLayout {
-                                                alignment: center;
-                                                Rectangle {
-                                                    width: 20px;
-                                                    height: 20px;
-                                                    border-radius: 4px;
-                                                    background: close-ta.has-hover ? Theme.sidebar-item-active : transparent;
-                                                    IconClose {
-                                                        width: 12px;
-                                                        height: 12px;
-                                                        x: 4px;
-                                                        y: 4px;
-                                                        color: Theme.text-muted;
-                                                    }
-                                                    close-ta := TouchArea {
-                                                        mouse-cursor: pointer;
-                                                        clicked => { root.close-tab(tab.id); }
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-
-                        // "+" open new document button (pinned right of tab strip)
-                        VerticalLayout {
-                            alignment: center;
-                            ToolIconBtn {
-                                clicked => { root.open-file-dialog(); }
-                                IconPlus {
-                                    width: 17px;
-                                    height: 17px;
-                                    color: Theme.text-secondary;
-                                }
-                            }
-                        }
-                    }
-
-                    // Right controls: Theme Toggle + Switch to Batch Converter
-                    HorizontalLayout {
-                        horizontal-stretch: 0;
-                        spacing: 6px;
-                        alignment: end;
-
-                        VerticalLayout {
-                            alignment: center;
-                            ToolIconBtn {
-                                clicked => { root.cycle-theme-mode(); }
-                                if root.theme-mode == 0 : IconMonitor {
-                                    width: 17px; height: 17px;
-                                    color: Theme.text-secondary;
-                                }
-                                if root.theme-mode == 1 : IconSun {
-                                    width: 17px; height: 17px;
-                                    color: Theme.warning-text;
-                                }
-                                if root.theme-mode == 2 : IconMoon {
-                                    width: 17px; height: 17px;
-                                    color: Theme.accent;
-                                }
-                            }
-                        }
-
-                        VerticalLayout {
-                            alignment: center;
-                            SoftButton {
-                                label: root.batch-count > 0
-                                    ? ("批量转换 (" + root.batch-count + ")")
-                                    : "批量转换";
-                                height: 28px;
-                                min-width: 82px;
-                                clicked => { root.switch-to-converter(); }
-                            }
-                        }
-                    }
-                }
+            ReaderTabBar {
+                tabs: root.tabs;
+                active-tab-id: root.active-tab-id;
+                theme-mode: root.theme-mode;
+                batch-count: root.batch-count;
+                switch-tab(id) => { focus-scope.focus(); root.switch-tab(id); }
+                close-tab(id) => { focus-scope.focus(); root.close-tab(id); }
+                open-file-dialog => { focus-scope.focus(); root.open-file-dialog(); }
+                cycle-theme-mode => { focus-scope.focus(); root.cycle-theme-mode(); }
+                switch-to-converter => { root.switch-to-converter(); }
             }
 
-            // ============================================================
-            // 2. READER TOOLBAR (48px)
-            // ============================================================
+            // READER TOOLBAR (48px)
             Rectangle {
                 height: 48px;
                 vertical-stretch: 0;
@@ -476,10 +360,7 @@ export component ReaderView inherits Rectangle {
                             ToolIconBtn {
                                 enabled: root.has-doc;
                                 active: root.sidebar-open && root.has-doc;
-                                clicked => {
-                                    focus-scope.focus();
-                                    root.toggle-sidebar();
-                                }
+                                clicked => { focus-scope.focus(); root.toggle-sidebar(); }
                                 IconSidebar {
                                     width: 18px; height: 18px;
                                     color: (root.sidebar-open && root.has-doc) ? Theme.accent : Theme.text-secondary;
@@ -496,14 +377,8 @@ export component ReaderView inherits Rectangle {
                             alignment: center;
                             ToolIconBtn {
                                 enabled: root.doc-status == 1 && root.current-page > 1;
-                                clicked => {
-                                    focus-scope.focus();
-                                    root.goto-page(root.current-page - 1);
-                                }
-                                IconChevronLeft {
-                                    width: 17px; height: 17px;
-                                    color: Theme.text-primary;
-                                }
+                                clicked => { focus-scope.focus(); root.goto-page(root.current-page - 1); }
+                                IconChevronLeft { width: 17px; height: 17px; color: Theme.text-primary; }
                             }
                         }
 
@@ -554,14 +429,8 @@ export component ReaderView inherits Rectangle {
                             alignment: center;
                             ToolIconBtn {
                                 enabled: root.doc-status == 1 && root.current-page < root.page-count;
-                                clicked => {
-                                    focus-scope.focus();
-                                    root.goto-page(root.current-page + 1);
-                                }
-                                IconChevronRight {
-                                    width: 17px; height: 17px;
-                                    color: Theme.text-primary;
-                                }
+                                clicked => { focus-scope.focus(); root.goto-page(root.current-page + 1); }
+                                IconChevronRight { width: 17px; height: 17px; color: Theme.text-primary; }
                             }
                         }
                     }
@@ -577,11 +446,8 @@ export component ReaderView inherits Rectangle {
                             alignment: center;
                             ToolIconBtn {
                                 enabled: root.doc-status == 1;
-                                clicked => { root.zoom-out(); }
-                                IconZoomOut {
-                                    width: 18px; height: 18px;
-                                    color: Theme.text-primary;
-                                }
+                                clicked => { focus-scope.focus(); root.zoom-out(); }
+                                IconZoomOut { width: 18px; height: 18px; color: Theme.text-primary; }
                             }
                         }
 
@@ -639,11 +505,8 @@ export component ReaderView inherits Rectangle {
                             alignment: center;
                             ToolIconBtn {
                                 enabled: root.doc-status == 1;
-                                clicked => { root.zoom-in(); }
-                                IconZoomIn {
-                                    width: 18px; height: 18px;
-                                    color: Theme.text-primary;
-                                }
+                                clicked => { focus-scope.focus(); root.zoom-in(); }
+                                IconZoomIn { width: 18px; height: 18px; color: Theme.text-primary; }
                             }
                         }
 
@@ -652,7 +515,7 @@ export component ReaderView inherits Rectangle {
                             ToolIconBtn {
                                 enabled: root.doc-status == 1;
                                 active: root.fit-mode == 0;
-                                clicked => { root.set-fit-mode(0); }
+                                clicked => { focus-scope.focus(); root.set-fit-mode(0); }
                                 IconFitWidth {
                                     width: 18px; height: 18px;
                                     color: root.fit-mode == 0 ? Theme.accent : Theme.text-secondary;
@@ -665,7 +528,7 @@ export component ReaderView inherits Rectangle {
                             ToolIconBtn {
                                 enabled: root.doc-status == 1;
                                 active: root.fit-mode == 1;
-                                clicked => { root.set-fit-mode(1); }
+                                clicked => { focus-scope.focus(); root.set-fit-mode(1); }
                                 IconFitPage {
                                     width: 18px; height: 18px;
                                     color: root.fit-mode == 1 ? Theme.accent : Theme.text-secondary;
@@ -677,11 +540,8 @@ export component ReaderView inherits Rectangle {
                             alignment: center;
                             ToolIconBtn {
                                 enabled: root.doc-status == 1;
-                                clicked => { root.rotate-cw(); }
-                                IconRotateCw {
-                                    width: 18px; height: 18px;
-                                    color: Theme.text-secondary;
-                                }
+                                clicked => { focus-scope.focus(); root.rotate-cw(); }
+                                IconRotateCw { width: 18px; height: 18px; color: Theme.text-secondary; }
                             }
                         }
 
@@ -690,7 +550,6 @@ export component ReaderView inherits Rectangle {
                             Rectangle { width: 1px; height: 20px; background: Theme.sidebar-divider; }
                         }
 
-                        // Paper mode pill: 白纸 / 护眼 / 夜间
                         VerticalLayout {
                             alignment: center;
                             Rectangle {
@@ -747,7 +606,7 @@ export component ReaderView inherits Rectangle {
                                 height: 30px;
                                 min-width: 76px;
                                 enabled: root.doc-status == 1;
-                                clicked => { root.copy-current-page(); }
+                                clicked => { focus-scope.focus(); root.copy-current-page(); }
                                 VerticalLayout {
                                     alignment: center;
                                     IconCopy { width: 15px; height: 15px; color: Theme.text-secondary; }
@@ -755,7 +614,7 @@ export component ReaderView inherits Rectangle {
                             }
                             if root.width < 920px : ToolIconBtn {
                                 enabled: root.doc-status == 1;
-                                clicked => { root.copy-current-page(); }
+                                clicked => { focus-scope.focus(); root.copy-current-page(); }
                                 IconCopy { width: 16px; height: 16px; color: Theme.text-secondary; }
                             }
                         }
@@ -768,7 +627,7 @@ export component ReaderView inherits Rectangle {
                                 height: 30px;
                                 min-width: 76px;
                                 enabled: root.doc-status == 1;
-                                clicked => { root.export-docx(); }
+                                clicked => { focus-scope.focus(); root.export-docx(); }
                                 VerticalLayout {
                                     alignment: center;
                                     IconExport { width: 15px; height: 15px; color: Theme.accent-soft-text; }
@@ -784,7 +643,7 @@ export component ReaderView inherits Rectangle {
                                 height: 30px;
                                 min-width: 74px;
                                 enabled: root.doc-status == 1;
-                                clicked => { root.export-pdf(); }
+                                clicked => { focus-scope.focus(); root.export-pdf(); }
                                 VerticalLayout {
                                     alignment: center;
                                     IconExport { width: 15px; height: 15px; color: #FFFFFF; }
@@ -795,14 +654,11 @@ export component ReaderView inherits Rectangle {
                 }
             }
 
-            // ============================================================
-            // 3. MAIN SPLIT BODY (Collapsible Left Panel + Canvas)
-            // ============================================================
+            // MAIN SPLIT BODY (Collapsible Left Panel + Virtualized Canvas)
             HorizontalLayout {
                 vertical-stretch: 1;
                 spacing: 0px;
 
-                // Left Navigation Panel (244px)
                 if root.sidebar-open && root.has-doc : Rectangle {
                     width: 244px;
                     horizontal-stretch: 0;
@@ -820,7 +676,6 @@ export component ReaderView inherits Rectangle {
                         padding: 10px;
                         spacing: 10px;
 
-                        // Sidebar sub-tabs: 缩略图 / 目录 / 签章
                         Rectangle {
                             height: 34px;
                             border-radius: 7px;
@@ -866,13 +721,12 @@ export component ReaderView inherits Rectangle {
                                     }
                                     TouchArea {
                                         mouse-cursor: pointer;
-                                        clicked => { root.set-sidebar-tab(st.idx); }
+                                        clicked => { focus-scope.focus(); root.set-sidebar-tab(st.idx); }
                                     }
                                 }
                             }
                         }
 
-                        // Sub-tab 0: Thumbnails (with draggable scrollbar & auto-follow)
                         if root.sidebar-tab == 0 : ThumbnailSidebarPane {
                             vertical-stretch: 1;
                             thumbs: root.thumbs;
@@ -884,205 +738,24 @@ export component ReaderView inherits Rectangle {
                             current-page: root.current-page;
                             active-tab-id: root.active-tab-id;
                             eye-care-mode: root.eye-care-mode;
-                            goto-page(p) => {
-                                focus-scope.focus();
-                                root.goto-page(p);
-                            }
+                            goto-page(p) => { focus-scope.focus(); root.goto-page(p); }
                         }
 
-                        // Sub-tab 1: TOC Bookmarks
-                        if root.sidebar-tab == 1 : Rectangle {
+                        if root.sidebar-tab == 1 : TocSidebarPane {
                             vertical-stretch: 1;
-                            clip: true;
-
-                            toc-flick := Flickable {
-                                x: 0px;
-                                y: 0px;
-                                width: parent.width;
-                                height: parent.height;
-                                content-width: self.width;
-                                content-height: toc-col.preferred-height + 8px;
-
-                                toc-col := VerticalLayout {
-                                    width: parent.width;
-                                    padding-right: 10px;
-                                    spacing: 3px;
-
-                                    if root.doc-status != 1 : Text {
-                                        text: root.doc-status == 0 ? "正在解析目录..." : "文档解锁或加载后显示目录";
-                                        font-size: 12px;
-                                        color: Theme.text-muted;
-                                        horizontal-alignment: center;
-                                        wrap: word-wrap;
-                                    }
-
-                                    if root.doc-status == 1 && root.toc-items.length == 0 : Text {
-                                        text: "该文档未包含内置目录书签";
-                                        font-size: 12px;
-                                        color: Theme.text-muted;
-                                        horizontal-alignment: center;
-                                    }
-
-                                    for item in root.toc-items : Rectangle {
-                                        height: 30px;
-                                        border-radius: 6px;
-                                        background: toc-ta.has-hover ? Theme.sidebar-item-hover : transparent;
-                                        HorizontalLayout {
-                                            padding-left: 8px + item.indent * 12px;
-                                            padding-right: 8px;
-                                            spacing: 6px;
-                                            Text {
-                                                text: item.title;
-                                                font-size: 12px;
-                                                color: Theme.text-primary;
-                                                horizontal-stretch: 1;
-                                                overflow: elide;
-                                                vertical-alignment: center;
-                                            }
-                                            Text {
-                                                text: item.page + "";
-                                                font-size: 11px;
-                                                color: Theme.text-muted;
-                                                vertical-alignment: center;
-                                            }
-                                        }
-                                        toc-ta := TouchArea {
-                                            mouse-cursor: pointer;
-                                            clicked => {
-                                                focus-scope.focus();
-                                                root.goto-page(item.page);
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-
-                            if toc-flick.content-height > toc-flick.height : InteractiveVScrollbar {
-                                x: parent.width - self.width;
-                                y: 0px;
-                                height: parent.height;
-                                content-height: toc-flick.content-height;
-                                viewport-height: toc-flick.height;
-                                content-y <=> toc-flick.content-y;
-                            }
+                            doc-status: root.doc-status;
+                            toc-items: root.toc-items;
+                            goto-page(p) => { focus-scope.focus(); root.goto-page(p); }
                         }
 
-                        // Sub-tab 2: Seals & Document Info
-                        if root.sidebar-tab == 2 : Rectangle {
+                        if root.sidebar-tab == 2 : SealsSidebarPane {
                             vertical-stretch: 1;
-                            clip: true;
-
-                            seal-flick := Flickable {
-                                x: 0px;
-                                y: 0px;
-                                width: parent.width;
-                                height: parent.height;
-                                content-width: self.width;
-                                content-height: seal-col.preferred-height + 8px;
-
-                                seal-col := VerticalLayout {
-                                    width: parent.width;
-                                    padding-right: 10px;
-                                    spacing: 10px;
-
-                                    for s in root.seals : Rectangle {
-                                        border-radius: 8px;
-                                        background: Theme.card-bg;
-                                        border-width: 1px;
-                                        border-color: seal-ta.has-hover ? Theme.accent : Theme.card-border;
-                                        seal-ta := TouchArea {
-                                            mouse-cursor: pointer;
-                                            clicked => {
-                                                focus-scope.focus();
-                                                root.goto-page(s.page);
-                                            }
-                                        }
-                                        VerticalLayout {
-                                            padding: 10px;
-                                            spacing: 6px;
-                                            Rectangle {
-                                                height: 76px;
-                                                border-radius: 6px;
-                                                background: #FFFFFF;
-                                                border-width: 1px;
-                                                border-color: #E5E8EF;
-                                                Image {
-                                                    width: 140px;
-                                                    height: 64px;
-                                                    x: (parent.width - self.width) / 2;
-                                                    y: 6px;
-                                                    source: s.seal-image;
-                                                    image-fit: contain;
-                                                }
-                                            }
-                                            Text {
-                                                text: s.signer;
-                                                font-size: 12px;
-                                                font-weight: 500;
-                                                color: Theme.text-primary;
-                                            }
-                                            Text {
-                                                text: s.meta-text + "（点击跳转）";
-                                                font-size: 10px;
-                                                color: Theme.text-muted;
-                                                wrap: word-wrap;
-                                            }
-                                        }
-                                    }
-
-                                    if root.doc-status != 1 : Text {
-                                        text: root.doc-status == 0 ? "正在解析签章信息..." : "文档解锁或加载后显示签章";
-                                        font-size: 11px;
-                                        color: Theme.text-muted;
-                                        horizontal-alignment: center;
-                                        wrap: word-wrap;
-                                    }
-
-                                    if root.doc-status == 1 && root.seals.length == 0 : Text {
-                                        text: "未检测到 Section 255 电子签章";
-                                        font-size: 11px;
-                                        color: Theme.text-muted;
-                                        horizontal-alignment: center;
-                                    }
-
-                                    Rectangle { height: 1px; background: Theme.sidebar-divider; }
-
-                                    VerticalLayout {
-                                        spacing: 4px;
-                                        Text {
-                                            text: "文档信息";
-                                            font-size: 11px;
-                                            font-weight: 600;
-                                            color: Theme.text-secondary;
-                                        }
-                                        if root.doc-version != "" : Text {
-                                            text: "版本：" + root.doc-version;
-                                            font-size: 11px;
-                                            color: Theme.text-muted;
-                                        }
-                                        if root.doc-cipher != "" : Text {
-                                            text: "加密：" + root.doc-cipher;
-                                            font-size: 11px;
-                                            color: Theme.text-muted;
-                                        }
-                                        if root.doc-fonts != "" : Text {
-                                            text: "字体：" + root.doc-fonts;
-                                            font-size: 11px;
-                                            color: Theme.text-muted;
-                                            wrap: word-wrap;
-                                        }
-                                    }
-                                }
-                            }
-
-                            if seal-flick.content-height > seal-flick.height : InteractiveVScrollbar {
-                                x: parent.width - self.width;
-                                y: 0px;
-                                height: parent.height;
-                                content-height: seal-flick.content-height;
-                                viewport-height: seal-flick.height;
-                                content-y <=> seal-flick.content-y;
-                            }
+                            doc-status: root.doc-status;
+                            seals: root.seals;
+                            doc-version: root.doc-version;
+                            doc-cipher: root.doc-cipher;
+                            doc-fonts: root.doc-fonts;
+                            goto-page(p) => { focus-scope.focus(); root.goto-page(p); }
                         }
                     }
                 }
@@ -1093,22 +766,9 @@ export component ReaderView inherits Rectangle {
                     clip: true;
                     background: Theme.dark-mode ? #14161B : #E8ECF2;
 
-                    changed width => {
-                        root.viewport-changed(
-                            max(0.0, -canvas-flick.content-y / 1px),
-                            self.height / 1px,
-                            self.width / 1px
-                        );
-                    }
-                    changed height => {
-                        root.viewport-changed(
-                            max(0.0, -canvas-flick.content-y / 1px),
-                            self.height / 1px,
-                            self.width / 1px
-                        );
-                    }
+                    changed width => { resize-coalesce-timer.restart(); }
+                    changed height => { resize-coalesce-timer.restart(); }
 
-                    // Continuous virtualized document canvas (unconditional so its id stays in scope)
                     canvas-flick := Flickable {
                         x: 0px;
                         y: 0px;
@@ -1116,8 +776,6 @@ export component ReaderView inherits Rectangle {
                         height: 100%;
                         visible: root.has-doc && root.doc-status == 1;
                         content-width: max(self.width, root.max-page-width * 1px + 48px);
-                        // The repeated layout can still have only its padding on a tab switch.
-                        // Use the same geometry that Rust used to calculate the scroll target.
                         content-height: root.doc-status == 1 ? root.canvas-height * 1px : 0px;
 
                         changed content-y => {
@@ -1130,57 +788,51 @@ export component ReaderView inherits Rectangle {
                             }
                         }
 
-                        VerticalLayout {
+                        // Virtualized container: only retained page slots exist as elements.
+                        Rectangle {
+                            x: 0px;
+                            y: 0px;
                             width: max(canvas-flick.width, root.max-page-width * 1px + 48px);
-                            padding-top: 20px;
-                            padding-bottom: self.padding-top + self.spacing;
-                            padding-left: 24px;
-                            padding-right: 24px;
-                            spacing: 16px;
-                            alignment: start;
+                            height: root.canvas-height * 1px;
 
-                            for slot in root.pages : HorizontalLayout {
-                                alignment: center;
+                            for slot in root.pages : Rectangle {
+                                width: slot.display-width * 1px;
+                                height: slot.display-height * 1px;
+                                x: (parent.width - self.width) / 2;
+                                y: slot.y-offset * 1px;
+                                border-radius: 3px;
+                                background: root.eye-care-mode == 1 ? #F9F3E3 : (root.eye-care-mode == 2 ? #1E2026 : #FFFFFF);
+                                border-width: 1px;
+                                border-color: Theme.dark-mode ? #2C303A : #CFD6E2;
+                                drop-shadow-blur: 14px;
+                                drop-shadow-offset-y: 4px;
+                                drop-shadow-color: Theme.dark-mode ? #00000060 : #0F172A1C;
+                                clip: true;
 
-                                Rectangle {
-                                    width: slot.display-width * 1px;
-                                    height: slot.display-height * 1px;
-                                    horizontal-stretch: 0;
-                                    border-radius: 3px;
-                                    background: root.eye-care-mode == 1 ? #F9F3E3 : (root.eye-care-mode == 2 ? #1E2026 : #FFFFFF);
-                                    border-width: 1px;
-                                    border-color: Theme.dark-mode ? #2C303A : #CFD6E2;
-                                    drop-shadow-blur: 14px;
-                                    drop-shadow-offset-y: 4px;
-                                    drop-shadow-color: Theme.dark-mode ? #00000060 : #0F172A1C;
-                                    clip: true;
+                                if slot.has-image : Image {
+                                    x: 0px;
+                                    y: 0px;
+                                    width: parent.width;
+                                    height: parent.height;
+                                    source: slot.page-image;
+                                    image-fit: fill;
+                                }
 
-                                    if slot.has-image : Image {
-                                        x: 0px;
-                                        y: 0px;
-                                        width: parent.width;
-                                        height: parent.height;
-                                        source: slot.page-image;
-                                        image-fit: fill;
-                                    }
-
-                                    if !slot.has-image : Text {
-                                        text: slot.render-failed
-                                            ? ("第 " + slot.page-number + " 页渲染失败")
-                                            : (slot.is-rendering
-                                                ? ("正在渲染第 " + slot.page-number + " 页...")
-                                                : ("第 " + slot.page-number + " 页"));
-                                        font-size: 13px;
-                                        color: slot.render-failed ? Theme.error-text : root.page-placeholder-ink;
-                                        horizontal-alignment: center;
-                                        vertical-alignment: center;
-                                    }
+                                if !slot.has-image : Text {
+                                    text: slot.render-failed
+                                        ? ("第 " + slot.page-number + " 页渲染失败")
+                                        : (slot.is-rendering
+                                            ? ("正在渲染第 " + slot.page-number + " 页...")
+                                            : ("第 " + slot.page-number + " 页"));
+                                    font-size: 13px;
+                                    color: slot.render-failed ? Theme.error-text : root.page-placeholder-ink;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
                                 }
                             }
                         }
                     }
 
-                    // Empty state (no open tabs)
                     if !root.has-doc : VerticalLayout {
                         alignment: center;
                         spacing: 12px;
@@ -1219,7 +871,6 @@ export component ReaderView inherits Rectangle {
                         }
                     }
 
-                    // Loading state
                     if root.has-doc && root.doc-status == 0 : VerticalLayout {
                         alignment: center;
                         spacing: 8px;
@@ -1238,7 +889,6 @@ export component ReaderView inherits Rectangle {
                         }
                     }
 
-                    // Password unlock inline card (dynamic height so long errors never clip)
                     if root.has-doc && root.doc-status == 2 : Rectangle {
                         width: min(400px, parent.width - 48px);
                         height: clamp(unlock-col.preferred-height, 200px, parent.height - 48px);
@@ -1331,7 +981,6 @@ export component ReaderView inherits Rectangle {
                         }
                     }
 
-                    // DRM or error state card (dynamic height with clipping)
                     if root.has-doc && (root.doc-status == 3 || root.doc-status == 4) : Rectangle {
                         width: min(440px, parent.width - 48px);
                         height: clamp(err-col.preferred-height, 168px, parent.height - 48px);
@@ -1377,7 +1026,7 @@ export component ReaderView inherits Rectangle {
                         }
                     }
 
-                    // Ctrl+Wheel zoom & left-drag pan overlay (passes regular wheel scrolling to Flickable)
+                    // Ctrl/Cmd+Wheel zoom & left-drag pan overlay
                     if root.has-doc && root.doc-status == 1 : TouchArea {
                         x: 0px;
                         y: 0px;
@@ -1388,7 +1037,7 @@ export component ReaderView inherits Rectangle {
                         property <bool> panning: false;
 
                         scroll-event(ev) => {
-                            if (ev.modifiers.control) {
+                            if (ev.modifiers.control || ev.modifiers.meta) {
                                 if (ev.delta-y > 0px) {
                                     root.zoom-in();
                                 } else if (ev.delta-y < 0px) {
@@ -1426,7 +1075,6 @@ export component ReaderView inherits Rectangle {
                         }
                     }
 
-                    // Interactive vertical & horizontal scrollbars (above pan overlay so hits win)
                     if root.has-doc && root.doc-status == 1 && canvas-flick.content-height > canvas-flick.height : InteractiveVScrollbar {
                         x: parent.width - self.width;
                         y: 0px;
@@ -1445,7 +1093,6 @@ export component ReaderView inherits Rectangle {
                         content-x <=> canvas-flick.content-x;
                     }
 
-                    // Bottom Toast bar
                     if root.toast-visible : Rectangle {
                         height: 40px;
                         width: min(560px, parent.width - 40px);
@@ -1459,11 +1106,7 @@ export component ReaderView inherits Rectangle {
                         drop-shadow-offset-y: 6px;
                         drop-shadow-color: #00000028;
 
-                        // Swallow clicks on the toast card so they don't pan the canvas behind it.
-                        TouchArea {
-                            width: 100%;
-                            height: 100%;
-                        }
+                        TouchArea { width: 100%; height: 100%; }
 
                         HorizontalLayout {
                             padding-left: 14px;
@@ -1520,8 +1163,8 @@ export component ReaderView inherits Rectangle {
         anchor-y: zoom-btn.absolute-position.y - root.absolute-position.y + zoom-btn.height + 4px;
         zoom-percent: root.zoom-percent;
         fit-mode: root.fit-mode;
-        select-fit-mode(m) => { root.set-fit-mode(m); }
-        select-zoom-percent(p) => { root.set-zoom-percent(p); }
+        select-fit-mode(m) => { focus-scope.focus(); root.set-fit-mode(m); }
+        select-zoom-percent(p) => { focus-scope.focus(); root.set-zoom-percent(p); }
         close => { root.zoom-menu-open = false; }
     }
 }

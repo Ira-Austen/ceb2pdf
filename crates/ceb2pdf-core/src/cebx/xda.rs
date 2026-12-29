@@ -1,12 +1,16 @@
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::io::{Cursor, Read};
 
 use anyhow::{Context, Result, bail};
-use flate2::read::ZlibDecoder;
 
 use super::crypto::CebxDecryptor;
+use crate::zlib_util::{DEFAULT_MAX_STREAM_BYTES, read_zlib_bounded};
 
 pub const XDA_MAGIC: &[u8; 4] = b"@XDA";
+
+const MAX_ZIP_ENTRY_BYTES: usize = 64 * 1024 * 1024;
+const MAX_XDA_NAMES_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct RawXdaBlock {
@@ -18,29 +22,46 @@ pub struct RawXdaBlock {
 pub struct CebxArchive {
     pub physical_model: String,
     pub files: HashMap<String, Vec<u8>>,
+    lower_index: HashMap<String, String>,
     pub encrypted_blocks: HashMap<String, RawXdaBlock>,
 }
 
 impl CebxArchive {
+    fn new(
+        physical_model: String,
+        files: HashMap<String, Vec<u8>>,
+        encrypted_blocks: HashMap<String, RawXdaBlock>,
+    ) -> Self {
+        let lower_index = files
+            .keys()
+            .map(|k| (k.to_ascii_lowercase(), k.clone()))
+            .collect();
+        Self {
+            physical_model,
+            files,
+            lower_index,
+            encrypted_blocks,
+        }
+    }
+
+    fn insert_file(&mut self, key: String, val: Vec<u8>) {
+        self.lower_index
+            .insert(key.to_ascii_lowercase(), key.clone());
+        self.files.insert(key, val);
+    }
+
     pub fn get(&self, path: &str) -> Option<&[u8]> {
         let norm = normalize_cebx_path(path);
         if let Some(v) = self.files.get(&norm) {
             return Some(v.as_slice());
         }
         let lower = norm.to_ascii_lowercase();
-        self.files
-            .iter()
-            .find(|(k, _)| k.to_ascii_lowercase() == lower)
-            .map(|(_, v)| v.as_slice())
+        let real_key = self.lower_index.get(&lower)?;
+        self.files.get(real_key).map(Vec::as_slice)
     }
 
     pub fn entry_count(&self) -> usize {
         self.files.len() + self.encrypted_blocks.len()
-    }
-
-    #[allow(dead_code)]
-    pub fn has_encrypted_entries(&self) -> bool {
-        !self.encrypted_blocks.is_empty()
     }
 
     pub fn is_plaintext_metadata_entry(path: &str, security_path: Option<&str>) -> bool {
@@ -85,25 +106,28 @@ impl CebxArchive {
 
         if let Some(k) = enc_key {
             let block = self.encrypted_blocks.remove(&k).unwrap();
-            let decoded = decode_xda_filters(&k, &block.filters, &block.payload, Some((decryptor, page_num)))?;
-            self.files.insert(k, decoded);
+            let decoded = decode_xda_filters(
+                &k,
+                &block.filters,
+                &block.payload,
+                Some((decryptor, page_num)),
+            )?;
+            self.insert_file(k, decoded);
             return Ok(());
         }
 
-        if self.physical_model == "ZIP" && !Self::is_plaintext_metadata_entry(&norm, security_path) {
+        if self.physical_model == "ZIP" && !Self::is_plaintext_metadata_entry(&norm, security_path)
+        {
             let file_key = if self.files.contains_key(&norm) {
                 Some(norm)
             } else {
-                self.files
-                    .keys()
-                    .find(|k| k.to_ascii_lowercase() == norm_lower)
-                    .cloned()
+                self.lower_index.get(&norm_lower).cloned()
             };
-            if let Some(k) = file_key {
-                if let Some(ct) = self.files.get(&k) {
-                    let pt = decryptor.decrypt_stream(&k, page_num, ct)?;
-                    self.files.insert(k, pt);
-                }
+            if let Some(k) = file_key
+                && let Some(ct) = self.files.get(&k)
+            {
+                let pt = decryptor.decrypt_stream(&k, page_num, ct)?;
+                self.insert_file(k, pt);
             }
         }
 
@@ -126,7 +150,7 @@ impl CebxArchive {
                 &block.payload,
                 Some((decryptor, page_num)),
             )?;
-            self.files.insert(name, decoded);
+            self.insert_file(name, decoded);
         }
 
         if self.physical_model == "ZIP" {
@@ -145,7 +169,7 @@ impl CebxArchive {
                 let page_num = infer_page_num(&k, page_map);
                 if let Some(ct) = self.files.get(&k) {
                     let pt = decryptor.decrypt_stream(&k, page_num, ct)?;
-                    self.files.insert(k, pt);
+                    self.insert_file(k, pt);
                 }
             }
         }
@@ -160,18 +184,18 @@ fn infer_page_num(path: &str, page_map: &HashMap<String, u32>) -> Option<u32> {
     if let Some(&pn) = page_map.get(&lower) {
         return Some(pn);
     }
-    if let Some((parent, _)) = lower.rsplit_once('/') {
-        if let Some(&pn) = page_map.get(parent) {
-            return Some(pn);
-        }
+    if let Some((parent, _)) = lower.rsplit_once('/')
+        && let Some(&pn) = page_map.get(parent)
+    {
+        return Some(pn);
     }
     for seg in lower.split('/') {
         if let Some(rest) = seg.strip_prefix("page_") {
-            let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
-            if !digits.is_empty() {
-                if let Ok(n) = digits.parse::<u32>() {
-                    return Some(n);
-                }
+            let digits_len = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
+            if digits_len > 0
+                && let Ok(n) = rest[..digits_len].parse::<u32>()
+            {
+                return Some(n);
             }
         }
     }
@@ -184,16 +208,14 @@ fn decode_xda_filters(
     payload: &[u8],
     decrypt_ctx: Option<(&CebxDecryptor, Option<u32>)>,
 ) -> Result<Vec<u8>> {
-    let mut data = payload.to_vec();
+    let mut data: Cow<'_, [u8]> = Cow::Borrowed(payload);
     for &f in filters.iter().rev() {
         match f {
             0x01 => {}
             0x02 => {
-                let mut buf = Vec::new();
-                ZlibDecoder::new(data.as_slice())
-                    .read_to_end(&mut buf)
+                let buf = read_zlib_bounded(&data, DEFAULT_MAX_STREAM_BYTES)
                     .with_context(|| format!("Failed to zlib-decompress CEBX entry {}", name))?;
-                data = buf;
+                data = Cow::Owned(buf);
             }
             0x80 => {
                 let Some((decryptor, page_num)) = decrypt_ctx else {
@@ -202,7 +224,7 @@ fn decode_xda_filters(
                         name
                     );
                 };
-                data = decryptor.decrypt_stream(name, page_num, &data)?;
+                data = Cow::Owned(decryptor.decrypt_stream(name, page_num, &data)?);
             }
             other => bail!(
                 "Unsupported CEBX XDA block filter (type=0x{:02x}) for {}",
@@ -211,7 +233,7 @@ fn decode_xda_filters(
             ),
         }
     }
-    Ok(data)
+    Ok(data.into_owned())
 }
 
 pub fn is_xda(raw: &[u8]) -> bool {
@@ -287,11 +309,11 @@ fn parse_xda_archive(raw: &[u8]) -> Result<CebxArchive> {
         bail!("CEBX @XDA file too small ({} bytes)", raw.len());
     }
     let cen_off = u32::from_le_bytes(raw[0x16..0x1A].try_into().unwrap()) as usize;
-    if cen_off
-        .checked_add(37)
-        .is_none_or(|end| end > raw.len())
-    {
-        bail!("CEBX @XDA central entry offset 0x{:x} out of bounds", cen_off);
+    if cen_off.checked_add(37).is_none_or(|end| end > raw.len()) {
+        bail!(
+            "CEBX @XDA central entry offset 0x{:x} out of bounds",
+            cen_off
+        );
     }
     if &raw[cen_off..cen_off + 4] != b"C.En" {
         bail!(
@@ -311,15 +333,21 @@ fn parse_xda_archive(raw: &[u8]) -> Result<CebxArchive> {
         bail!("CEBX @XDA entry table exceeds file size");
     }
 
-    let mut names_raw = Vec::new();
-    ZlibDecoder::new(&raw[z1_start..z1_end])
-        .read_to_end(&mut names_raw)
+    let names_raw = read_zlib_bounded(&raw[z1_start..z1_end], MAX_XDA_NAMES_BYTES)
         .context("Failed to decompress CEBX @XDA entry names table")?;
 
     if names_raw.len() < 4 {
         bail!("CEBX @XDA entry names table truncated");
     }
     let count = u32::from_le_bytes(names_raw[0..4].try_into().unwrap()) as usize;
+    let max_possible = (names_raw.len() - 4) / 17;
+    if count > max_possible {
+        bail!(
+            "CEBX @XDA entry count {} exceeds table bounds (max {})",
+            count,
+            max_possible
+        );
+    }
     let mut pos = 4usize;
     let mut names = Vec::with_capacity(count);
     for i in 0..count {
@@ -408,11 +436,7 @@ fn parse_xda_archive(raw: &[u8]) -> Result<CebxArchive> {
         off = payload_end;
     }
 
-    Ok(CebxArchive {
-        physical_model: "XDA".to_string(),
-        files,
-        encrypted_blocks,
-    })
+    Ok(CebxArchive::new("XDA".to_string(), files, encrypted_blocks))
 }
 
 fn parse_zip_archive(raw: &[u8]) -> Result<CebxArchive> {
@@ -420,15 +444,24 @@ fn parse_zip_archive(raw: &[u8]) -> Result<CebxArchive> {
         zip::ZipArchive::new(Cursor::new(raw)).context("Failed to open ZIP-based CEBX archive")?;
     let mut files = HashMap::with_capacity(archive.len());
     for i in 0..archive.len() {
-        let mut entry = archive.by_index(i)?;
+        let entry = archive.by_index(i)?;
         if entry.is_dir() {
             continue;
         }
         let name = normalize_cebx_path(entry.name());
-        let mut buf = Vec::with_capacity(entry.size() as usize);
+        let cap = (entry.size() as usize).min(MAX_ZIP_ENTRY_BYTES);
+        let mut buf = Vec::with_capacity(cap.min(1024 * 1024));
         entry
+            .take((MAX_ZIP_ENTRY_BYTES as u64) + 1)
             .read_to_end(&mut buf)
             .with_context(|| format!("Failed to read ZIP CEBX entry {}", name))?;
+        if buf.len() > MAX_ZIP_ENTRY_BYTES {
+            bail!(
+                "ZIP CEBX entry {} exceeds max allowed size ({} bytes)",
+                name,
+                MAX_ZIP_ENTRY_BYTES
+            );
+        }
         files.insert(name, buf);
     }
     if !files.contains_key("/__main.xml")
@@ -436,11 +469,7 @@ fn parse_zip_archive(raw: &[u8]) -> Result<CebxArchive> {
     {
         bail!("ZIP archive does not contain /__main.xml (not a CEBX package)");
     }
-    Ok(CebxArchive {
-        physical_model: "ZIP".to_string(),
-        files,
-        encrypted_blocks: HashMap::new(),
-    })
+    Ok(CebxArchive::new("ZIP".to_string(), files, HashMap::new()))
 }
 
 #[cfg(test)]
@@ -521,7 +550,7 @@ mod tests {
         let arc = parse_archive(&xda).unwrap();
         assert_eq!(arc.physical_model, "XDA");
         assert_eq!(arc.get("/__main.xml").unwrap(), main_xml);
-        assert_eq!(arc.get("Doc_1/Document.xml").unwrap(), doc_xml);
+        assert_eq!(arc.get("doc_1/document.xml").unwrap(), doc_xml);
         assert_eq!(
             resolve_cebx_path("/Doc_1/Page_1/Content.xml", "PageRes_1.xml"),
             "/Doc_1/Page_1/PageRes_1.xml"
@@ -534,6 +563,29 @@ mod tests {
             resolve_cebx_path("/Doc_1/Page_1/Content.xml", "/Doc_1/PublicRes.xml"),
             "/Doc_1/PublicRes.xml"
         );
+    }
+
+    #[test]
+    fn xda_rejects_inflated_entry_count() {
+        let mut names = Vec::new();
+        names.extend_from_slice(&u32::MAX.to_le_bytes());
+        let zd = crate::zlib_util::zlib_compress(&names).unwrap();
+        let xda = build_test_xda_filtered(&[]);
+        // Replace z1 with inflated entry count payload
+        let mut bad = xda[..0x1A].to_vec();
+        let cen_off = 0x1Au32;
+        let cbs_off = cen_off + 37 + zd.len() as u32;
+        bad[0x16..0x1A].copy_from_slice(&cen_off.to_le_bytes());
+        bad.extend_from_slice(b"C.En");
+        bad.extend_from_slice(&(cbs_off - cen_off).to_le_bytes());
+        bad.extend_from_slice(&cbs_off.to_le_bytes());
+        bad.extend_from_slice(&0u32.to_le_bytes());
+        bad.push(3);
+        bad.extend_from_slice(&[0u8; 16]);
+        bad.extend_from_slice(&(zd.len() as u32).to_le_bytes());
+        bad.extend_from_slice(&zd);
+        bad.extend_from_slice(b"C.BS");
+        assert!(parse_archive(&bad).is_err());
     }
 
     #[test]
@@ -553,6 +605,9 @@ mod tests {
         assert!(is_cebx_zip(&raw));
         let arc = parse_archive(&raw).unwrap();
         assert_eq!(arc.physical_model, "ZIP");
-        assert_eq!(arc.get("/__main.xml").unwrap(), b"<__main Version=\"1.1\"/>");
+        assert_eq!(
+            arc.get("/__main.xml").unwrap(),
+            b"<__main Version=\"1.1\"/>"
+        );
     }
 }

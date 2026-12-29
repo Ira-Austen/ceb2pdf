@@ -1,11 +1,10 @@
 use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
-use ceb2pdf_core::{ConvertOptions, convert_file_with_options};
+use ceb2pdf_core::{ConvertOptions, convert_file_to_directory};
 
 #[derive(Debug, Clone)]
 pub struct BatchJob {
@@ -42,25 +41,55 @@ pub enum WorkerEvent {
     BatchDone,
 }
 
+#[derive(Debug, Default)]
+struct PauseState {
+    paused: bool,
+    aborted: bool,
+}
+
 pub struct BatchController {
-    paused: Arc<AtomicBool>,
+    pause_state: Arc<(Mutex<PauseState>, Condvar)>,
     cancelled_ids: Arc<Mutex<HashSet<i32>>>,
+}
+
+fn check_batch(jobs: &[BatchJob], callback: &impl Fn(WorkerEvent)) -> bool {
+    if let Err(e) = ceb2pdf_core::output::prepare_batch_outputs(jobs.iter().map(|job| {
+        (
+            job.input_path.as_path(),
+            job.output_dir.as_deref(),
+            job.options.format,
+        )
+    })) {
+        for job in jobs {
+            callback(WorkerEvent::Failed {
+                id: job.id,
+                error: format!("批量转换未开始，{e:#}"),
+            });
+        }
+        callback(WorkerEvent::BatchDone);
+        return false;
+    }
+    true
 }
 
 impl BatchController {
     pub fn new() -> Self {
         Self {
-            paused: Arc::new(AtomicBool::new(false)),
+            pause_state: Arc::new((Mutex::new(PauseState::default()), Condvar::new())),
             cancelled_ids: Arc::new(Mutex::new(HashSet::new())),
         }
     }
 
     pub fn set_paused(&self, p: bool) {
-        self.paused.store(p, Ordering::Relaxed);
+        let mut guard = self.pause_state.0.lock().unwrap_or_else(|e| e.into_inner());
+        guard.paused = p;
+        if !p {
+            self.pause_state.1.notify_all();
+        }
     }
 
     pub fn is_paused(&self) -> bool {
-        self.paused.load(Ordering::Relaxed)
+        self.pause_state.0.lock().map(|g| g.paused).unwrap_or(false)
     }
 
     pub fn cancel_task(&self, id: i32) {
@@ -69,8 +98,20 @@ impl BatchController {
         }
     }
 
+    pub fn abort_batch(&self) {
+        let mut guard = self.pause_state.0.lock().unwrap_or_else(|e| e.into_inner());
+        guard.aborted = true;
+        guard.paused = false;
+        self.pause_state.1.notify_all();
+    }
+
     pub fn reset(&self) {
-        self.paused.store(false, Ordering::Relaxed);
+        {
+            let mut guard = self.pause_state.0.lock().unwrap_or_else(|e| e.into_inner());
+            guard.paused = false;
+            guard.aborted = false;
+            self.pause_state.1.notify_all();
+        }
         if let Ok(mut set) = self.cancelled_ids.lock() {
             set.clear();
         }
@@ -81,7 +122,7 @@ impl BatchController {
     where
         F: Fn(WorkerEvent) + Send + Sync + 'static,
     {
-        let worker_count = threads.max(1).min(16);
+        let worker_count = threads.clamp(1, 16).min(jobs.len().max(1));
         if let Some(first) = jobs.first() {
             log_info!(
                 "worker",
@@ -97,23 +138,33 @@ impl BatchController {
                 first.options.pdf.password.is_some()
             );
         }
-        let queue = Arc::new(Mutex::new(VecDeque::from(jobs)));
-        let paused = Arc::clone(&self.paused);
+        let pause_state = Arc::clone(&self.pause_state);
         let cancelled = Arc::clone(&self.cancelled_ids);
         let callback = Arc::new(on_event);
 
         thread::spawn(move || {
+            if !check_batch(&jobs, callback.as_ref()) {
+                return;
+            }
+            let queue = Arc::new(Mutex::new(VecDeque::from(jobs)));
             let mut handles = Vec::with_capacity(worker_count);
             for _ in 0..worker_count {
                 let q = Arc::clone(&queue);
-                let p = Arc::clone(&paused);
+                let ps = Arc::clone(&pause_state);
                 let c = Arc::clone(&cancelled);
                 let cb = Arc::clone(&callback);
 
                 handles.push(thread::spawn(move || {
                     loop {
-                        while p.load(Ordering::Relaxed) {
-                            thread::sleep(Duration::from_millis(60));
+                        let aborted = {
+                            let mut guard = ps.0.lock().unwrap_or_else(|e| e.into_inner());
+                            while guard.paused && !guard.aborted {
+                                guard = ps.1.wait(guard).unwrap_or_else(|e| e.into_inner());
+                            }
+                            guard.aborted
+                        };
+                        if aborted {
+                            break;
                         }
 
                         let job = {
@@ -146,7 +197,7 @@ impl BatchController {
                         });
 
                         let start = Instant::now();
-                        let res = convert_file_with_options(
+                        let res = convert_file_to_directory(
                             &job.input_path,
                             job.output_dir.as_deref(),
                             &job.options,
@@ -255,5 +306,42 @@ impl BatchController {
             }
             callback(WorkerEvent::BatchDone);
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    #[test]
+    fn conflict_fails_every_row_before_start_and_ends_batch() {
+        let dir = std::env::temp_dir().join(format!("ceb2pdf-worker-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let jobs = ["a/report.ceb", "other.ceb", "b/report.cebx"]
+            .into_iter()
+            .enumerate()
+            .map(|(id, path)| BatchJob {
+                id: id as i32,
+                input_path: dir.join(path),
+                output_dir: Some(dir.clone()),
+                options: ConvertOptions::default(),
+            })
+            .collect();
+        let (tx, rx) = mpsc::channel();
+        BatchController::new().start_batch(jobs, 2, move |event| tx.send(event).unwrap());
+        let next = || rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        for expected in 0..3 {
+            let event = next();
+            assert!(
+                matches!(event, WorkerEvent::Failed { id, ref error }
+                if id == expected && error.contains("report.ceb") && error.contains("report.cebx")),
+                "{event:?}"
+            );
+        }
+        assert!(matches!(next(), WorkerEvent::BatchDone));
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+        std::fs::remove_dir(&dir).unwrap();
     }
 }

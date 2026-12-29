@@ -1,7 +1,47 @@
+use std::collections::{BTreeMap, HashMap};
+use std::rc::Rc;
+
 use super::{
-    DocumentLayout, LayoutScope, PageElement, ParagraphBlock, extract_document_layout_impl,
+    DocumentLayout, LayoutScope, PageElement, ParagraphBlock, PdfFontInfo,
+    extract_document_layout_from_objects, extract_document_layout_impl,
 };
+use crate::pdf::parse_decrypted_pdf_objects;
 use anyhow::Result;
+
+/// Reusable parsed-PDF page text extractor that caches the indirect object table
+/// and font CMap cache across multiple single-page plain-text extractions.
+pub struct PdfPageTextIndex {
+    objects: BTreeMap<u32, (u16, Vec<u8>)>,
+    page_ids: Vec<u32>,
+    font_cache: HashMap<u32, Rc<PdfFontInfo>>,
+}
+
+impl PdfPageTextIndex {
+    pub fn new(decrypted_pdf: &[u8]) -> Result<Self> {
+        let (objects, page_ids) = parse_decrypted_pdf_objects(decrypted_pdf)?;
+        Ok(Self {
+            objects,
+            page_ids,
+            font_cache: HashMap::new(),
+        })
+    }
+
+    pub fn page_plain_text(&mut self, page_index_0based: usize) -> Result<String> {
+        if page_index_0based >= self.page_ids.len() {
+            return Ok(String::new());
+        }
+        let layout = extract_document_layout_from_objects(
+            &self.objects,
+            &self.page_ids,
+            &[],
+            false,
+            LayoutScope::PageText(page_index_0based),
+            &mut self.font_cache,
+            &mut HashMap::new(),
+        )?;
+        Ok(layout.page_plain_text(0))
+    }
+}
 
 impl DocumentLayout {
     /// Extract plain UTF-8 text from a single page (0-based index) in reading order.

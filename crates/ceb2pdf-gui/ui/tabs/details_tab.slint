@@ -1,0 +1,332 @@
+import { Theme } from "../theme.slint";
+import { InteractiveVScrollbar } from "../components/scrollbar.slint";
+import { TocPreviewItem } from "../reader/types.slint";
+
+export component DetailsTab inherits Rectangle {
+    in property <bool> has-selection: false;
+    in property <string> file-name: "";
+    in property <string> file-path: "";
+    in property <string> ceb-version: "";
+    in property <string> cipher: "";
+    in property <string> protection: "";
+    in property <int> pages: 0;
+    in property <int> streams: 0;
+    in property <string> fonts: "";
+    in property <bool> has-stamp: false;
+    in property <image> stamp-image;
+    in property <string> stamp-meta: "";
+    in property <[TocPreviewItem]> toc-items: [];
+    in property <string> error-text: "";
+    in property <string> warning-text: "";
+    in property <string> outputs-text: "";
+
+    clip: true;
+
+    detail-flick := Flickable {
+        x: 0px;
+        y: 0px;
+        width: 100%;
+        height: 100%;
+        content-width: self.width;
+        content-height: detail-body.preferred-height + 40px;
+
+        detail-body := VerticalLayout {
+            width: parent.width;
+            padding: 24px;
+            padding-right: 28px;
+            spacing: 16px;
+
+            if !root.has-selection : Rectangle {
+                height: 240px;
+                border-radius: 12px;
+                background: Theme.dropzone-bg;
+                border-width: 1px;
+                border-color: Theme.card-border;
+                VerticalLayout {
+                    alignment: center;
+                    spacing: 8px;
+                    Text {
+                        text: "尚未选中文档";
+                        font-size: 15px;
+                        font-weight: 500;
+                        color: Theme.text-primary;
+                        horizontal-alignment: center;
+                    }
+                    Text {
+                        text: "请先添加 CEB / CEBX 文件并在「转换任务」中点击任意卡片查看文档结构与电子签章预览";
+                        font-size: 12px;
+                        color: Theme.text-secondary;
+                        horizontal-alignment: center;
+                    }
+                }
+            }
+
+            if root.has-selection : VerticalLayout {
+                spacing: 16px;
+
+                Rectangle {
+                    border-radius: 12px;
+                    background: Theme.card-bg;
+                    border-width: 1px;
+                    border-color: Theme.card-border;
+
+                    VerticalLayout {
+                        padding: 18px;
+                        spacing: 10px;
+
+                        Text {
+                            text: root.file-name;
+                            font-size: 16px;
+                            font-weight: 600;
+                            color: Theme.text-primary;
+                            wrap: word-wrap;
+                        }
+                        Text {
+                            text: root.file-path;
+                            font-size: 11px;
+                            color: Theme.text-muted;
+                            wrap: word-wrap;
+                        }
+
+                        HorizontalLayout {
+                            spacing: 8px;
+                            alignment: start;
+
+                            for pill in [
+                                root.ceb-version,
+                                root.pages > 0 ? ("共 " + root.pages + " 页") : "页数待解锁",
+                                root.streams > 0 ? (root.streams + " 数据流") : "无数据流",
+                                root.cipher,
+                                root.protection,
+                            ] : Rectangle {
+                                height: 24px;
+                                border-radius: 6px;
+                                background: Theme.pending-bg;
+                                HorizontalLayout {
+                                    padding-left: 9px;
+                                    padding-right: 9px;
+                                    Text {
+                                        text: pill;
+                                        font-size: 11px;
+                                        font-weight: 400;
+                                        color: Theme.text-primary;
+                                        vertical-alignment: center;
+                                    }
+                                }
+                            }
+                        }
+
+                        if root.fonts != "" : Text {
+                            text: "嵌入字体：" + root.fonts;
+                            font-size: 12px;
+                            color: Theme.text-secondary;
+                            wrap: word-wrap;
+                        }
+                    }
+                }
+
+                if root.has-stamp : Rectangle {
+                    border-radius: 12px;
+                    background: Theme.card-bg;
+                    border-width: 1px;
+                    border-color: Theme.card-border;
+
+                    HorizontalLayout {
+                        padding: 18px;
+                        spacing: 18px;
+
+                        Rectangle {
+                            width: 152px;
+                            height: 112px;
+                            border-radius: 8px;
+                            background: #FFFFFF;
+                            border-width: 1px;
+                            border-color: #E5E8EF;
+
+                            Image {
+                                width: 132px;
+                                height: 94px;
+                                x: 10px;
+                                y: 9px;
+                                source: root.stamp-image;
+                                image-fit: contain;
+                            }
+                        }
+
+                        VerticalLayout {
+                            alignment: center;
+                            spacing: 6px;
+                            HorizontalLayout {
+                                spacing: 8px;
+                                alignment: start;
+                                Text {
+                                    text: "电子签章（Section 255）";
+                                    font-size: 14px;
+                                    font-weight: 500;
+                                    color: Theme.text-primary;
+                                }
+                                Rectangle {
+                                    height: 20px;
+                                    border-radius: 5px;
+                                    background: Theme.seal-bg;
+                                    HorizontalLayout {
+                                        padding-left: 7px;
+                                        padding-right: 7px;
+                                        Text {
+                                            text: "已解析透明红章";
+                                            font-size: 11px;
+                                            font-weight: 500;
+                                            color: Theme.seal-text;
+                                            vertical-alignment: center;
+                                        }
+                                    }
+                                }
+                            }
+                            Text {
+                                text: root.stamp-meta;
+                                font-size: 12px;
+                                color: Theme.text-secondary;
+                                wrap: word-wrap;
+                            }
+                            Text {
+                                text: "转换 PDF 时将以 /SMask 透明蒙版精准合成到原页坐标；导出 Word 时以浮动图层按原页坐标叠加。";
+                                font-size: 11px;
+                                color: Theme.text-muted;
+                                wrap: word-wrap;
+                            }
+                        }
+                    }
+                }
+
+                Rectangle {
+                    border-radius: 12px;
+                    background: Theme.card-bg;
+                    border-width: 1px;
+                    border-color: Theme.card-border;
+
+                    VerticalLayout {
+                        padding: 18px;
+                        spacing: 8px;
+                        Text {
+                            text: root.toc-items.length > 0
+                                ? ("目录书签（" + root.toc-items.length + " 条）")
+                                : "目录书签";
+                            font-size: 14px;
+                            font-weight: 500;
+                            color: Theme.text-primary;
+                        }
+                        if root.toc-items.length == 0 : Text {
+                            text: "该文档未包含内置目录书签（若正文含章节标题，导出 Word 时仍会自动识别标题层级）。";
+                            font-size: 12px;
+                            color: Theme.text-muted;
+                            wrap: word-wrap;
+                        }
+                        for item in root.toc-items : HorizontalLayout {
+                            padding-left: item.indent * 16px;
+                            spacing: 8px;
+                            VerticalLayout {
+                                alignment: center;
+                                Rectangle {
+                                    width: 5px;
+                                    height: 5px;
+                                    border-radius: 3px;
+                                    background: Theme.accent;
+                                }
+                            }
+                            Text {
+                                text: item.title;
+                                font-size: 12px;
+                                color: Theme.text-primary;
+                                horizontal-stretch: 1;
+                                overflow: elide;
+                            }
+                            Text {
+                                text: "第 " + item.page + " 页";
+                                font-size: 11px;
+                                color: Theme.text-muted;
+                            }
+                        }
+                    }
+                }
+
+                if root.error-text != "" : Rectangle {
+                    border-radius: 12px;
+                    background: Theme.error-bg;
+                    border-width: 1px;
+                    border-color: Theme.card-border;
+                    VerticalLayout {
+                        padding: 14px;
+                        spacing: 4px;
+                        Text {
+                            text: "转换失败原因";
+                            font-size: 12px;
+                            font-weight: 500;
+                            color: Theme.error-text;
+                        }
+                        Text {
+                            text: root.error-text;
+                            font-size: 12px;
+                            color: Theme.text-primary;
+                            wrap: word-wrap;
+                        }
+                    }
+                }
+
+                if root.warning-text != "" : Rectangle {
+                    border-radius: 12px;
+                    background: Theme.warning-bg;
+                    border-width: 1px;
+                    border-color: Theme.card-border;
+                    VerticalLayout {
+                        padding: 14px;
+                        spacing: 4px;
+                        Text {
+                            text: "转换结果说明";
+                            font-size: 12px;
+                            font-weight: 500;
+                            color: Theme.warning-text;
+                        }
+                        Text {
+                            text: root.warning-text;
+                            font-size: 12px;
+                            color: Theme.text-primary;
+                            wrap: word-wrap;
+                        }
+                    }
+                }
+
+                if root.outputs-text != "" : Rectangle {
+                    border-radius: 12px;
+                    background: Theme.success-bg;
+                    border-width: 1px;
+                    border-color: Theme.card-border;
+                    VerticalLayout {
+                        padding: 14px;
+                        spacing: 4px;
+                        Text {
+                            text: "已导出文件";
+                            font-size: 12px;
+                            font-weight: 500;
+                            color: Theme.success-text;
+                        }
+                        Text {
+                            text: root.outputs-text;
+                            font-size: 12px;
+                            color: Theme.text-primary;
+                            wrap: word-wrap;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if detail-flick.content-height > detail-flick.height : InteractiveVScrollbar {
+        x: parent.width - self.width;
+        y: 0px;
+        height: parent.height;
+        content-height: detail-flick.content-height;
+        viewport-height: detail-flick.height;
+        content-y <=> detail-flick.content-y;
+    }
+}

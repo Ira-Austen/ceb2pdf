@@ -25,12 +25,13 @@ impl Default for DocxOptions {
 
 /// Generate a standards-compliant, layout-faithful, fully editable OOXML `.docx` document in pure Rust.
 pub fn build_docx(layout: &DocumentLayout, opts: &DocxOptions) -> Result<Vec<u8>> {
-    let mut media_files: Vec<(String, String, Vec<u8>)> = Vec::new(); // (rId, filename, bytes)
+    let mut media_files: Vec<(String, String, &[u8])> = Vec::new(); // (rId, filename, bytes)
     let mut body_xml = String::with_capacity(48 * 1024);
 
     let mut has_jpg = false;
     let mut has_png = false;
     let mut ended_with_table = false;
+    let mut emitted_first_sect = false;
 
     let m_footer = (layout.footer.distance_from_bottom_pt * 20.0).round() as u32;
 
@@ -139,10 +140,12 @@ pub fn build_docx(layout: &DocumentLayout, opts: &DocxOptions) -> Result<Vec<u8>
             let size_changed = (page.width_pt - prev.width_pt).abs() > 20.0
                 || (page.height_pt - prev.height_pt).abs() > 20.0;
             if size_changed {
-                let prev_sect = format_sect_pr(prev.width_pt, prev.height_pt, page_idx == 1);
-                let _ = write!(
+                let include_title_pg = !emitted_first_sect;
+                emitted_first_sect = true;
+                let prev_sect = format_sect_pr(prev.width_pt, prev.height_pt, include_title_pg);
+                let _ = writeln!(
                     &mut body_xml,
-                    "<w:p><w:pPr><w:spacing w:before=\"0\" w:after=\"0\" w:line=\"20\" w:lineRule=\"exact\"/>{prev_sect}</w:pPr></w:p>\n"
+                    "<w:p><w:pPr><w:spacing w:before=\"0\" w:after=\"0\" w:line=\"20\" w:lineRule=\"exact\"/>{prev_sect}</w:pPr></w:p>"
                 );
                 ended_with_table = false;
             } else if opts.preserve_page_breaks && prev.explicit_break_after {
@@ -158,7 +161,7 @@ pub fn build_docx(layout: &DocumentLayout, opts: &DocxOptions) -> Result<Vec<u8>
             let img_idx = media_files.len() + 1;
             let rid = format!("rIdImg{}", img_idx);
             let filename = format!("image{}.png", img_idx);
-            media_files.push((rid.clone(), filename, seal.bytes.clone()));
+            media_files.push((rid.clone(), filename, seal.bytes.as_slice()));
             append_floating_seal_run(&mut floating_runs, img_idx, &rid, seal);
         }
         let mut attached_seals = floating_runs.is_empty();
@@ -226,19 +229,23 @@ pub fn build_docx(layout: &DocumentLayout, opts: &DocxOptions) -> Result<Vec<u8>
   <w:tblGrid><w:gridCol w:w=\"{tbl_w_twips}\"/></w:tblGrid>\n"
                     );
                     for row in &box_blk.rows {
-                        let _ = write!(
+                        let _ = writeln!(
                             &mut body_xml,
-                            "  <w:tr><w:trPr><w:cantSplit/></w:trPr><w:tc><w:tcPr><w:tcW w:w=\"{tbl_w_twips}\" w:type=\"dxa\"/></w:tcPr>\n"
+                            "  <w:tr><w:trPr><w:cantSplit/></w:trPr><w:tc><w:tcPr><w:tcW w:w=\"{tbl_w_twips}\" w:type=\"dxa\"/></w:tcPr>"
                         );
-                        for para in row {
-                            write_paragraph_xml(
-                                &mut body_xml,
-                                para,
-                                layout.char_scale_pct,
-                                &floating_runs,
-                                &mut attached_seals,
-                                tab_override,
-                            );
+                        if row.is_empty() {
+                            body_xml.push_str("<w:p/>");
+                        } else {
+                            for para in row {
+                                write_paragraph_xml(
+                                    &mut body_xml,
+                                    para,
+                                    layout.char_scale_pct,
+                                    &floating_runs,
+                                    &mut attached_seals,
+                                    tab_override,
+                                );
+                            }
                         }
                         body_xml.push_str("  </w:tc></w:tr>\n");
                     }
@@ -273,10 +280,11 @@ pub fn build_docx(layout: &DocumentLayout, opts: &DocxOptions) -> Result<Vec<u8>
                         }
                     };
                     let filename = format!("image{}.{}", img_idx, ext);
-                    media_files.push((rid.clone(), filename, img.bytes.clone()));
+                    media_files.push((rid.clone(), filename, img.bytes.as_slice()));
 
                     let max_w_pt =
-                        (page.width_pt - layout.margins.left_pt - layout.margins.right_pt).max(200.0);
+                        (page.width_pt - layout.margins.left_pt - layout.margins.right_pt)
+                            .max(200.0);
                     let scale = if img.width_pt > max_w_pt {
                         max_w_pt / img.width_pt
                     } else {
@@ -300,9 +308,9 @@ pub fn build_docx(layout: &DocumentLayout, opts: &DocxOptions) -> Result<Vec<u8>
                         body_xml.push_str(&floating_runs);
                         attached_seals = true;
                     }
-                    let _ = write!(
+                    let _ = writeln!(
                         &mut body_xml,
-                        "<w:r><w:drawing><wp:inline distT=\"0\" distB=\"0\" distL=\"0\" distR=\"0\"><wp:extent cx=\"{cx}\" cy=\"{cy}\"/><wp:docPr id=\"{img_idx}\" name=\"Picture {img_idx}\" descr=\"{alt_esc}\"/><a:graphic xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\"><a:graphicData uri=\"http://schemas.openxmlformats.org/drawingml/2006/picture\"><pic:pic xmlns:pic=\"http://schemas.openxmlformats.org/drawingml/2006/picture\"><pic:nvPicPr><pic:cNvPr id=\"{img_idx}\" name=\"Picture {img_idx}\"/><pic:cNvPicPr/></pic:nvPicPr><pic:blipFill><a:blip r:embed=\"{rid}\"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill><pic:spPr><a:xfrm><a:off x=\"0\" y=\"0\"/><a:ext cx=\"{cx}\" cy=\"{cy}\"/></a:xfrm><a:prstGeom prst=\"rect\"><a:avLst/></a:prstGeom></pic:spPr></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p>\n"
+                        "<w:r><w:drawing><wp:inline distT=\"0\" distB=\"0\" distL=\"0\" distR=\"0\"><wp:extent cx=\"{cx}\" cy=\"{cy}\"/><wp:docPr id=\"{img_idx}\" name=\"Picture {img_idx}\" descr=\"{alt_esc}\"/><a:graphic xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\"><a:graphicData uri=\"http://schemas.openxmlformats.org/drawingml/2006/picture\"><pic:pic xmlns:pic=\"http://schemas.openxmlformats.org/drawingml/2006/picture\"><pic:nvPicPr><pic:cNvPr id=\"{img_idx}\" name=\"Picture {img_idx}\"/><pic:cNvPicPr/></pic:nvPicPr><pic:blipFill><a:blip r:embed=\"{rid}\"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill><pic:spPr><a:xfrm><a:off x=\"0\" y=\"0\"/><a:ext cx=\"{cx}\" cy=\"{cy}\"/></a:xfrm><a:prstGeom prst=\"rect\"><a:avLst/></a:prstGeom></pic:spPr></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p>"
                     );
                     ended_with_table = false;
                 }
@@ -327,19 +335,13 @@ pub fn build_docx(layout: &DocumentLayout, opts: &DocxOptions) -> Result<Vec<u8>
         .last()
         .map(|p| (p.width_pt, p.height_pt))
         .unwrap_or((595.3, 841.9));
-    let trailing_sect_pr = format_sect_pr(last_w_pt, last_h_pt, layout.pages.len() <= 1);
+    let trailing_sect_pr = format_sect_pr(last_w_pt, last_h_pt, !emitted_first_sect);
 
-    let document_xml = format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n\
+    const DOC_XML_PREFIX: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n\
 <w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\" \
 xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\" \
 xmlns:wp=\"http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing\">\n\
-<w:body>\n\
-{body_xml}\
-{trailing_sect_pr}\n\
-</w:body>\n\
-</w:document>\n"
-    );
+<w:body>\n";
 
     let mut content_types = String::from(
         "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n\
@@ -411,9 +413,15 @@ xmlns:wp=\"http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawin
     // Build styles.xml dynamically from the document's inferred dominant body font & size.
     let body_font_esc = xml_escape(&layout.body_font_name);
     let body_sz = (layout.body_font_size_pt * 2.0).round().clamp(16.0, 48.0) as u32;
-    let h1_sz = (layout.body_font_size_pt * 1.45 * 2.0).round().clamp(28.0, 64.0) as u32;
-    let h2_sz = (layout.body_font_size_pt * 1.15 * 2.0).round().clamp(22.0, 48.0) as u32;
-    let h3_sz = (layout.body_font_size_pt * 1.05 * 2.0).round().clamp(20.0, 40.0) as u32;
+    let h1_sz = (layout.body_font_size_pt * 1.45 * 2.0)
+        .round()
+        .clamp(28.0, 64.0) as u32;
+    let h2_sz = (layout.body_font_size_pt * 1.15 * 2.0)
+        .round()
+        .clamp(22.0, 48.0) as u32;
+    let h3_sz = (layout.body_font_size_pt * 1.05 * 2.0)
+        .round()
+        .clamp(20.0, 40.0) as u32;
 
     let styles_xml = format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n\
@@ -467,11 +475,15 @@ xmlns:wp=\"http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawin
         }
 
         zip.start_file("word/document.xml", zopts)?;
-        zip.write_all(document_xml.as_bytes())?;
+        zip.write_all(DOC_XML_PREFIX.as_bytes())?;
+        zip.write_all(body_xml.as_bytes())?;
+        zip.write_all(trailing_sect_pr.as_bytes())?;
+        zip.write_all(b"\n</w:body>\n</w:document>\n")?;
 
+        let media_opts = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
         for (_, filename, bytes) in media_files {
-            zip.start_file(format!("word/media/{}", filename), zopts)?;
-            zip.write_all(&bytes)?;
+            zip.start_file(format!("word/media/{}", filename), media_opts)?;
+            zip.write_all(bytes)?;
         }
         zip.finish()?;
     }
@@ -546,7 +558,10 @@ fn write_grid_table_xml(
                 .max(120);
             col_cursor += span;
 
-            let _ = write!(out, "    <w:tc><w:tcPr><w:tcW w:w=\"{cell_w}\" w:type=\"dxa\"/>");
+            let _ = write!(
+                out,
+                "    <w:tc><w:tcPr><w:tcW w:w=\"{cell_w}\" w:type=\"dxa\"/>"
+            );
             if span > 1 {
                 let _ = write!(out, "<w:gridSpan w:val=\"{span}\"/>");
             }
@@ -894,4 +909,70 @@ fn xml_escape(s: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::layout::{LayoutDiagnostics, PageLayout, PageMargins, RuledBoxBlock};
+
+    #[test]
+    fn uniform_multipage_docx_emits_title_pg_and_empty_box_row_has_p() {
+        let layout = DocumentLayout {
+            margins: PageMargins {
+                top_pt: 72.0,
+                bottom_pt: 72.0,
+                left_pt: 72.0,
+                right_pt: 72.0,
+            },
+            footer: FooterConfig {
+                mode: FooterMode::Uniform(TextAlign::Center),
+                suppress_first_page: true,
+                distance_from_bottom_pt: 36.0,
+                ..FooterConfig::default()
+            },
+            body_font_name: "SimSun".to_string(),
+            body_font_size_pt: 12.0,
+            char_scale_pct: 100,
+            diagnostics: LayoutDiagnostics::default(),
+            pages: vec![
+                PageLayout {
+                    page_number: 1,
+                    width_pt: 595.0,
+                    height_pt: 842.0,
+                    elements: vec![],
+                    floating_seals: vec![],
+                    footer_text: None,
+                    explicit_break_after: true,
+                },
+                PageLayout {
+                    page_number: 2,
+                    width_pt: 595.0,
+                    height_pt: 842.0,
+                    elements: vec![PageElement::BottomRuledBox(RuledBoxBlock {
+                        rows: vec![vec![]],
+                        top_rule_pt: 1.0,
+                        middle_rule_pt: 0.5,
+                        bottom_rule_pt: 1.0,
+                    })],
+                    floating_seals: vec![],
+                    footer_text: None,
+                    explicit_break_after: false,
+                },
+            ],
+        };
+        let bytes = build_docx(&layout, &DocxOptions::default()).unwrap();
+        let mut zip = zip::ZipArchive::new(Cursor::new(bytes)).unwrap();
+        let mut doc_xml = String::new();
+        std::io::Read::read_to_string(&mut zip.by_name("word/document.xml").unwrap(), &mut doc_xml)
+            .unwrap();
+        assert!(
+            doc_xml.contains("<w:titlePg/>"),
+            "expected <w:titlePg/> in {doc_xml}"
+        );
+        assert!(
+            doc_xml.contains("<w:p/>"),
+            "empty BottomRuledBox row must contain <w:p/>"
+        );
+    }
 }

@@ -15,7 +15,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use slint::winit_030::winit::window::Window as WinitWindow;
@@ -25,6 +25,7 @@ use x11rb::protocol::xproto::{
     self, Atom, AtomEnum, CLIENT_MESSAGE_EVENT, ClientMessageData, ClientMessageEvent,
     ConnectionExt as _, EventMask, PropMode,
 };
+use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as _;
 
 use crate::icon;
@@ -39,22 +40,36 @@ pub struct DesktopAssets {
     pub light_colors_file: Option<PathBuf>,
 }
 
-/// Returns true on domestic Chinese Linux desktops (UKUI / Kylin / Deepin / DDE / UOS).
-pub fn is_domestic_desktop() -> bool {
-    for var in ["XDG_CURRENT_DESKTOP", "XDG_SESSION_DESKTOP", "DESKTOP_SESSION"] {
-        if let Ok(val) = std::env::var(var) {
-            let lower = val.to_ascii_lowercase();
-            if lower.contains("ukui")
-                || lower.contains("kylin")
-                || lower.contains("deepin")
-                || lower.contains("dde")
-                || lower.contains("uos")
-            {
-                return true;
-            }
+/// Returns the lowercased desktop environment identifiers joined together.
+fn current_desktop_hint() -> String {
+    let mut parts = Vec::new();
+    for var in [
+        "XDG_CURRENT_DESKTOP",
+        "XDG_SESSION_DESKTOP",
+        "DESKTOP_SESSION",
+    ] {
+        if let Ok(val) = std::env::var(var)
+            && !val.trim().is_empty()
+        {
+            parts.push(val.to_ascii_lowercase());
         }
     }
-    false
+    parts.join(":")
+}
+
+pub(crate) fn is_ukui_desktop() -> bool {
+    let hint = current_desktop_hint();
+    hint.contains("ukui") || hint.contains("kylin")
+}
+
+pub(crate) fn is_dde_desktop() -> bool {
+    let hint = current_desktop_hint();
+    hint.contains("deepin") || hint.contains("dde") || hint.contains("uos")
+}
+
+/// Returns true on domestic Chinese Linux desktops (UKUI / Kylin / Deepin / DDE / UOS).
+pub fn is_domestic_desktop() -> bool {
+    is_ukui_desktop() || is_dde_desktop()
 }
 
 /// Force the `winit 0.30` unix event loop backend explicitly via `EventLoopBuilder`.
@@ -140,27 +155,47 @@ pub fn configure_unix_event_loop(
 /// Best-effort system dark-mode detection across UKUI (Kylin), DDE (UOS),
 /// GNOME/GTK, KDE/KWin, and `GTK_THEME`.
 pub fn detect_system_dark() -> bool {
-    // 1. UKUI (Kylin V10 SP1)
-    if let Some(out) = run_gsettings(&["get", "org.ukui.style", "style-name"]) {
+    // 1. UKUI (Kylin V10 SP1) — gated to avoid spawning gsettings on unrelated DEs.
+    if is_ukui_desktop()
+        && let Some(out) = run_gsettings(&["get", "org.ukui.style", "style-name"])
+    {
         let lower = out.to_ascii_lowercase();
         if lower.contains("dark") || lower.contains("black") {
-            log_debug!("linux_desktop", "detect_system_dark: org.ukui.style={} -> dark", out);
+            log_debug!(
+                "linux_desktop",
+                "detect_system_dark: org.ukui.style={} -> dark",
+                out
+            );
             return true;
         }
         if lower.contains("light") || lower.contains("white") || lower.contains("default") {
-            log_debug!("linux_desktop", "detect_system_dark: org.ukui.style={} -> light", out);
+            log_debug!(
+                "linux_desktop",
+                "detect_system_dark: org.ukui.style={} -> light",
+                out
+            );
             return false;
         }
     }
-    // 2. UOS / Deepin DDE Appearance D-Bus (zero extra deps via dbus-send)
-    if let Some(out) = run_dbus_deepin_gtk_theme() {
+    // 2. UOS / Deepin DDE Appearance D-Bus — gated to avoid spawning dbus-send on unrelated DEs.
+    if is_dde_desktop()
+        && let Some(out) = run_dbus_deepin_gtk_theme()
+    {
         let lower = out.to_ascii_lowercase();
         if lower.contains("dark") {
-            log_debug!("linux_desktop", "detect_system_dark: deepin GtkTheme={} -> dark", out);
+            log_debug!(
+                "linux_desktop",
+                "detect_system_dark: deepin GtkTheme={} -> dark",
+                out
+            );
             return true;
         }
         if lower.contains("light") || lower.contains("deepin") {
-            log_debug!("linux_desktop", "detect_system_dark: deepin GtkTheme={} -> light", out);
+            log_debug!(
+                "linux_desktop",
+                "detect_system_dark: deepin GtkTheme={} -> light",
+                out
+            );
             return false;
         }
     }
@@ -168,11 +203,19 @@ pub fn detect_system_dark() -> bool {
     if let Some(out) = run_gsettings(&["get", "org.gnome.desktop.interface", "color-scheme"]) {
         let lower = out.to_ascii_lowercase();
         if lower.contains("prefer-dark") {
-            log_debug!("linux_desktop", "detect_system_dark: color-scheme={} -> dark", out);
+            log_debug!(
+                "linux_desktop",
+                "detect_system_dark: color-scheme={} -> dark",
+                out
+            );
             return true;
         }
         if lower.contains("prefer-light") || lower.contains("default") {
-            log_debug!("linux_desktop", "detect_system_dark: color-scheme={} -> light", out);
+            log_debug!(
+                "linux_desktop",
+                "detect_system_dark: color-scheme={} -> light",
+                out
+            );
             return false;
         }
     }
@@ -180,7 +223,11 @@ pub fn detect_system_dark() -> bool {
     if let Some(out) = run_gsettings(&["get", "org.gnome.desktop.interface", "gtk-theme"]) {
         let lower = out.to_ascii_lowercase();
         if lower.contains("dark") {
-            log_debug!("linux_desktop", "detect_system_dark: gtk-theme={} -> dark", out);
+            log_debug!(
+                "linux_desktop",
+                "detect_system_dark: gtk-theme={} -> dark",
+                out
+            );
             return true;
         }
     }
@@ -191,7 +238,11 @@ pub fn detect_system_dark() -> bool {
             for line in text.lines() {
                 if let Some(val) = line.trim().strip_prefix("ColorScheme=") {
                     if val.to_ascii_lowercase().contains("dark") {
-                        log_debug!("linux_desktop", "detect_system_dark: kdeglobals ColorScheme={} -> dark", val);
+                        log_debug!(
+                            "linux_desktop",
+                            "detect_system_dark: kdeglobals ColorScheme={} -> dark",
+                            val
+                        );
                         return true;
                     }
                 }
@@ -201,11 +252,18 @@ pub fn detect_system_dark() -> bool {
     // 6. GTK_THEME environment variable fallback
     if let Ok(val) = std::env::var("GTK_THEME") {
         if val.to_ascii_lowercase().contains("dark") {
-            log_debug!("linux_desktop", "detect_system_dark: GTK_THEME={} -> dark", val);
+            log_debug!(
+                "linux_desktop",
+                "detect_system_dark: GTK_THEME={} -> dark",
+                val
+            );
             return true;
         }
     }
-    log_debug!("linux_desktop", "detect_system_dark: no dark theme detected -> light");
+    log_debug!(
+        "linux_desktop",
+        "detect_system_dark: no dark theme detected -> light"
+    );
     false
 }
 
@@ -275,7 +333,12 @@ fn write_if_changed(path: &Path, data: &[u8]) {
         return;
     }
     match fs::write(path, data) {
-        Ok(()) => log_debug!("linux_desktop", "wrote {} ({} bytes)", path.display(), data.len()),
+        Ok(()) => log_debug!(
+            "linux_desktop",
+            "wrote {} ({} bytes)",
+            path.display(),
+            data.len()
+        ),
         Err(e) => log_warn!("linux_desktop", "write({}) failed: {}", path.display(), e),
     }
 }
@@ -365,8 +428,8 @@ pub fn probe_linux_file_assoc() -> (bool, bool, Option<String>) {
 /// Register user-level `.ceb` / `.cebx` MIME types, `.desktop` Open-With entry,
 /// and `mimeapps.list` defaults (zero root/pkexec).
 pub fn register_linux_file_assoc() -> anyhow::Result<String> {
-    let data_home = xdg_data_home()
-        .ok_or_else(|| anyhow::anyhow!("无法定位 XDG_DATA_HOME / HOME 目录"))?;
+    let data_home =
+        xdg_data_home().ok_or_else(|| anyhow::anyhow!("无法定位 XDG_DATA_HOME / HOME 目录"))?;
     let icon_128 = data_home.join("icons/hicolor/128x128/apps/ceb2pdf.png");
     if let Ok(png128) = icon::render_app_icon_png(128) {
         write_if_changed(&icon_128, &png128);
@@ -432,8 +495,8 @@ pub fn register_linux_file_assoc() -> anyhow::Result<String> {
 
 /// Remove user-level `.ceb` / `.cebx` MIME registration while keeping portable taskbar desktop entry intact.
 pub fn unregister_linux_file_assoc() -> anyhow::Result<()> {
-    let data_home = xdg_data_home()
-        .ok_or_else(|| anyhow::anyhow!("无法定位 XDG_DATA_HOME / HOME 目录"))?;
+    let data_home =
+        xdg_data_home().ok_or_else(|| anyhow::anyhow!("无法定位 XDG_DATA_HOME / HOME 目录"))?;
     let mime_xml = data_home.join("mime/packages/ceb2pdf.xml");
     match fs::remove_file(&mime_xml) {
         Ok(()) => {}
@@ -509,14 +572,9 @@ pub fn ensure_desktop_assets() -> DesktopAssets {
     let desktop_path = data_home.join("applications").join("ceb2pdf.desktop");
     let try_exec = try_exec_for_desktop();
     let desktop_content = match fs::read_to_string(&desktop_path) {
-        Ok(existing) if !existing.trim().is_empty() => xdg_assoc::update_existing_desktop_entry(
-            &existing,
-            &icon_128,
-            None,
-            try_exec.as_deref(),
-            None,
-            None,
-        ),
+        Ok(existing) if !existing.trim().is_empty() => {
+            xdg_assoc::update_existing_desktop_entry(&existing, &icon_128, None, None, None, None)
+        }
         _ => xdg_assoc::build_desktop_entry(
             &exec_command_for_desktop(),
             try_exec.as_deref(),
@@ -609,8 +667,90 @@ pub fn x11_window_id(win: &WinitWindow) -> Option<u32> {
     }
 }
 
-fn intern(conn: &impl Connection, name: &[u8]) -> Option<Atom> {
-    conn.intern_atom(false, name).ok()?.reply().ok().map(|r| r.atom)
+struct X11Atoms {
+    net_wm_icon: Option<Atom>,
+    wm_client_leader: Option<Atom>,
+    utf8_string: Option<Atom>,
+    gtk_application_id: Option<Atom>,
+    kde_desktop_file: Option<Atom>,
+    net_wm_state: Option<Atom>,
+    skip_taskbar: Option<Atom>,
+    skip_pager: Option<Atom>,
+    gtk_theme_variant: Option<Atom>,
+    kde_color_scheme: Option<Atom>,
+    net_wm_window_radius: Option<Atom>,
+}
+
+struct X11Session {
+    conn: RustConnection,
+    screen_num: usize,
+    atoms: X11Atoms,
+}
+
+impl X11Session {
+    fn connect() -> Result<Self, String> {
+        let (conn, screen_num) = x11rb::connect(None).map_err(|e| e.to_string())?;
+        // Batch all intern_atom requests before awaiting replies (single X11 round-trip).
+        let c_net_wm_icon = conn.intern_atom(false, b"_NET_WM_ICON").ok();
+        let c_leader = conn.intern_atom(false, b"WM_CLIENT_LEADER").ok();
+        let c_utf8 = conn.intern_atom(false, b"UTF8_STRING").ok();
+        let c_gtk_id = conn.intern_atom(false, b"_GTK_APPLICATION_ID").ok();
+        let c_kde_df = conn.intern_atom(false, b"_KDE_NET_WM_DESKTOP_FILE").ok();
+        let c_net_wm_state = conn.intern_atom(false, b"_NET_WM_STATE").ok();
+        let c_skip_taskbar = conn.intern_atom(false, b"_NET_WM_STATE_SKIP_TASKBAR").ok();
+        let c_skip_pager = conn.intern_atom(false, b"_NET_WM_STATE_SKIP_PAGER").ok();
+        let c_gtk_var = conn.intern_atom(false, b"_GTK_THEME_VARIANT").ok();
+        let c_kde_scheme = conn.intern_atom(false, b"_KDE_NET_WM_COLOR_SCHEME").ok();
+        let c_radius = conn.intern_atom(false, b"_NET_WM_WINDOW_RADIUS").ok();
+
+        let atom_of = |cookie: Option<
+            x11rb::cookie::Cookie<'_, RustConnection, xproto::InternAtomReply>,
+        >| { cookie?.reply().ok().map(|r| r.atom) };
+        let atoms = X11Atoms {
+            net_wm_icon: atom_of(c_net_wm_icon),
+            wm_client_leader: atom_of(c_leader),
+            utf8_string: atom_of(c_utf8),
+            gtk_application_id: atom_of(c_gtk_id),
+            kde_desktop_file: atom_of(c_kde_df),
+            net_wm_state: atom_of(c_net_wm_state),
+            skip_taskbar: atom_of(c_skip_taskbar),
+            skip_pager: atom_of(c_skip_pager),
+            gtk_theme_variant: atom_of(c_gtk_var),
+            kde_color_scheme: atom_of(c_kde_scheme),
+            net_wm_window_radius: atom_of(c_radius),
+        };
+        Ok(Self {
+            conn,
+            screen_num,
+            atoms,
+        })
+    }
+}
+
+fn with_x11_session<F>(op: &str, win_id: u32, f: F)
+where
+    F: FnOnce(&X11Session) -> bool,
+{
+    static SESSION: OnceLock<Mutex<Option<X11Session>>> = OnceLock::new();
+    let slot = SESSION.get_or_init(|| Mutex::new(None));
+    let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.is_none() {
+        match X11Session::connect() {
+            Ok(session) => *guard = Some(session),
+            Err(e) => {
+                log_warn!(
+                    "linux_desktop",
+                    "x11rb::connect failed for {op}(0x{win_id:x}): {e}"
+                );
+                return;
+            }
+        }
+    }
+    let keep = guard.as_ref().is_some_and(f);
+    if !keep {
+        // Connection flush failed; drop so next call reconnects cleanly.
+        *guard = None;
+    }
 }
 
 fn cached_net_wm_icon() -> &'static [u32] {
@@ -620,68 +760,59 @@ fn cached_net_wm_icon() -> &'static [u32] {
 
 /// Write multi-size `_NET_WM_ICON` and (when `full`) ICCCM/EWMH taskbar identity properties.
 pub fn apply_x11_window_properties(win_id: u32, assets: &DesktopAssets, full: bool) {
-    let (conn, screen_num) = match x11rb::connect(None) {
-        Ok(c) => c,
-        Err(e) => {
-            log_warn!(
-                "linux_desktop",
-                "x11rb::connect failed for apply_x11_window_properties(0x{:x}): {}",
-                win_id,
-                e
-            );
-            return;
-        }
-    };
     log_debug!(
         "linux_desktop",
         "apply_x11_window_properties win_id=0x{:x} full={}",
         win_id,
         full
     );
-
-    if let Some(net_wm_icon) = intern(&conn, b"_NET_WM_ICON") {
-        let _ = conn.change_property32(
-            PropMode::REPLACE,
-            win_id,
-            net_wm_icon,
-            AtomEnum::CARDINAL,
-            cached_net_wm_icon(),
-        );
-    }
-
-    if full {
-        // ICCCM WM_HINTS: InputHint(1) | StateHint(2) | WindowGroupHint(64), input=1, NormalState(1)
-        let wm_hints: [u32; 9] = [1 | 2 | 64, 1, 1, 0, 0, 0, 0, 0, win_id];
-        let _ = conn.change_property32(
-            PropMode::REPLACE,
-            win_id,
-            AtomEnum::WM_HINTS,
-            AtomEnum::WM_HINTS,
-            &wm_hints,
-        );
-
-        if let Some(leader) = intern(&conn, b"WM_CLIENT_LEADER") {
+    with_x11_session("apply_x11_window_properties", win_id, |session| {
+        let conn = &session.conn;
+        let atoms = &session.atoms;
+        if let Some(net_wm_icon) = atoms.net_wm_icon {
             let _ = conn.change_property32(
                 PropMode::REPLACE,
                 win_id,
-                leader,
-                AtomEnum::WINDOW,
-                &[win_id],
+                net_wm_icon,
+                AtomEnum::CARDINAL,
+                cached_net_wm_icon(),
             );
         }
 
-        if let Some(utf8) = intern(&conn, b"UTF8_STRING") {
-            if let Some(gtk_id) = intern(&conn, b"_GTK_APPLICATION_ID") {
-                let _ = conn.change_property8(
+        if full {
+            // ICCCM WM_HINTS: InputHint(1) | StateHint(2) | WindowGroupHint(64), input=1, NormalState(1)
+            let wm_hints: [u32; 9] = [1 | 2 | 64, 1, 1, 0, 0, 0, 0, 0, win_id];
+            let _ = conn.change_property32(
+                PropMode::REPLACE,
+                win_id,
+                AtomEnum::WM_HINTS,
+                AtomEnum::WM_HINTS,
+                &wm_hints,
+            );
+
+            if let Some(leader) = atoms.wm_client_leader {
+                let _ = conn.change_property32(
                     PropMode::REPLACE,
                     win_id,
-                    gtk_id,
-                    utf8,
-                    APP_ID.as_bytes(),
+                    leader,
+                    AtomEnum::WINDOW,
+                    &[win_id],
                 );
             }
-            if let Some(ref df) = assets.desktop_file {
-                if let Some(kde_df) = intern(&conn, b"_KDE_NET_WM_DESKTOP_FILE") {
+
+            if let Some(utf8) = atoms.utf8_string {
+                if let Some(gtk_id) = atoms.gtk_application_id {
+                    let _ = conn.change_property8(
+                        PropMode::REPLACE,
+                        win_id,
+                        gtk_id,
+                        utf8,
+                        APP_ID.as_bytes(),
+                    );
+                }
+                if let Some(ref df) = assets.desktop_file
+                    && let Some(kde_df) = atoms.kde_desktop_file
+                {
                     let _ = conn.change_property8(
                         PropMode::REPLACE,
                         win_id,
@@ -691,15 +822,12 @@ pub fn apply_x11_window_properties(win_id: u32, assets: &DesktopAssets, full: bo
                     );
                 }
             }
-        }
 
-        // Explicitly clear SKIP_TASKBAR / SKIP_PAGER on the root window.
-        if let (Some(net_wm_state), Some(skip_taskbar), Some(skip_pager)) = (
-            intern(&conn, b"_NET_WM_STATE"),
-            intern(&conn, b"_NET_WM_STATE_SKIP_TASKBAR"),
-            intern(&conn, b"_NET_WM_STATE_SKIP_PAGER"),
-        ) {
-            if let Some(screen) = conn.setup().roots.get(screen_num) {
+            // Explicitly clear SKIP_TASKBAR / SKIP_PAGER on the root window.
+            if let (Some(net_wm_state), Some(skip_taskbar), Some(skip_pager)) =
+                (atoms.net_wm_state, atoms.skip_taskbar, atoms.skip_pager)
+                && let Some(screen) = conn.setup().roots.get(session.screen_num)
+            {
                 let ev = ClientMessageEvent {
                     response_type: CLIENT_MESSAGE_EVENT,
                     format: 32,
@@ -716,52 +844,49 @@ pub fn apply_x11_window_properties(win_id: u32, assets: &DesktopAssets, full: bo
                 );
             }
         }
-    }
 
-    let _ = conn.sync();
+        conn.flush().is_ok()
+    });
 }
 
 /// Apply dark/light titlebar hints for both GTK-based WMs (`_GTK_THEME_VARIANT`)
 /// and KDE/KWin/UKUI-KWin (`_KDE_NET_WM_COLOR_SCHEME`).
 pub fn apply_x11_titlebar_theme(win_id: u32, mode: i32, is_dark: bool, assets: &DesktopAssets) {
-    let (conn, _) = match x11rb::connect(None) {
-        Ok(c) => c,
-        Err(e) => {
-            log_warn!(
-                "linux_desktop",
-                "x11rb::connect failed for apply_x11_titlebar_theme(0x{:x}): {}",
-                win_id,
-                e
-            );
-            return;
-        }
-    };
-
-    let variant = if is_dark { b"dark".as_slice() } else { b"light".as_slice() };
-    if let (Some(utf8), Some(gtk_var)) = (intern(&conn, b"UTF8_STRING"), intern(&conn, b"_GTK_THEME_VARIANT")) {
-        let _ = conn.change_property8(PropMode::REPLACE, win_id, gtk_var, utf8, variant);
-    }
-
     let mut applied_scheme = "<deleted>";
-    if let Some(kde_scheme) = intern(&conn, b"_KDE_NET_WM_COLOR_SCHEME") {
-        let target_file = match mode {
-            1 => assets.light_colors_file.as_deref(),
-            2 => assets.dark_colors_file.as_deref(),
-            _ => None, // Follow System: let KWin track the desktop theme natively
-        };
-        if let Some(path) = target_file {
-            applied_scheme = path.to_str().unwrap_or("<non-utf8>");
-            let _ = conn.change_property8(
-                PropMode::REPLACE,
-                win_id,
-                kde_scheme,
-                AtomEnum::STRING,
-                path.to_string_lossy().as_bytes(),
-            );
+    with_x11_session("apply_x11_titlebar_theme", win_id, |session| {
+        let conn = &session.conn;
+        let atoms = &session.atoms;
+        let variant = if is_dark {
+            b"dark".as_slice()
         } else {
-            let _ = conn.delete_property(win_id, kde_scheme);
+            b"light".as_slice()
+        };
+        if let (Some(utf8), Some(gtk_var)) = (atoms.utf8_string, atoms.gtk_theme_variant) {
+            let _ = conn.change_property8(PropMode::REPLACE, win_id, gtk_var, utf8, variant);
         }
-    }
+
+        if let Some(kde_scheme) = atoms.kde_color_scheme {
+            let target_file = match mode {
+                1 => assets.light_colors_file.as_deref(),
+                2 => assets.dark_colors_file.as_deref(),
+                _ => None, // Follow System: let KWin track the desktop theme natively
+            };
+            if let Some(path) = target_file {
+                applied_scheme = path.to_str().unwrap_or("<non-utf8>");
+                let _ = conn.change_property8(
+                    PropMode::REPLACE,
+                    win_id,
+                    kde_scheme,
+                    AtomEnum::STRING,
+                    path.to_string_lossy().as_bytes(),
+                );
+            } else {
+                let _ = conn.delete_property(win_id, kde_scheme);
+            }
+        }
+
+        conn.flush().is_ok()
+    });
 
     log_debug!(
         "linux_desktop",
@@ -771,8 +896,6 @@ pub fn apply_x11_titlebar_theme(win_id: u32, mode: i32, is_dark: bool, assets: &
         if is_dark { "dark" } else { "light" },
         applied_scheme
     );
-
-    let _ = conn.sync();
 }
 
 /// Apply rounded window corners on X11/XWayland using `SHAPE` bounding rectangles
@@ -794,64 +917,55 @@ pub fn apply_x11_window_corners(
         (10.0 * scale_factor.max(0.5)).round().clamp(4.0, 32.0) as u16
     };
 
-    let (conn, _) = match x11rb::connect(None) {
-        Ok(c) => c,
-        Err(e) => {
-            log_warn!(
-                "linux_desktop",
-                "x11rb::connect failed for apply_x11_window_corners(0x{:x}): {}",
+    with_x11_session("apply_x11_window_corners", win_id, |session| {
+        let conn = &session.conn;
+        if let Some(radius_atom) = session.atoms.net_wm_window_radius {
+            let _ = conn.change_property32(
+                PropMode::REPLACE,
                 win_id,
-                e
+                radius_atom,
+                AtomEnum::CARDINAL,
+                &[radius as u32],
             );
-            return;
         }
-    };
 
-    if let Some(radius_atom) = intern(&conn, b"_NET_WM_WINDOW_RADIUS") {
-        let _ = conn.change_property32(
-            PropMode::REPLACE,
-            win_id,
-            radius_atom,
-            AtomEnum::CARDINAL,
-            &[radius as u32],
-        );
-    }
+        if radius == 0 {
+            let _ = shape::mask(
+                conn,
+                shape::SO::SET,
+                shape::SK::BOUNDING,
+                win_id,
+                0,
+                0,
+                x11rb::NONE,
+            );
+        } else {
+            let w = width.min(u16::MAX as u32) as u16;
+            let h = height.min(u16::MAX as u32) as u16;
+            let rects: Vec<xproto::Rectangle> = xdg_assoc::build_rounded_window_rects(w, h, radius)
+                .into_iter()
+                .map(|(x, y, width, height)| xproto::Rectangle {
+                    x,
+                    y,
+                    width,
+                    height,
+                })
+                .collect();
+            let _ = shape::rectangles(
+                conn,
+                shape::SO::SET,
+                shape::SK::BOUNDING,
+                xproto::ClipOrdering::YX_BANDED,
+                win_id,
+                0,
+                0,
+                &rects,
+            );
+        }
 
-    if radius == 0 {
-        let _ = shape::mask(
-            &conn,
-            shape::SO::SET,
-            shape::SK::BOUNDING,
-            win_id,
-            0,
-            0,
-            x11rb::NONE,
-        );
-    } else {
-        let w = width.min(u16::MAX as u32) as u16;
-        let h = height.min(u16::MAX as u32) as u16;
-        let rects: Vec<xproto::Rectangle> = xdg_assoc::build_rounded_window_rects(w, h, radius)
-            .into_iter()
-            .map(|(x, y, width, height)| xproto::Rectangle {
-                x,
-                y,
-                width,
-                height,
-            })
-            .collect();
-        let _ = shape::rectangles(
-            &conn,
-            shape::SO::SET,
-            shape::SK::BOUNDING,
-            xproto::ClipOrdering::YX_BANDED,
-            win_id,
-            0,
-            0,
-            &rects,
-        );
-    }
+        conn.flush().is_ok()
+    });
 
-    let _ = conn.flush();
     log_debug!(
         "linux_desktop",
         "apply_x11_window_corners win_id=0x{:x} {}x{} r={} max={}",

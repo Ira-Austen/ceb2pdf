@@ -6,23 +6,25 @@
 //! bundled multi-megabyte CJK fonts or compile-time `fontconfig-dev`.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
-use fontique::{Attributes, Collection, CollectionOptions, FamilyId, FontStyle, FontWeight, SourceCache};
+use fontique::{
+    Attributes, Collection, CollectionOptions, FamilyId, FontStyle, FontWeight, SourceCache,
+};
 use hayro::hayro_interpret::hayro_cmap::CidFamily;
 use hayro::hayro_interpret::{
     InterpreterSettings,
     font::{FallbackFontQuery, FontData, FontQuery},
 };
 
-struct FontStore {
+type FontCacheKey = ([Option<String>; 3], u8, bool, bool);
+
+struct FontiqueInner {
     collection: Collection,
     source_cache: SourceCache,
-    /// Cache resolved `(family_key, is_bold, is_italic)` -> `(FontData, index)`.
-    resolved_cache: HashMap<(String, bool, bool), Option<(FontData, u32)>>,
 }
 
-impl FontStore {
+impl FontiqueInner {
     fn new() -> Self {
         let mut collection = Collection::new(CollectionOptions {
             shared: false,
@@ -32,7 +34,6 @@ impl FontStore {
         Self {
             collection,
             source_cache: SourceCache::new_shared(),
-            resolved_cache: HashMap::new(),
         }
     }
 
@@ -42,55 +43,97 @@ impl FontStore {
         is_bold: bool,
         is_italic: bool,
     ) -> Option<(FontData, u32)> {
-        let cache_key = (families.join("|"), is_bold, is_italic);
-        if let Some(hit) = self.resolved_cache.get(&cache_key) {
-            return hit.clone();
-        }
-
         let ids: Vec<FamilyId> = families
             .iter()
             .filter_map(|name| self.collection.family_id(name))
             .collect();
-
-        let result = if !ids.is_empty() {
-            let mut query = self.collection.query(&mut self.source_cache);
-            query.set_families(ids.iter().copied());
-            query.set_attributes(Attributes {
-                width: fontique::FontWidth::NORMAL,
-                style: if is_italic {
-                    FontStyle::Italic
-                } else {
-                    FontStyle::Normal
-                },
-                weight: if is_bold {
-                    FontWeight::BOLD
-                } else {
-                    FontWeight::NORMAL
-                },
-            });
-
-            let mut found: Option<(FontData, u32)> = None;
-            query.matches_with(|font| {
-                let data: FontData = Arc::new(font.blob.clone());
-                found = Some((data, font.index));
-                fontique::QueryStatus::Stop
-            });
-            found
-        } else {
-            None
-        };
-
-        if self.resolved_cache.len() >= 512 {
-            self.resolved_cache.clear();
+        if ids.is_empty() {
+            return None;
         }
-        self.resolved_cache.insert(cache_key, result.clone());
-        result
+        let mut query = self.collection.query(&mut self.source_cache);
+        query.set_families(ids.iter().copied());
+        query.set_attributes(Attributes {
+            width: fontique::FontWidth::NORMAL,
+            style: if is_italic {
+                FontStyle::Italic
+            } else {
+                FontStyle::Normal
+            },
+            weight: if is_bold {
+                FontWeight::BOLD
+            } else {
+                FontWeight::NORMAL
+            },
+        });
+
+        let mut found: Option<(FontData, u32)> = None;
+        query.matches_with(|font| {
+            let data: FontData = Arc::new(font.blob.clone());
+            found = Some((data, font.index));
+            fontique::QueryStatus::Stop
+        });
+        found
     }
 }
 
-fn global_font_store() -> &'static Mutex<FontStore> {
-    static STORE: OnceLock<Mutex<FontStore>> = OnceLock::new();
-    STORE.get_or_init(|| Mutex::new(FontStore::new()))
+struct FontStore {
+    /// Readers share this cache without locking the font collection.
+    resolved_cache: RwLock<HashMap<FontCacheKey, Option<(FontData, u32)>>>,
+    inner: Mutex<FontiqueInner>,
+}
+
+impl FontStore {
+    fn new() -> Self {
+        Self {
+            resolved_cache: RwLock::new(HashMap::new()),
+            inner: Mutex::new(FontiqueInner::new()),
+        }
+    }
+
+    fn get_cached(&self, key: &FontCacheKey) -> Option<Option<(FontData, u32)>> {
+        self.resolved_cache
+            .read()
+            .ok()
+            .and_then(|map| map.get(key).cloned())
+    }
+
+    fn insert_cached(&self, key: FontCacheKey, val: Option<(FontData, u32)>) {
+        if let Ok(mut map) = self.resolved_cache.write() {
+            if map.len() >= 512 {
+                map.clear();
+            }
+            map.insert(key, val);
+        }
+    }
+
+    fn resolve_from_families(
+        &self,
+        families: &[&str],
+        is_bold: bool,
+        is_italic: bool,
+    ) -> Option<(FontData, u32)> {
+        self.inner
+            .lock()
+            .ok()
+            .and_then(|mut inner| inner.resolve_from_families(families, is_bold, is_italic))
+    }
+}
+
+fn global_font_store() -> &'static FontStore {
+    static STORE: OnceLock<FontStore> = OnceLock::new();
+    STORE.get_or_init(FontStore::new)
+}
+
+fn cid_family_tag(cid: Option<&CidFamily>) -> u8 {
+    match cid {
+        None => 0,
+        Some(CidFamily::AdobeGB1) => 1,
+        Some(CidFamily::AdobeCNS1) => 2,
+        Some(CidFamily::AdobeJapan1) => 3,
+        Some(CidFamily::AdobeKorea1) => 4,
+        Some(CidFamily::AdobeIdentity) => 5,
+        Some(CidFamily::Custom { .. }) => 6,
+    }
 }
 
 const FALLBACK_FANGSONG: &[&str] = &[
@@ -336,11 +379,36 @@ fn looks_like_cjk_font_name(name: &str) -> bool {
     }
     let lower = name.to_ascii_lowercase();
     const EXPLICIT_SUBSTRS: &[&str] = &[
-        "simsun", "nsimsun", "simhei", "fangsong", "kaiti", "yahei", "stsong",
-        "stfangsong", "stkaiti", "stheiti", "songti", "heiti", "pingfang",
-        "mingliu", "pmingliu", "hiragino", "meiryo", "malgun", "wenquanyi",
-        "sourcehan", "notosanscjk", "notoserifcjk", "droidsansfallback",
-        "fzxiao", "fzdabiao", "fzshu", "fzzhong", "fzfang", "fzkai", "fzhei",
+        "simsun",
+        "nsimsun",
+        "simhei",
+        "fangsong",
+        "kaiti",
+        "yahei",
+        "stsong",
+        "stfangsong",
+        "stkaiti",
+        "stheiti",
+        "songti",
+        "heiti",
+        "pingfang",
+        "mingliu",
+        "pmingliu",
+        "hiragino",
+        "meiryo",
+        "malgun",
+        "wenquanyi",
+        "sourcehan",
+        "notosanscjk",
+        "notoserifcjk",
+        "droidsansfallback",
+        "fzxiao",
+        "fzdabiao",
+        "fzshu",
+        "fzzhong",
+        "fzfang",
+        "fzkai",
+        "fzhei",
         "cjk",
     ];
     if EXPLICIT_SUBSTRS.iter().any(|p| lower.contains(p)) {
@@ -350,6 +418,12 @@ fn looks_like_cjk_font_name(name: &str) -> bool {
     lower
         .split(|c: char| !c.is_ascii_alphanumeric())
         .any(|tok| matches!(tok, "han" | "song" | "ming" | "kai" | "hei" | "fang" | "fz"))
+}
+
+/// Shared `hayro` `InterpreterSettings` initialized once per process.
+pub fn shared_interpreter_settings() -> &'static InterpreterSettings {
+    static SETTINGS: OnceLock<InterpreterSettings> = OnceLock::new();
+    SETTINGS.get_or_init(build_interpreter_settings)
 }
 
 /// Build `hayro` `InterpreterSettings` using embedded standard fonts/CMaps plus
@@ -377,6 +451,24 @@ fn resolve_fallback_font(fb: &FallbackFontQuery) -> Option<(FontData, u32)> {
     let want_cjk = is_cjk_collection(fb) || primary_name.is_some_and(looks_like_cjk_font_name);
 
     if want_cjk {
+        let cache_key: FontCacheKey = (
+            [
+                fb.post_script_name.clone(),
+                fb.font_name.clone(),
+                fb.font_family.clone(),
+            ],
+            cid_family_tag(cid_family),
+            fb.is_bold,
+            fb.is_italic,
+        );
+        let store = global_font_store();
+        if let Some(cached) = store.get_cached(&cache_key) {
+            if let Some(hit) = cached {
+                return Some(hit);
+            }
+            return Some(fb.pick_standard_font().get_font_data());
+        }
+
         let mut candidates: Vec<String> = Vec::new();
         for name in [
             fb.post_script_name.as_deref(),
@@ -399,16 +491,12 @@ fn resolve_fallback_font(fb: &FallbackFontQuery) -> Option<(FontData, u32)> {
             }
         }
 
-        if let Ok(mut store) = global_font_store().lock() {
-            if let Some(hit) = store.resolve_from_families(&static_refs, fb.is_bold, fb.is_italic) {
-                return Some(hit);
-            }
-            // Last-resort direct family lookup with generic CJK fallback chain.
-            if let Some(hit) =
-                store.resolve_from_families(FALLBACK_GENERIC_GB, fb.is_bold, fb.is_italic)
-            {
-                return Some(hit);
-            }
+        let found = store
+            .resolve_from_families(&static_refs, fb.is_bold, fb.is_italic)
+            .or_else(|| store.resolve_from_families(FALLBACK_GENERIC_GB, fb.is_bold, fb.is_italic));
+        store.insert_cached(cache_key, found.clone());
+        if let Some(hit) = found {
+            return Some(hit);
         }
     }
 
@@ -448,6 +536,31 @@ mod tests {
     }
 
     #[test]
+    fn fallback_respects_secondary_family_with_identical_postscript_names() {
+        let store = global_font_store();
+        for family in ["SimSun", "KaiTi", "Arial", "Times New Roman"] {
+            let fb = FallbackFontQuery {
+                post_script_name: Some("Missing-CJK-Review".into()),
+                font_family: Some(family.to_string()),
+                character_collection: Some(
+                    hayro::hayro_interpret::hayro_cmap::CharacterCollection {
+                        family: CidFamily::AdobeGB1,
+                        supplement: 5,
+                    },
+                ),
+                ..FallbackFontQuery::default()
+            };
+            let actual = resolve_fallback_font(&fb).unwrap();
+            let expected = store
+                .resolve_from_families(&[family], false, false)
+                .or_else(|| store.resolve_from_families(FALLBACK_GENERIC_GB, false, false))
+                .unwrap_or_else(|| fb.pick_standard_font().get_font_data());
+            assert_eq!(actual.1, expected.1, "{family}");
+            assert!((*actual.0).as_ref() == (*expected.0).as_ref(), "{family}");
+        }
+    }
+
+    #[test]
     fn system_cjk_fallback_loads_real_font_bytes() {
         let fb = FallbackFontQuery {
             post_script_name: Some("FangSong".to_string()),
@@ -461,9 +574,7 @@ mod tests {
         assert!(!(*resolved.0).as_ref().is_empty());
         // Only assert >100 KiB when the host OS actually ships a CJK font.
         let has_sys_cjk = global_font_store()
-            .lock()
-            .ok()
-            .and_then(|mut s| s.resolve_from_families(FALLBACK_GENERIC_GB, false, false))
+            .resolve_from_families(FALLBACK_GENERIC_GB, false, false)
             .is_some();
         if has_sys_cjk {
             assert!(

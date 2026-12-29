@@ -28,6 +28,7 @@ pub(crate) struct CebxSecurityInfo {
     pub has_local_security: bool,
     pub security_path: Option<String>,
     pub local_security: Option<CebxLocalSecurity>,
+    pub parse_error: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -69,10 +70,10 @@ fn load_schemas(archive: &CebxArchive) -> Vec<BsgSchema> {
         .collect();
     keys.sort();
     for k in keys {
-        if let Some(bytes) = archive.files.get(k) {
-            if let Ok(s) = BsgSchema::parse(bytes) {
-                schemas.push(s);
-            }
+        if let Some(bytes) = archive.files.get(k)
+            && let Ok(s) = BsgSchema::parse(bytes)
+        {
+            schemas.push(s);
         }
     }
     schemas
@@ -141,59 +142,57 @@ fn collect_outlines(node: &XmlNode, level: u16, unit_scale: f64, out: &mut Vec<T
         let mut fit_mode = TocFitMode::Fit;
         let mut coords = [0.0f64; 4];
 
-        if let Some(actions) = node.child("Actions") {
-            if let Some(action) = actions.child("Action") {
-                if let Some(goto) = action.child("Goto") {
-                    if let Some(dest) = goto.child("Dest") {
-                        if let Some(pn) = dest.attr("PageNum").and_then(|s| s.parse::<u32>().ok()) {
-                            page = pn.max(1);
-                        }
-                        let left = dest
-                            .attr("Left")
-                            .and_then(|s| s.parse::<f64>().ok())
-                            .unwrap_or(0.0)
-                            * unit_scale;
-                        let top = dest
-                            .attr("Top")
-                            .and_then(|s| s.parse::<f64>().ok())
-                            .unwrap_or(0.0)
-                            * unit_scale;
-                        let right = dest
-                            .attr("Right")
-                            .and_then(|s| s.parse::<f64>().ok())
-                            .unwrap_or(0.0)
-                            * unit_scale;
-                        let bottom = dest
-                            .attr("Bottom")
-                            .and_then(|s| s.parse::<f64>().ok())
-                            .unwrap_or(0.0)
-                            * unit_scale;
-                        let zoom = dest
-                            .attr("Zoom")
-                            .and_then(|s| s.parse::<f64>().ok())
-                            .unwrap_or(0.0);
+        if let Some(actions) = node.child("Actions")
+            && let Some(action) = actions.child("Action")
+            && let Some(goto) = action.child("Goto")
+            && let Some(dest) = goto.child("Dest")
+        {
+            if let Some(pn) = dest.attr("PageNum").and_then(|s| s.parse::<u32>().ok()) {
+                page = pn.max(1);
+            }
+            let left = dest
+                .attr("Left")
+                .and_then(|s| s.parse::<f64>().ok())
+                .unwrap_or(0.0)
+                * unit_scale;
+            let top = dest
+                .attr("Top")
+                .and_then(|s| s.parse::<f64>().ok())
+                .unwrap_or(0.0)
+                * unit_scale;
+            let right = dest
+                .attr("Right")
+                .and_then(|s| s.parse::<f64>().ok())
+                .unwrap_or(0.0)
+                * unit_scale;
+            let bottom = dest
+                .attr("Bottom")
+                .and_then(|s| s.parse::<f64>().ok())
+                .unwrap_or(0.0)
+                * unit_scale;
+            let zoom = dest
+                .attr("Zoom")
+                .and_then(|s| s.parse::<f64>().ok())
+                .unwrap_or(0.0);
 
-                        match dest.attr("Type").unwrap_or("Fit") {
-                            "XYZ" => {
-                                fit_mode = TocFitMode::Xyz;
-                                coords = [left, top, zoom, 0.0];
-                            }
-                            "FitH" => {
-                                fit_mode = TocFitMode::FitH;
-                                coords = [top, 0.0, 0.0, 0.0];
-                            }
-                            "FitV" => {
-                                fit_mode = TocFitMode::FitV;
-                                coords = [left, 0.0, 0.0, 0.0];
-                            }
-                            "FitR" => {
-                                fit_mode = TocFitMode::FitR;
-                                coords = [left, top, right, bottom];
-                            }
-                            _ => fit_mode = TocFitMode::Fit,
-                        }
-                    }
+            match dest.attr("Type").unwrap_or("Fit") {
+                "XYZ" => {
+                    fit_mode = TocFitMode::Xyz;
+                    coords = [left, top, zoom, 0.0];
                 }
+                "FitH" => {
+                    fit_mode = TocFitMode::FitH;
+                    coords = [top, 0.0, 0.0, 0.0];
+                }
+                "FitV" => {
+                    fit_mode = TocFitMode::FitV;
+                    coords = [left, 0.0, 0.0, 0.0];
+                }
+                "FitR" => {
+                    fit_mode = TocFitMode::FitR;
+                    coords = [left, top, right, bottom];
+                }
+                _ => fit_mode = TocFitMode::Fit,
             }
         }
 
@@ -218,6 +217,29 @@ fn collect_outlines(node: &XmlNode, level: u16, unit_scale: f64, out: &mut Vec<T
     }
 }
 
+fn apply_security_xml(
+    sec_xml: &XmlNode,
+    doc_id_hex: Option<&str>,
+    version_major: u8,
+    version_minor: u8,
+    info: &mut CebxSecurityInfo,
+) -> bool {
+    let mut matched = false;
+    if sec_xml.child("DRMSecurity").is_some() {
+        info.is_drm = true;
+        matched = true;
+    }
+    if sec_xml.child("LocalSecurity").is_some() {
+        info.has_local_security = true;
+        matched = true;
+        match CebxLocalSecurity::parse(sec_xml, doc_id_hex, version_major, version_minor) {
+            Ok(ls) => info.local_security = Some(ls),
+            Err(e) => info.parse_error = Some(format!("{e:#}")),
+        }
+    }
+    matched
+}
+
 fn inspect_security(
     archive: &CebxArchive,
     schemas: &[BsgSchema],
@@ -226,10 +248,13 @@ fn inspect_security(
     version_major: u8,
     version_minor: u8,
 ) -> CebxSecurityInfo {
-    let mut is_drm = false;
-    let mut has_local_security = false;
-    let mut security_path = None;
-    let mut local_security = None;
+    let mut info = CebxSecurityInfo {
+        is_drm: false,
+        has_local_security: false,
+        security_path: None,
+        local_security: None,
+        parse_error: None,
+    };
 
     if let Some(sec_desc) = doc_body.child("SecDescription") {
         let sec_rel = sec_desc
@@ -239,82 +264,58 @@ fn inspect_security(
             .filter(|s| !s.is_empty());
         if let Some(p) = sec_rel {
             let resolved = resolve_cebx_path("/__main.xml", p);
-            security_path = Some(resolved.clone());
+            info.security_path = Some(resolved.clone());
             if let Some(bytes) = archive.get(&resolved) {
-                if let Ok(sec_xml) = parse_cebx_xml(bytes, schemas) {
-                    if sec_xml.child("DRMSecurity").is_some() {
-                        is_drm = true;
-                    }
-                    if sec_xml.child("LocalSecurity").is_some() {
-                        has_local_security = true;
-                        if let Ok(ls) = CebxLocalSecurity::parse(
+                match parse_cebx_xml(bytes, schemas) {
+                    Ok(sec_xml) => {
+                        apply_security_xml(
                             &sec_xml,
                             doc_id_hex,
                             version_major,
                             version_minor,
-                        ) {
-                            local_security = Some(ls);
-                        }
+                            &mut info,
+                        );
                     }
-                } else {
-                    has_local_security = true;
+                    Err(e) => {
+                        info.has_local_security = true;
+                        info.parse_error = Some(format!("Failed to parse {}: {e:#}", resolved));
+                    }
                 }
             }
         } else {
-            if sec_desc.child("DRMSecurity").is_some() {
-                is_drm = true;
-            }
-            if sec_desc.child("LocalSecurity").is_some() {
-                has_local_security = true;
-                if let Ok(ls) = CebxLocalSecurity::parse(
-                    sec_desc,
-                    doc_id_hex,
-                    version_major,
-                    version_minor,
-                ) {
-                    local_security = Some(ls);
-                }
-            }
+            apply_security_xml(
+                sec_desc,
+                doc_id_hex,
+                version_major,
+                version_minor,
+                &mut info,
+            );
         }
     }
 
     // Fallback: inspect any top-level Security*.xml file inside the archive.
-    if !is_drm && !has_local_security {
+    if !info.is_drm && !info.has_local_security {
         let mut keys: Vec<&String> = archive.files.keys().collect();
         keys.sort();
         for k in keys {
             let lower = k.to_ascii_lowercase();
-            if lower.ends_with("/security.xml") || lower.ends_with("securitydescription.xml") {
-                if let Some(bytes) = archive.files.get(k) {
-                    if let Ok(sec_xml) = parse_cebx_xml(bytes, schemas) {
-                        if sec_xml.child("DRMSecurity").is_some() {
-                            is_drm = true;
-                            security_path = Some(k.clone());
-                        }
-                        if sec_xml.child("LocalSecurity").is_some() {
-                            has_local_security = true;
-                            security_path = Some(k.clone());
-                            if let Ok(ls) = CebxLocalSecurity::parse(
-                                &sec_xml,
-                                doc_id_hex,
-                                version_major,
-                                version_minor,
-                            ) {
-                                local_security = Some(ls);
-                            }
-                        }
-                    }
-                }
+            if (lower.ends_with("/security.xml") || lower.ends_with("securitydescription.xml"))
+                && let Some(bytes) = archive.files.get(k)
+                && let Ok(sec_xml) = parse_cebx_xml(bytes, schemas)
+                && apply_security_xml(
+                    &sec_xml,
+                    doc_id_hex,
+                    version_major,
+                    version_minor,
+                    &mut info,
+                )
+            {
+                info.security_path = Some(k.clone());
             }
         }
     }
 
-    CebxSecurityInfo {
-        is_drm,
-        has_local_security,
-        security_path,
-        local_security,
-    }
+    info
 }
 
 fn parse_cebx_header(raw: &[u8]) -> Result<CebxHeader> {
@@ -350,16 +351,28 @@ fn parse_cebx_header(raw: &[u8]) -> Result<CebxHeader> {
         {
             doc_id_hex = Some(id.to_string());
         }
-        if let Some(t) = info.child("Title").map(|n| n.text.trim()).filter(|s| !s.is_empty()) {
+        if let Some(t) = info
+            .child("Title")
+            .map(|n| n.text.trim())
+            .filter(|s| !s.is_empty())
+        {
             title = Some(t.to_string());
             fields.push(t.to_string());
         }
-        if let Some(a) = info.child("Author").map(|n| n.text.trim()).filter(|s| !s.is_empty()) {
+        if let Some(a) = info
+            .child("Author")
+            .map(|n| n.text.trim())
+            .filter(|s| !s.is_empty())
+        {
             author = Some(a.to_string());
             fields.push(a.to_string());
         }
         if let Some(ci) = info.child("CreatorInfo") {
-            if let Some(c) = ci.child("Creator").map(|n| n.text.trim()).filter(|s| !s.is_empty()) {
+            if let Some(c) = ci
+                .child("Creator")
+                .map(|n| n.text.trim())
+                .filter(|s| !s.is_empty())
+            {
                 creator = Some(c.to_string());
                 fields.push(c.to_string());
             }
@@ -371,7 +384,11 @@ fn parse_cebx_header(raw: &[u8]) -> Result<CebxHeader> {
                 fields.push(d.to_string());
             }
         }
-        if let Some(dt) = info.child("DocType").map(|n| n.text.trim()).filter(|s| !s.is_empty()) {
+        if let Some(dt) = info
+            .child("DocType")
+            .map(|n| n.text.trim())
+            .filter(|s| !s.is_empty())
+        {
             fields.push(dt.to_string());
         }
     }
@@ -414,11 +431,18 @@ fn parse_cebx_header(raw: &[u8]) -> Result<CebxHeader> {
     })
 }
 
-fn finish_load_cebx(mut header: CebxHeader, password: Option<&str>) -> Result<CebxLoadedDoc> {
+fn finish_load_cebx(
+    mut header: CebxHeader,
+    password: Option<&str>,
+    inspect_only: bool,
+) -> Result<CebxLoadedDoc> {
     if header.security.has_local_security {
-        let local_sec = header.security.local_security.as_ref().context(
-            "CEBX <LocalSecurity> metadata could not be parsed or is missing from Security.xml",
-        )?;
+        let local_sec = header.security.local_security.as_ref().with_context(|| {
+            match header.security.parse_error.as_deref() {
+                Some(err) => format!("CEBX <LocalSecurity> metadata error: {err}"),
+                None => "CEBX <LocalSecurity> metadata could not be parsed or is missing from Security.xml".to_string(),
+            }
+        })?;
         let decryptor = local_sec.unlock(password)?;
         let sec_path = header.security.security_path.as_deref();
         let mut already_decrypted = HashSet::new();
@@ -429,39 +453,58 @@ fn finish_load_cebx(mut header: CebxHeader, password: Option<&str>) -> Result<Ce
             .decrypt_single_entry(&header.doc_root_path, None, &decryptor, sec_path)?;
         already_decrypted.insert(normalize_cebx_path(&header.doc_root_path));
 
-        let mut page_map: HashMap<String, u32> = HashMap::new();
-        if let Some(doc_bytes) = header.archive.get(&header.doc_root_path) {
-            if let Ok(doc_xml) = parse_cebx_xml(doc_bytes, &header.schemas) {
-                if let Some(pages) = doc_xml.child("Pages") {
-                    let mut p_entries = Vec::new();
-                    collect_page_entries(pages, &header.doc_root_path, None, &mut p_entries);
-                    let mut parent_counts: HashMap<String, usize> = HashMap::new();
-                    for (_, p) in &p_entries {
-                        let norm_l = normalize_cebx_path(p).to_ascii_lowercase();
-                        if let Some((parent, _)) = norm_l.rsplit_once('/') {
-                            *parent_counts.entry(parent.to_string()).or_insert(0) += 1;
-                        }
+        if inspect_only {
+            // Only decrypt PublicRes entries referenced by Document.xml for font inspection.
+            if let Some(doc_bytes) = header.archive.get(&header.doc_root_path)
+                && let Ok(doc_xml) = parse_cebx_xml(doc_bytes, &header.schemas)
+                && let Some(common) = doc_xml.child("CommonData")
+            {
+                let res_paths: Vec<String> = common
+                    .children_named("PublicRes")
+                    .map(|pr| resolve_cebx_path(&header.doc_root_path, pr.text.trim()))
+                    .collect();
+                for rp in res_paths {
+                    let _ = header
+                        .archive
+                        .decrypt_single_entry(&rp, None, &decryptor, sec_path);
+                }
+            }
+        } else {
+            let mut page_map: HashMap<String, u32> = HashMap::new();
+            if let Some(doc_bytes) = header.archive.get(&header.doc_root_path)
+                && let Ok(doc_xml) = parse_cebx_xml(doc_bytes, &header.schemas)
+                && let Some(pages) = doc_xml.child("Pages")
+            {
+                let mut p_entries = Vec::new();
+                collect_page_entries(pages, &header.doc_root_path, None, &mut p_entries);
+                let mut parent_counts: HashMap<String, usize> = HashMap::new();
+                for (_, p) in &p_entries {
+                    let norm_l = normalize_cebx_path(p).to_ascii_lowercase();
+                    if let Some((parent, _)) = norm_l.rsplit_once('/') {
+                        *parent_counts.entry(parent.to_string()).or_insert(0) += 1;
                     }
-                    for (idx, (_, p)) in p_entries.iter().enumerate() {
-                        let pn = (idx + 1) as u32;
-                        let norm_l = normalize_cebx_path(p).to_ascii_lowercase();
-                        page_map.insert(norm_l.clone(), pn);
-                        if let Some((parent, _)) = norm_l.rsplit_once('/') {
-                            if parent != "/"
-                                && parent_counts.get(parent).copied().unwrap_or(0) == 1
-                            {
-                                page_map.insert(parent.to_string(), pn);
-                            }
-                        }
+                }
+                for (idx, (_, p)) in p_entries.iter().enumerate() {
+                    let pn = (idx + 1) as u32;
+                    let norm_l = normalize_cebx_path(p).to_ascii_lowercase();
+                    page_map.insert(norm_l.clone(), pn);
+                    if let Some((parent, _)) = norm_l.rsplit_once('/')
+                        && parent != "/"
+                        && parent_counts.get(parent).copied().unwrap_or(0) == 1
+                    {
+                        page_map.insert(parent.to_string(), pn);
                     }
                 }
             }
-        }
 
-        // Pass 2: decrypt all remaining encrypted entries.
-        header
-            .archive
-            .decrypt_all_entries(&decryptor, sec_path, &page_map, &already_decrypted)?;
+            // Pass 2: decrypt all remaining encrypted entries.
+            header.archive.decrypt_all_entries(
+                &decryptor,
+                sec_path,
+                &page_map,
+                &already_decrypted,
+            )?;
+        }
     }
 
     let doc_bytes = header
@@ -472,8 +515,11 @@ fn finish_load_cebx(mut header: CebxHeader, password: Option<&str>) -> Result<Ce
         .with_context(|| format!("Failed to parse CEBX {}", header.doc_root_path))?;
 
     let common = doc_xml.child("CommonData");
-    let unit_scale =
-        parse_unit_scale(common.and_then(|c| c.child("DefaultUnit")).map(|n| n.text.as_str()));
+    let unit_scale = parse_unit_scale(
+        common
+            .and_then(|c| c.child("DefaultUnit"))
+            .map(|n| n.text.as_str()),
+    );
     let default_box = common
         .and_then(|c| c.child("PageArea"))
         .and_then(|pa| pa.child("PhysicalBox"))
@@ -541,20 +587,20 @@ pub fn inspect_cebx(raw: &[u8]) -> Result<CebInfo> {
     };
 
     let loaded_opt = if is_drm {
-        // For DRM files, only parse DocRoot if it happens to be unencrypted.
+        // For DRM files, move header instead of cloning it.
         if header.archive.get(&header.doc_root_path).is_some() {
-            let mut drm_hdr = header.clone();
+            let mut drm_hdr = header;
             drm_hdr.security.has_local_security = false;
-            finish_load_cebx(drm_hdr, None).ok()
+            finish_load_cebx(drm_hdr, None, true).ok()
         } else {
             None
         }
     } else if header.security.has_local_security {
         // Try empty password auto-unlock so metadata/page count show up if unlocked;
         // otherwise gracefully report header info with encrypt_filter = CEBX_LOCAL_SECURITY.
-        finish_load_cebx(header, None).ok()
+        finish_load_cebx(header, None, true).ok()
     } else {
-        Some(finish_load_cebx(header, None)?)
+        Some(finish_load_cebx(header, None, true)?)
     };
 
     if let Some(doc) = loaded_opt {
@@ -564,10 +610,10 @@ pub fn inspect_cebx(raw: &[u8]) -> Result<CebInfo> {
         if let Some(common) = doc.doc_xml.child("CommonData") {
             for pr in common.children_named("PublicRes") {
                 let p = resolve_cebx_path(&doc.doc_root_path, pr.text.trim());
-                if let Some(bytes) = doc.archive.get(&p) {
-                    if let Ok(res_xml) = parse_cebx_xml(bytes, &doc.schemas) {
-                        collect_font_names_from_res(&res_xml, &mut fonts);
-                    }
+                if let Some(bytes) = doc.archive.get(&p)
+                    && let Ok(res_xml) = parse_cebx_xml(bytes, &doc.schemas)
+                {
+                    collect_font_names_from_res(&res_xml, &mut fonts);
                 }
             }
         }
@@ -632,6 +678,69 @@ pub fn inspect_cebx(raw: &[u8]) -> Result<CebInfo> {
     }
 }
 
+struct CebxHeaderMeta {
+    version_major: u8,
+    version_minor: u8,
+    subset_type: Option<String>,
+    metadata: Option<CebMetadata>,
+    pdf_version: String,
+    entry_count: usize,
+    is_drm: bool,
+    encrypt_filter: Option<String>,
+}
+
+fn info_from_loaded_doc(header_meta: CebxHeaderMeta, doc: &CebxLoadedDoc) -> CebInfo {
+    let CebxHeaderMeta {
+        version_major,
+        version_minor,
+        subset_type,
+        metadata,
+        pdf_version,
+        entry_count,
+        is_drm,
+        encrypt_filter,
+    } = header_meta;
+    let toc_tree = build_toc_tree(&doc.toc_entries);
+    let mut fonts = BTreeSet::new();
+    if let Some(common) = doc.doc_xml.child("CommonData") {
+        for pr in common.children_named("PublicRes") {
+            let p = resolve_cebx_path(&doc.doc_root_path, pr.text.trim());
+            if let Some(bytes) = doc.archive.get(&p)
+                && let Ok(res_xml) = parse_cebx_xml(bytes, &doc.schemas)
+            {
+                collect_font_names_from_res(&res_xml, &mut fonts);
+            }
+        }
+    }
+    let pdf = Some(PdfStats {
+        pdf_version,
+        encrypt_filter,
+        object_count: entry_count,
+        stream_count: entry_count,
+        page_count: doc.page_paths.len(),
+        flate_verified: 0,
+        jpeg_verified: 0,
+        stamps_embedded: 0,
+        stamp_placements: Vec::new(),
+        toc_entries_embedded: doc.toc_entries.len(),
+        fonts: fonts.into_iter().collect(),
+    });
+    CebInfo {
+        format: DocumentFormat::Cebx,
+        cebx_subset: subset_type,
+        version_major,
+        version_minor,
+        is_drm,
+        sections: Vec::new(),
+        metadata,
+        stream_algorithm: None,
+        pdf,
+        stamps: Vec::new(),
+        toc_entries: doc.toc_entries.clone(),
+        toc_tree,
+    }
+}
+
 pub fn convert_cebx_to_pdf_bytes(raw: &[u8], opts: &PdfOptions) -> Result<(Vec<u8>, PdfStats)> {
     let header = parse_cebx_header(raw)?;
     if header.security.is_drm {
@@ -639,15 +748,89 @@ pub fn convert_cebx_to_pdf_bytes(raw: &[u8], opts: &PdfOptions) -> Result<(Vec<u
             "DRM-protected CEBX files (DRMSecurity) are not supported. Only non-DRM public CEBX documents can be converted."
         );
     }
-    let doc = finish_load_cebx(header, opts.password.as_deref())?;
+    let doc = finish_load_cebx(header, opts.password.as_deref(), false)?;
     pdf_writer::build_pdf_from_cebx(&doc, opts)
+}
+
+pub(crate) fn inspect_and_convert_cebx_to_pdf_bytes(
+    raw: &[u8],
+    opts: &PdfOptions,
+) -> Result<(CebInfo, Option<crate::ConvertedPdf>)> {
+    let header = parse_cebx_header(raw)?;
+    let encrypt_filter = if header.security.is_drm {
+        Some("CEBX_DRM".to_string())
+    } else if header.security.has_local_security {
+        Some("CEBX_LOCAL_SECURITY".to_string())
+    } else {
+        None
+    };
+    let entry_count = header.archive.entry_count();
+    let pdf_version = format!("PDF-1.5 (CEBX {})", header.archive.physical_model);
+    let version_major = header.version_major;
+    let version_minor = header.version_minor;
+    let subset_type = header.subset_type.clone();
+    let is_drm = header.security.is_drm;
+    let metadata = if header.metadata.fields.is_empty() {
+        None
+    } else {
+        Some(header.metadata.clone())
+    };
+    if is_drm {
+        let pdf = Some(PdfStats {
+            pdf_version,
+            encrypt_filter,
+            object_count: entry_count,
+            stream_count: entry_count,
+            page_count: 0,
+            flate_verified: 0,
+            jpeg_verified: 0,
+            stamps_embedded: 0,
+            stamp_placements: Vec::new(),
+            toc_entries_embedded: 0,
+            fonts: Vec::new(),
+        });
+        return Ok((
+            CebInfo {
+                format: DocumentFormat::Cebx,
+                cebx_subset: subset_type,
+                version_major,
+                version_minor,
+                is_drm: true,
+                sections: Vec::new(),
+                metadata,
+                stream_algorithm: None,
+                pdf,
+                stamps: Vec::new(),
+                toc_entries: Vec::new(),
+                toc_tree: Vec::new(),
+            },
+            None,
+        ));
+    }
+    let doc = finish_load_cebx(header, opts.password.as_deref(), false)?;
+    let info = info_from_loaded_doc(
+        CebxHeaderMeta {
+            version_major,
+            version_minor,
+            subset_type,
+            metadata,
+            pdf_version,
+            entry_count,
+            is_drm: false,
+            encrypt_filter,
+        },
+        &doc,
+    );
+    let converted = pdf_writer::build_pdf_from_cebx(&doc, opts)?;
+    Ok((info, Some(converted)))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::cebx::crypto::{
-        CebxCipherMode, CebxDigestMethod, build_test_local_security_xml, encrypt_stream_with_key,
+        CebxCipherMode, CebxDigestMethod, TestSecuritySpec, build_test_local_security_xml,
+        encrypt_stream_with_key,
     };
     use crate::cebx::xda::{build_test_xda, build_test_xda_filtered};
     use crate::docx::DocxOptions;
@@ -709,36 +892,51 @@ mod tests {
         cur.into_inner()
     }
 
-    fn build_encrypted_xda(
+    struct TestXdaSpec<'a> {
         ver_maj: u8,
         ver_min: u8,
-        doc_id_hex: &str,
+        doc_id_hex: &'a str,
         digest: CebxDigestMethod,
         cipher: CebxCipherMode,
-        admin_pwd: &str,
-        user_pwd: &str,
-        rights_xml: &str,
-        seg_desc_xml: &str,
-        pages: &[(&str, &str, Option<u32>, Option<CebxCipherMode>)],
+        admin_pwd: &'a str,
+        user_pwd: &'a str,
+        rights_xml: &'a str,
+        seg_desc_xml: &'a str,
+        pages: &'a [(&'a str, &'a str, Option<u32>, Option<CebxCipherMode>)],
         raw_page_mode: bool,
-    ) -> Vec<u8> {
-        let main_xml = format!(
-            r#"<?xml version="1.0" encoding="UTF-8"?><__main Version="{}.{}" PhysicalModel="XDA"><DocBody><DocInfo><DocID>{}</DocID><Title>Encrypted Sample</Title><Author>Tester</Author></DocInfo><DocRoot>Doc_1/Document.xml</DocRoot><SecDescription><SecurityLoc>/Security.xml</SecurityLoc></SecDescription></DocBody></__main>"#,
-            ver_maj, ver_min, doc_id_hex
-        );
-        let secret_r: [u8; 32] = (0x21u8..=0x40).collect::<Vec<_>>().try_into().unwrap();
-        let (sec_xml, ck) = build_test_local_security_xml(
-            doc_id_hex,
+    }
+
+    fn build_encrypted_xda(spec: TestXdaSpec<'_>) -> Vec<u8> {
+        let TestXdaSpec {
             ver_maj,
             ver_min,
+            doc_id_hex,
             digest,
             cipher,
             admin_pwd,
             user_pwd,
             rights_xml,
             seg_desc_xml,
-            &secret_r,
+            pages,
+            raw_page_mode,
+        } = spec;
+        let main_xml = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?><__main Version="{}.{}" PhysicalModel="XDA"><DocBody><DocInfo><DocID>{}</DocID><Title>Encrypted Sample</Title><Author>Tester</Author></DocInfo><DocRoot>Doc_1/Document.xml</DocRoot><SecDescription><SecurityLoc>/Security.xml</SecurityLoc></SecDescription></DocBody></__main>"#,
+            ver_maj, ver_min, doc_id_hex
         );
+        let secret_r: [u8; 32] = (0x21u8..=0x40).collect::<Vec<_>>().try_into().unwrap();
+        let (sec_xml, ck) = build_test_local_security_xml(&TestSecuritySpec {
+            doc_id_hex,
+            version_major: ver_maj,
+            version_minor: ver_min,
+            digest_method: digest,
+            encrypt_method: cipher,
+            admin_pwd,
+            user_pwd,
+            rights_xml,
+            segment_desc_xml: seg_desc_xml,
+            secret_r: &secret_r,
+        });
         let ver_code = ((ver_maj as u16) << 8) | (ver_min as u16);
 
         let page_refs: Vec<(&str, &str)> = pages.iter().map(|(t, l, _, _)| (*t, *l)).collect();
@@ -747,26 +945,46 @@ mod tests {
 
         let main_z = zlib_compress(main_xml.as_bytes());
         let sec_z = zlib_compress(&sec_xml);
-        let doc_enc = encrypt_stream_with_key(&ck, cipher, ver_code, Some([0x11; 16]), &zlib_compress(&doc_xml));
-        let pub_enc = encrypt_stream_with_key(&ck, cipher, ver_code, Some([0x22; 16]), &zlib_compress(pub_res));
+        let doc_enc = encrypt_stream_with_key(
+            &ck,
+            cipher,
+            ver_code,
+            Some([0x11; 16]),
+            &zlib_compress(&doc_xml),
+        );
+        let pub_enc = encrypt_stream_with_key(
+            &ck,
+            cipher,
+            ver_code,
+            Some([0x22; 16]),
+            &zlib_compress(pub_res),
+        );
 
         let mut owned_entries: Vec<(String, Vec<u8>, Vec<u8>)> = vec![
             ("/__main.xml".to_string(), vec![0x02], main_z),
             ("/Security.xml".to_string(), vec![0x02], sec_z),
             ("/Doc_1/Document.xml".to_string(), vec![0x02, 0x80], doc_enc),
-            ("/Doc_1/PublicRes.xml".to_string(), vec![0x02, 0x80], pub_enc),
+            (
+                "/Doc_1/PublicRes.xml".to_string(),
+                vec![0x02, 0x80],
+                pub_enc,
+            ),
         ];
 
         for (idx, (text, rel_loc, seg_id, seg_cipher)) in pages.iter().enumerate() {
             let full_path = format!("/Doc_1/{}", rel_loc.trim_start_matches('/'));
-            let page_dir = full_path.rsplit_once('/').map(|(d, _)| d).unwrap_or("/Doc_1");
+            let page_dir = full_path
+                .rsplit_once('/')
+                .map(|(d, _)| d)
+                .unwrap_or("/Doc_1");
             let res_file = format!("PageRes_{}.xml", idx + 1);
             let res_full = format!("{}/{}", page_dir, res_file);
             let xml = sample_page_xml(&res_file);
             let res_xml = sample_page_res_xml(text);
             let (key, use_cipher) = match seg_id {
                 Some(sid) => {
-                    let k = digest.digest_to_16(format!("{}{}", base64_encode(&ck), sid).as_bytes());
+                    let k =
+                        digest.digest_to_16(format!("{}{}", base64_encode(&ck), sid).as_bytes());
                     (k, seg_cipher.unwrap_or(cipher))
                 }
                 None => (ck, cipher),
@@ -775,12 +993,25 @@ mod tests {
             let iv_res = [0x80u8.wrapping_add(idx as u8); 16];
             if raw_page_mode {
                 let enc = encrypt_stream_with_key(&key, use_cipher, ver_code, Some(iv), &xml);
-                let enc_res = encrypt_stream_with_key(&key, use_cipher, ver_code, Some(iv_res), &res_xml);
+                let enc_res =
+                    encrypt_stream_with_key(&key, use_cipher, ver_code, Some(iv_res), &res_xml);
                 owned_entries.push((full_path, vec![0x01, 0x80], enc));
                 owned_entries.push((res_full, vec![0x01, 0x80], enc_res));
             } else {
-                let enc = encrypt_stream_with_key(&key, use_cipher, ver_code, Some(iv), &zlib_compress(&xml));
-                let enc_res = encrypt_stream_with_key(&key, use_cipher, ver_code, Some(iv_res), &zlib_compress(&res_xml));
+                let enc = encrypt_stream_with_key(
+                    &key,
+                    use_cipher,
+                    ver_code,
+                    Some(iv),
+                    &zlib_compress(&xml),
+                );
+                let enc_res = encrypt_stream_with_key(
+                    &key,
+                    use_cipher,
+                    ver_code,
+                    Some(iv_res),
+                    &zlib_compress(&res_xml),
+                );
                 owned_entries.push((full_path, vec![0x02, 0x80], enc));
                 owned_entries.push((res_full, vec![0x02, 0x80], enc_res));
             }
@@ -813,30 +1044,37 @@ mod tests {
         let raw_enc_drm = build_test_xda_filtered(&[
             ("/__main.xml", &[0x02], &zlib_compress(main)),
             ("/Security.xml", &[0x02], &zlib_compress(sec)),
-            ("/Doc_1/Document.xml", &[0x02, 0x80], b"opaque-drm-ciphertext"),
+            (
+                "/Doc_1/Document.xml",
+                &[0x02, 0x80],
+                b"opaque-drm-ciphertext",
+            ),
         ]);
         let info2 = inspect_cebx(&raw_enc_drm).unwrap();
         assert!(info2.is_drm);
-        assert_eq!(info2.pdf.as_ref().unwrap().encrypt_filter.as_deref(), Some("CEBX_DRM"));
+        assert_eq!(
+            info2.pdf.as_ref().unwrap().encrypt_filter.as_deref(),
+            Some("CEBX_DRM")
+        );
         assert_eq!(info2.pdf.as_ref().unwrap().page_count, 0);
         assert!(convert_cebx_to_pdf_bytes(&raw_enc_drm, &PdfOptions::default()).is_err());
     }
 
     #[test]
     fn local_security_v10_xda_roundtrip() {
-        let raw = build_encrypted_xda(
-            1,
-            0,
-            "80757E0533352F44B122BC980A8F03AC",
-            CebxDigestMethod::Md5,
-            CebxCipherMode::Aes128Ctr,
-            "admin-v10",
-            "user-v10",
-            r#"<RightsObject><Print>1</Print></RightsObject>"#,
-            "",
-            &[("Hello CEBX v1.0", "Page_1/Content.xml", None, None)],
-            false,
-        );
+        let raw = build_encrypted_xda(TestXdaSpec {
+            ver_maj: 1,
+            ver_min: 0,
+            doc_id_hex: "80757E0533352F44B122BC980A8F03AC",
+            digest: CebxDigestMethod::Md5,
+            cipher: CebxCipherMode::Aes128Ctr,
+            admin_pwd: "admin-v10",
+            user_pwd: "user-v10",
+            rights_xml: r#"<RightsObject><Print>1</Print></RightsObject>"#,
+            seg_desc_xml: "",
+            pages: &[("Hello CEBX v1.0", "Page_1/Content.xml", None, None)],
+            raw_page_mode: false,
+        });
 
         let info = inspect_cebx(&raw).unwrap();
         assert!(!info.is_drm);
@@ -874,19 +1112,19 @@ mod tests {
 
     #[test]
     fn local_security_v11_xda_pdf_markdown_docx_roundtrip() {
-        let raw = build_encrypted_xda(
-            1,
-            1,
-            "112233445566778899AABBCCDDEEFF00",
-            CebxDigestMethod::Sha256,
-            CebxCipherMode::Aes128Ctr,
-            "管理员密码",
-            "用户密码",
-            r#"<RightsObject z="2" a="1"><Perm Type="Print">1</Perm></RightsObject>"#,
-            "",
-            &[("Secret CEBX v1.1 Text", "Page_1/Content.xml", None, None)],
-            false,
-        );
+        let raw = build_encrypted_xda(TestXdaSpec {
+            ver_maj: 1,
+            ver_min: 1,
+            doc_id_hex: "112233445566778899AABBCCDDEEFF00",
+            digest: CebxDigestMethod::Sha256,
+            cipher: CebxCipherMode::Aes128Ctr,
+            admin_pwd: "管理员密码",
+            user_pwd: "用户密码",
+            rights_xml: r#"<RightsObject z="2" a="1"><Perm Type="Print">1</Perm></RightsObject>"#,
+            seg_desc_xml: "",
+            pages: &[("Secret CEBX v1.1 Text", "Page_1/Content.xml", None, None)],
+            raw_page_mode: false,
+        });
 
         let opts = PdfOptions {
             password: Some("用户密码".to_string()),
@@ -904,19 +1142,19 @@ mod tests {
 
     #[test]
     fn local_security_v12_xda_with_iv_prefix_and_raw_filter() {
-        let raw = build_encrypted_xda(
-            1,
-            2,
-            "AABBCCDDEEFF00112233445566778899",
-            CebxDigestMethod::Sha256,
-            CebxCipherMode::Aes128Ctr,
-            "adm12",
-            "usr12",
-            r#"<RightsObject Id="RO12"><Perm>1</Perm></RightsObject>"#,
-            "",
-            &[("Hello IV Prefix v1.2", "Page_1/Content.xml", None, None)],
-            true,
-        );
+        let raw = build_encrypted_xda(TestXdaSpec {
+            ver_maj: 1,
+            ver_min: 2,
+            doc_id_hex: "AABBCCDDEEFF00112233445566778899",
+            digest: CebxDigestMethod::Sha256,
+            cipher: CebxCipherMode::Aes128Ctr,
+            admin_pwd: "adm12",
+            user_pwd: "usr12",
+            rights_xml: r#"<RightsObject Id="RO12"><Perm>1</Perm></RightsObject>"#,
+            seg_desc_xml: "",
+            pages: &[("Hello IV Prefix v1.2", "Page_1/Content.xml", None, None)],
+            raw_page_mode: true,
+        });
         let opts = PdfOptions {
             password: Some("usr12".to_string()),
             ..PdfOptions::default()
@@ -929,23 +1167,33 @@ mod tests {
     #[test]
     fn local_security_segmented_xda_sha1_and_cbc() {
         let seg_desc = r#"<SegmentDescription><SegmentMethod>Standard</SegmentMethod><SegmentTable><Segment SegID="1" PageRange="1"><Component>Doc_1/Page_1/Content.xml</Component></Segment><Segment SegID="2" PageRange="2" EncryptMethod="AES-128-CBC"/></SegmentTable></SegmentDescription>"#;
-        let raw = build_encrypted_xda(
-            1,
-            2,
-            "DEADBEEFCAFEBABE0123456789ABCDEF",
-            CebxDigestMethod::Sha1,
-            CebxCipherMode::Aes128Ctr,
-            "seg-admin",
-            "seg-user",
-            r#"<RightsObject><Allow>All</Allow></RightsObject>"#,
-            seg_desc,
-            &[
-                ("Segment One CTR", "Page_1/Content.xml", Some(1), Some(CebxCipherMode::Aes128Ctr)),
-                ("Segment Two CBC", "Page_2/Content.xml", Some(2), Some(CebxCipherMode::Aes128Cbc)),
+        let raw = build_encrypted_xda(TestXdaSpec {
+            ver_maj: 1,
+            ver_min: 2,
+            doc_id_hex: "DEADBEEFCAFEBABE0123456789ABCDEF",
+            digest: CebxDigestMethod::Sha1,
+            cipher: CebxCipherMode::Aes128Ctr,
+            admin_pwd: "seg-admin",
+            user_pwd: "seg-user",
+            rights_xml: r#"<RightsObject><Allow>All</Allow></RightsObject>"#,
+            seg_desc_xml: seg_desc,
+            pages: &[
+                (
+                    "Segment One CTR",
+                    "Page_1/Content.xml",
+                    Some(1),
+                    Some(CebxCipherMode::Aes128Ctr),
+                ),
+                (
+                    "Segment Two CBC",
+                    "Page_2/Content.xml",
+                    Some(2),
+                    Some(CebxCipherMode::Aes128Cbc),
+                ),
                 ("Unsegmented Master", "Page_3/Content.xml", None, None),
             ],
-            false,
-        );
+            raw_page_mode: false,
+        });
         let opts = PdfOptions {
             password: Some("seg-user".to_string()),
             ..PdfOptions::default()
@@ -959,19 +1207,19 @@ mod tests {
 
     #[test]
     fn local_security_empty_user_password_auto_unlocks() {
-        let raw = build_encrypted_xda(
-            1,
-            1,
-            "0102030405060708090A0B0C0D0E0F10",
-            CebxDigestMethod::Sha256,
-            CebxCipherMode::Aes128Ctr,
-            "only-admin",
-            "",
-            r#"<RightsObject><Perm>1</Perm></RightsObject>"#,
-            "",
-            &[("Auto Unlocked Page", "Page_1/Content.xml", None, None)],
-            false,
-        );
+        let raw = build_encrypted_xda(TestXdaSpec {
+            ver_maj: 1,
+            ver_min: 1,
+            doc_id_hex: "0102030405060708090A0B0C0D0E0F10",
+            digest: CebxDigestMethod::Sha256,
+            cipher: CebxCipherMode::Aes128Ctr,
+            admin_pwd: "only-admin",
+            user_pwd: "",
+            rights_xml: r#"<RightsObject><Perm>1</Perm></RightsObject>"#,
+            seg_desc_xml: "",
+            pages: &[("Auto Unlocked Page", "Page_1/Content.xml", None, None)],
+            raw_page_mode: false,
+        });
         let info = inspect_cebx(&raw).unwrap();
         assert_eq!(
             info.pdf.as_ref().unwrap().encrypt_filter.as_deref(),
@@ -993,27 +1241,51 @@ mod tests {
                 maj, min, doc_id_hex
             );
             let secret_r = [0x66u8; 32];
-            let (sec_xml, ck) = build_test_local_security_xml(
+            let (sec_xml, ck) = build_test_local_security_xml(&TestSecuritySpec {
                 doc_id_hex,
-                maj,
-                min,
-                CebxDigestMethod::Sha256,
-                CebxCipherMode::Aes128Ctr,
-                "zip-admin",
-                "zip-user",
-                r#"<RightsObject><Perm>1</Perm></RightsObject>"#,
-                "",
-                &secret_r,
-            );
+                version_major: maj,
+                version_minor: min,
+                digest_method: CebxDigestMethod::Sha256,
+                encrypt_method: CebxCipherMode::Aes128Ctr,
+                admin_pwd: "zip-admin",
+                user_pwd: "zip-user",
+                rights_xml: r#"<RightsObject><Perm>1</Perm></RightsObject>"#,
+                segment_desc_xml: "",
+                secret_r: &secret_r,
+            });
             let doc_xml = sample_doc_xml(&[("ZIP", "Page_1/Content.xml")]);
             let pub_res = sample_public_res_xml();
             let page_xml = sample_page_xml("PageRes_1.xml");
             let page_res = sample_page_res_xml("ZIP Encrypted Hello");
 
-            let doc_enc = encrypt_stream_with_key(&ck, CebxCipherMode::Aes128Ctr, ver_code, Some([0x12; 16]), &doc_xml);
-            let pub_enc = encrypt_stream_with_key(&ck, CebxCipherMode::Aes128Ctr, ver_code, Some([0x34; 16]), pub_res);
-            let page_enc = encrypt_stream_with_key(&ck, CebxCipherMode::Aes128Ctr, ver_code, Some([0x56; 16]), &page_xml);
-            let page_res_enc = encrypt_stream_with_key(&ck, CebxCipherMode::Aes128Ctr, ver_code, Some([0x78; 16]), &page_res);
+            let doc_enc = encrypt_stream_with_key(
+                &ck,
+                CebxCipherMode::Aes128Ctr,
+                ver_code,
+                Some([0x12; 16]),
+                &doc_xml,
+            );
+            let pub_enc = encrypt_stream_with_key(
+                &ck,
+                CebxCipherMode::Aes128Ctr,
+                ver_code,
+                Some([0x34; 16]),
+                pub_res,
+            );
+            let page_enc = encrypt_stream_with_key(
+                &ck,
+                CebxCipherMode::Aes128Ctr,
+                ver_code,
+                Some([0x56; 16]),
+                &page_xml,
+            );
+            let page_res_enc = encrypt_stream_with_key(
+                &ck,
+                CebxCipherMode::Aes128Ctr,
+                ver_code,
+                Some([0x78; 16]),
+                &page_res,
+            );
 
             let raw = build_test_zip(&[
                 ("__main.xml", main_xml.as_bytes()),
@@ -1035,7 +1307,13 @@ mod tests {
             };
             let (md, stats) = crate::convert_to_markdown(&raw, &opts).unwrap();
             assert_eq!(stats.page_count, 1);
-            assert!(md.contains("ZIP Encrypted Hello"), "v{}.{} md={}", maj, min, md);
+            assert!(
+                md.contains("ZIP Encrypted Hello"),
+                "v{}.{} md={}",
+                maj,
+                min,
+                md
+            );
         }
     }
 }

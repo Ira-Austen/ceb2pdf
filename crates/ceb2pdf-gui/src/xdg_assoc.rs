@@ -48,7 +48,20 @@ fn needs_desktop_quoting(s: &str) -> bool {
         c.is_whitespace()
             || matches!(
                 c,
-                '"' | '\'' | '\\' | '>' | '<' | '~' | '|' | '&' | ';' | '$' | '*' | '?' | '#' | '(' | ')'
+                '"' | '\''
+                    | '\\'
+                    | '>'
+                    | '<'
+                    | '~'
+                    | '|'
+                    | '&'
+                    | ';'
+                    | '$'
+                    | '*'
+                    | '?'
+                    | '#'
+                    | '('
+                    | ')'
             )
     })
 }
@@ -394,9 +407,7 @@ pub fn update_mimeapps_content(
                 i += 1;
             }
         }
-        if !found
-            && let Some(v) = value
-        {
+        if !found && let Some(v) = value {
             // Insert before trailing blank lines so formatting stays clean.
             let insert_at = lines
                 .iter()
@@ -417,7 +428,11 @@ pub fn update_mimeapps_content(
     if register {
         let def_idx = ensure_section(&mut sections, SEC_DEFAULT);
         for mime in mime_types {
-            set_key_value(&mut sections[def_idx].1, mime, Some(format!("{desktop_id};")));
+            set_key_value(
+                &mut sections[def_idx].1,
+                mime,
+                Some(format!("{desktop_id};")),
+            );
         }
 
         let add_idx = ensure_section(&mut sections, SEC_ADDED);
@@ -509,7 +524,7 @@ fn hex_val(b: u8) -> Option<u8> {
     }
 }
 
-fn percent_decode_bytes(input: &str) -> Vec<u8> {
+pub(crate) fn percent_decode_bytes(input: &str) -> Vec<u8> {
     let bytes = input.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -528,32 +543,24 @@ fn percent_decode_bytes(input: &str) -> Vec<u8> {
     out
 }
 
+pub(crate) fn is_file_uri(arg: &str) -> bool {
+    arg.get(.."file://".len())
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("file://"))
+}
+
 /// Decode a local `file://` URI into a filesystem `PathBuf`.
 ///
 /// Supports `file:///path` and `file://localhost/path`; rejects non-local hosts and non-`file://` strings.
 pub fn decode_file_uri(arg: &str) -> Option<PathBuf> {
-    let scheme_len = "file://".len();
-    if arg.len() < scheme_len || !arg[..scheme_len].eq_ignore_ascii_case("file://") {
+    if !is_file_uri(arg) {
         return None;
     }
-    let rest = &arg[scheme_len..];
-    let path_part = if rest.starts_with('/') {
-        rest
-    } else if let Some(after_host) = rest.strip_prefix("localhost") {
-        if after_host.starts_with('/') {
-            after_host
-        } else {
-            return None;
-        }
-    } else if rest.len() >= 10
-        && rest[..9].eq_ignore_ascii_case("localhost")
-        && rest.as_bytes()[9] == b'/'
-    {
-        &rest[9..]
-    } else {
+    let rest = &arg["file://".len()..];
+    let slash = rest.find('/')?;
+    let (host, path_part) = rest.split_at(slash);
+    if !host.is_empty() && !host.eq_ignore_ascii_case("localhost") {
         return None;
-    };
-
+    }
     let decoded = percent_decode_bytes(path_part);
     if decoded.is_empty() {
         return None;
@@ -756,7 +763,9 @@ foo=bar
 
         let unreg = update_mimeapps_content(&reg, "ceb2pdf.desktop", CEB_MIME_LIST, false);
         assert!(unreg.contains("text/plain=pluma.desktop;"));
-        assert!(unreg.contains("[Added Associations]\ntext/plain=pluma.desktop;\napplication/x-ceb=pluma.desktop;"));
+        assert!(unreg.contains(
+            "[Added Associations]\ntext/plain=pluma.desktop;\napplication/x-ceb=pluma.desktop;"
+        ));
         assert!(!unreg.contains("application/x-ceb=ceb2pdf.desktop;"));
         assert!(!unreg.contains("application/x-cebx="));
         assert!(unreg.contains("[Custom Section]\nfoo=bar"));
@@ -765,7 +774,10 @@ foo=bar
     #[test]
     fn decode_file_uri_handles_cjk_localhost_spaces_and_rejects_remote() {
         let cjk = decode_file_uri("file:///home/user/%E4%B8%8B%E8%BD%BD/03_edu_canteen.ceb");
-        assert_eq!(cjk, Some(PathBuf::from("/home/user/下载/03_edu_canteen.ceb")));
+        assert_eq!(
+            cjk,
+            Some(PathBuf::from("/home/user/下载/03_edu_canteen.ceb"))
+        );
 
         let local = decode_file_uri("file://localhost/tmp/my%20doc.cebx");
         assert_eq!(local, Some(PathBuf::from("/tmp/my doc.cebx")));
@@ -774,6 +786,8 @@ foo=bar
         assert_eq!(local_case, Some(PathBuf::from("/tmp/a.ceb")));
 
         assert_eq!(decode_file_uri("file://otherhost/tmp/a.ceb"), None);
+        assert_eq!(decode_file_uri("file://abcdefgh中文/a.ceb"), None);
+        assert_eq!(decode_file_uri("中文文件.ceb"), None);
         assert_eq!(decode_file_uri("/home/user/a.ceb"), None);
         assert_eq!(decode_file_uri("https://example.com/a.ceb"), None);
 

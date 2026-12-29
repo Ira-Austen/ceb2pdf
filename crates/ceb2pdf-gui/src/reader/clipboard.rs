@@ -1,12 +1,45 @@
+use std::cell::RefCell;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::thread;
 
 use super::ReaderManager;
 use crate::ReaderToastKind;
 
+// Keep the platform clipboard handle alive on the UI thread so Linux X11 clipboard
+// ownership survives after copying text (dropping `arboard::Clipboard` immediately clears it).
+thread_local! {
+    static CLIPBOARD: RefCell<Option<arboard::Clipboard>> = const { RefCell::new(None) };
+}
+
+pub(super) fn clear_clipboard_handle() {
+    CLIPBOARD.with(|cell| {
+        cell.borrow_mut().take();
+    });
+}
+
+fn write_system_clipboard(text: String) -> Result<(), arboard::Error> {
+    CLIPBOARD.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        if guard.is_none() {
+            *guard = Some(arboard::Clipboard::new()?);
+        }
+        match guard.as_mut().unwrap().set_text(text.clone()) {
+            Ok(()) => Ok(()),
+            Err(_) => {
+                // Reconnect once if the display/clipboard session restarted.
+                let mut fresh = arboard::Clipboard::new()?;
+                fresh.set_text(text)?;
+                *guard = Some(fresh);
+                Ok(())
+            }
+        }
+    })
+}
+
 impl ReaderManager {
     pub fn copy_current_page_text(&self) {
-        self.copy_current_page_with(|text| arboard::Clipboard::new()?.set_text(text));
+        self.copy_current_page_with(write_system_clipboard);
     }
 
     pub(super) fn copy_current_page_with(
@@ -24,6 +57,8 @@ impl ReaderManager {
             (Arc::clone(doc), tab.current_page.saturating_sub(1))
         };
 
+        let seq = self.copy_seq.fetch_add(1, Ordering::Relaxed) + 1;
+        let copy_seq = Arc::clone(&self.copy_seq);
         let page = page_idx + 1;
         if let Some(ui) = self.ui_weak.upgrade() {
             ui.invoke_show_reader_toast(
@@ -36,6 +71,10 @@ impl ReaderManager {
         thread::spawn(move || {
             let text = doc.page_plain_text(page_idx);
             let _ = slint::invoke_from_event_loop(move || {
+                // Discard stale extractions if the user triggered a newer copy request.
+                if copy_seq.load(Ordering::Relaxed) != seq {
+                    return;
+                }
                 let Some(ui) = weak_ui.upgrade() else {
                     return;
                 };

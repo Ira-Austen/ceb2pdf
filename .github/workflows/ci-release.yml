@@ -13,6 +13,7 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
 
 jobs:
   test:
@@ -25,7 +26,14 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
+      - name: Check formatting
+        if: matrix.os == 'ubuntu-latest'
+        run: cargo fmt --all -- --check
+      - name: Run clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Run workspace unit & integration tests
         run: cargo test --workspace
 
@@ -77,6 +85,18 @@ jobs:
             fi
             echo "OK: all GLIBC symbols <= 2.28 and zero forbidden DT_NEEDED"
           done
+      - name: Xvfb launch smoke test (x86_64)
+        if: matrix.arch == 'x86_64'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq xvfb libxkbcommon0 libx11-6 libxcursor1 libxrandr2 libxi6
+          ldd target/${{ matrix.target }}/release/ceb2pdf
+          xvfb-run -a timeout 5s target/${{ matrix.target }}/release/ceb2pdf --software-render --new-window || RC=$?
+          if [ "${RC:-0}" != "0" ] && [ "${RC:-0}" != "124" ]; then
+            echo "ERROR: ceb2pdf exited unexpectedly with status $RC"
+            exit 1
+          fi
+          echo "OK: ceb2pdf stayed alive cleanly under Xvfb"
       - name: Stage portable directory
         run: |
           PKG="dist/ceb2pdf-linux-${{ matrix.arch }}"
@@ -144,7 +164,9 @@ jobs:
 
   build-macos:
     name: Build macOS (${{ matrix.arch }})
-    runs-on: macos-15-intel
+    runs-on: macos-15
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
     strategy:
       fail-fast: false
       matrix:
@@ -160,9 +182,9 @@ jobs:
           targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
         with:
-          key: macos-intel-${{ matrix.arch }}
+          key: macos-${{ matrix.arch }}
       - name: Run workspace unit & integration tests (macOS)
-        if: matrix.arch == 'x86_64'
+        if: matrix.arch == 'aarch64'
         run: cargo test --workspace
       - name: Build CLI & GUI (release)
         run: cargo build --release --target ${{ matrix.target }} -p ceb2pdf-cli -p ceb2pdf-gui
@@ -170,10 +192,48 @@ jobs:
         run: |
           PKG="dist/ceb2pdf-macos-${{ matrix.arch }}"
           APP="$PKG/ceb2pdf.app"
-          mkdir -p "$APP/Contents/MacOS"
+          mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
           cp "target/${{ matrix.target }}/release/ceb2pdf" "$APP/Contents/MacOS/ceb2pdf"
           chmod +x "$APP/Contents/MacOS/ceb2pdf"
-          APP_VER=$(grep -m1 '^version\s*=' Cargo.toml | sed -E 's/.*"([^"]+)".*/\1/')
+          if [ -f "crates/ceb2pdf-gui/assets/app.ico" ]; then
+            ICONSET="icon.iconset"
+            mkdir -p "$ICONSET"
+            SRC_PNG="icon_src.png"
+            python3 -c '
+          import struct
+          data = open("crates/ceb2pdf-gui/assets/app.ico", "rb").read()
+          _, _, count = struct.unpack_from("<HHH", data, 0)
+          entries = [struct.unpack_from("<BBBBHHII", data, 6 + 16 * i) for i in range(count)]
+          best = max(entries, key=lambda e: (e[0] or 256) * (e[1] or 256))
+          off, size = best[7], best[6]
+          payload = data[off:off + size]
+          if payload[:4] == b"\x89PNG":
+              open("icon_src.png", "wb").write(payload)
+          '
+            if [ ! -s "$SRC_PNG" ]; then
+              sips -s format png crates/ceb2pdf-gui/assets/app.ico --out "$SRC_PNG" >/dev/null
+            fi
+            for sz in 16 32 128 256 512; do
+              sips -z "$sz" "$sz" "$SRC_PNG" --out "$ICONSET/icon_${sz}x${sz}.png" >/dev/null
+              sips -z "$((sz * 2))" "$((sz * 2))" "$SRC_PNG" --out "$ICONSET/icon_${sz}x${sz}@2x.png" >/dev/null
+            done
+            iconutil -c icns "$ICONSET" -o "$APP/Contents/Resources/AppIcon.icns"
+            rm -rf "$ICONSET" "$SRC_PNG"
+            ICON_PLIST_ENTRY="  <key>CFBundleIconFile</key>
+            <string>AppIcon</string>"
+          else
+            ICON_PLIST_ENTRY=""
+          fi
+          APP_VER=$(python3 -c '
+          import re
+          try:
+              import tomllib
+              print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])
+          except ImportError:
+              text = open("Cargo.toml", encoding="utf-8").read()
+              m = re.search(r"\[workspace\.package\][^\[]*?^version\s*=\s*\"([^\"]+)\"", text, re.S | re.M)
+              print(m.group(1) if m else "")
+          ')
           if [ -z "$APP_VER" ]; then APP_VER="0.0.0"; fi
           cat <<EOF > "$APP/Contents/Info.plist"
           <?xml version="1.0" encoding="UTF-8"?>
@@ -190,6 +250,7 @@ jobs:
             <string>APPL</string>
             <key>CFBundleExecutable</key>
             <string>ceb2pdf</string>
+          ${ICON_PLIST_ENTRY}
             <key>CFBundleVersion</key>
             <string>${APP_VER}</string>
             <key>CFBundleShortVersionString</key>
@@ -265,7 +326,8 @@ jobs:
           </dict>
           </plist>
           EOF
-          codesign --force --deep --sign - "$APP" || true
+          codesign --force --deep --sign - "$APP"
+          codesign --verify --deep --strict "$APP"
           cp "target/${{ matrix.target }}/release/ceb2pdf-cli" "$PKG/"
           chmod +x "$PKG/ceb2pdf-cli"
           cp README.md "$PKG/"

@@ -30,6 +30,57 @@ export struct TaskItem {
     second-open-button-label: string,
 }
 
+component PreviewIconBtn inherits Rectangle {
+    in property <bool> enabled: true;
+    callback clicked();
+
+    width: 30px;
+    height: 28px;
+    border-radius: 6px;
+    background: ta.has-hover && root.enabled ? Theme.sidebar-item-hover : Theme.control-bg;
+    border-width: 1px;
+    border-color: Theme.control-border;
+    opacity: root.enabled ? 1.0 : 0.45;
+
+    IconEye {
+        width: 16px;
+        height: 16px;
+        x: 7px;
+        y: 6px;
+        color: Theme.text-secondary;
+    }
+
+    ta := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => { root.clicked(); }
+    }
+}
+
+component RemoveIconBtn inherits Rectangle {
+    callback clicked();
+
+    width: 26px;
+    height: 26px;
+    border-radius: 13px;
+    background: ta.has-hover
+        ? (Theme.dark-mode ? #4B5060 : #D8DDE6)
+        : (Theme.dark-mode ? #343844 : #E5E8EE);
+
+    IconClose {
+        width: 12px;
+        height: 12px;
+        x: 7px;
+        y: 7px;
+        color: Theme.text-secondary;
+    }
+
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
 export component TaskCard inherits Rectangle {
     in property <TaskItem> item;
     in property <bool> selected: false;
@@ -348,26 +399,9 @@ export component TaskCard inherits Rectangle {
                 alignment: end;
                 VerticalLayout {
                     alignment: center;
-                    Rectangle {
-                        width: 30px;
-                        height: 28px;
-                        border-radius: 6px;
-                        background: pv-s-ta.has-hover && !item.is-drm ? Theme.sidebar-item-hover : Theme.control-bg;
-                        border-width: 1px;
-                        border-color: Theme.control-border;
-                        opacity: item.is-drm ? 0.45 : 1.0;
-                        IconEye {
-                            width: 16px;
-                            height: 16px;
-                            x: 7px;
-                            y: 6px;
-                            color: Theme.text-secondary;
-                        }
-                        pv-s-ta := TouchArea {
-                            enabled: !item.is-drm;
-                            mouse-cursor: !item.is-drm ? pointer : default;
-                            clicked => { root.preview-item(root.item.id); }
-                        }
+                    PreviewIconBtn {
+                        enabled: !item.is-drm;
+                        clicked => { root.preview-item(root.item.id); }
                     }
                 }
                 VerticalLayout {
@@ -394,26 +428,9 @@ export component TaskCard inherits Rectangle {
                 alignment: end;
                 VerticalLayout {
                     alignment: center;
-                    Rectangle {
-                        width: 30px;
-                        height: 28px;
-                        border-radius: 6px;
-                        background: pv-icon-ta.has-hover && !item.is-drm ? Theme.sidebar-item-hover : Theme.control-bg;
-                        border-width: 1px;
-                        border-color: Theme.control-border;
-                        opacity: item.is-drm ? 0.45 : 1.0;
-                        IconEye {
-                            width: 16px;
-                            height: 16px;
-                            x: 7px;
-                            y: 6px;
-                            color: Theme.text-secondary;
-                        }
-                        pv-icon-ta := TouchArea {
-                            enabled: !item.is-drm;
-                            mouse-cursor: !item.is-drm ? pointer : default;
-                            clicked => { root.preview-item(root.item.id); }
-                        }
+                    PreviewIconBtn {
+                        enabled: !item.is-drm;
+                        clicked => { root.preview-item(root.item.id); }
                     }
                 }
                 VerticalLayout {
@@ -450,26 +467,9 @@ export component TaskCard inherits Rectangle {
                 alignment: end;
                 VerticalLayout {
                     alignment: center;
-                    Rectangle {
-                        width: 30px;
-                        height: 28px;
-                        border-radius: 6px;
-                        background: pv-e-ta.has-hover && !item.is-drm ? Theme.sidebar-item-hover : Theme.control-bg;
-                        border-width: 1px;
-                        border-color: Theme.control-border;
-                        opacity: item.is-drm ? 0.45 : 1.0;
-                        IconEye {
-                            width: 16px;
-                            height: 16px;
-                            x: 7px;
-                            y: 6px;
-                            color: Theme.text-secondary;
-                        }
-                        pv-e-ta := TouchArea {
-                            enabled: !item.is-drm;
-                            mouse-cursor: !item.is-drm ? pointer : default;
-                            clicked => { root.preview-item(root.item.id); }
-                        }
+                    PreviewIconBtn {
+                        enabled: !item.is-drm;
+                        clicked => { root.preview-item(root.item.id); }
                     }
                 }
                 if item.is-password-protected : VerticalLayout {
@@ -494,24 +494,8 @@ export component TaskCard inherits Rectangle {
                 }
                 VerticalLayout {
                     alignment: center;
-                    Rectangle {
-                        width: 26px;
-                        height: 26px;
-                        border-radius: 13px;
-                        background: rm-err-ta.has-hover ? (Theme.dark-mode ? #4B5060 : #D8DDE6) : (Theme.dark-mode ? #343844 : #E5E8EE);
-
-                        IconClose {
-                            width: 12px;
-                            height: 12px;
-                            x: 7px;
-                            y: 7px;
-                            color: Theme.text-secondary;
-                        }
-
-                        rm-err-ta := TouchArea {
-                            mouse-cursor: pointer;
-                            clicked => { root.remove-item(root.item.id); }
-                        }
+                    RemoveIconBtn {
+                        clicked => { root.remove-item(root.item.id); }
                     }
                 }
             }
@@ -531,48 +515,15 @@ export component TaskCard inherits Rectangle {
                 }
                 VerticalLayout {
                     alignment: center;
-                    Rectangle {
-                        width: 30px;
-                        height: 28px;
-                        border-radius: 6px;
-                        background: pv-p-ta.has-hover && !item.is-drm ? Theme.sidebar-item-hover : Theme.control-bg;
-                        border-width: 1px;
-                        border-color: Theme.control-border;
-                        opacity: item.is-drm ? 0.45 : 1.0;
-                        IconEye {
-                            width: 16px;
-                            height: 16px;
-                            x: 7px;
-                            y: 6px;
-                            color: Theme.text-secondary;
-                        }
-                        pv-p-ta := TouchArea {
-                            enabled: !item.is-drm;
-                            mouse-cursor: !item.is-drm ? pointer : default;
-                            clicked => { root.preview-item(root.item.id); }
-                        }
+                    PreviewIconBtn {
+                        enabled: !item.is-drm;
+                        clicked => { root.preview-item(root.item.id); }
                     }
                 }
                 VerticalLayout {
                     alignment: center;
-                    Rectangle {
-                        width: 26px;
-                        height: 26px;
-                        border-radius: 13px;
-                        background: rm-ta.has-hover ? (Theme.dark-mode ? #4B5060 : #D8DDE6) : (Theme.dark-mode ? #343844 : #E5E8EE);
-
-                        IconClose {
-                            width: 12px;
-                            height: 12px;
-                            x: 7px;
-                            y: 7px;
-                            color: Theme.text-secondary;
-                        }
-
-                        rm-ta := TouchArea {
-                            mouse-cursor: pointer;
-                            clicked => { root.remove-item(root.item.id); }
-                        }
+                    RemoveIconBtn {
+                        clicked => { root.remove-item(root.item.id); }
                     }
                 }
             }

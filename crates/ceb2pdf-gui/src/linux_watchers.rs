@@ -8,31 +8,34 @@
 use std::io::{BufRead, BufReader};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use slint::winit_030::WinitWindowAccessor;
 use slint::ComponentHandle;
+use slint::winit_030::WinitWindowAccessor;
 use x11rb::connection::Connection;
+use x11rb::protocol::Event;
 use x11rb::protocol::xinput;
 use x11rb::protocol::xproto::{ChangeWindowAttributesAux, ConnectionExt as _, EventMask};
-use x11rb::protocol::Event;
 
 use crate::linux_desktop;
 use crate::xdg_assoc;
 
 /// Keeps theme-watcher child processes alive for the app lifetime and terminates them cleanly on drop.
 pub struct ThemeWatcherGuard {
-    stop: Arc<AtomicBool>,
-    children: Arc<Mutex<Vec<Child>>>,
+    stop_state: Arc<(Mutex<bool>, Condvar)>,
+    children: Arc<Mutex<Vec<(u64, Child)>>>,
 }
 
 impl Drop for ThemeWatcherGuard {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::SeqCst);
+        if let Ok(mut stopped) = self.stop_state.0.lock() {
+            *stopped = true;
+            self.stop_state.1.notify_all();
+        }
         if let Ok(mut guard) = self.children.lock() {
-            for mut child in guard.drain(..) {
+            for (_, mut child) in guard.drain(..) {
                 let _ = child.kill();
                 let _ = child.wait();
             }
@@ -40,13 +43,31 @@ impl Drop for ThemeWatcherGuard {
     }
 }
 
+fn is_stopped(stop_state: &(Mutex<bool>, Condvar)) -> bool {
+    stop_state.0.lock().map(|g| *g).unwrap_or(true)
+}
+
+fn reap_child(children: &Mutex<Vec<(u64, Child)>>, id: u64) {
+    let removed = children.lock().ok().and_then(|mut guard| {
+        guard
+            .iter()
+            .position(|(cid, _)| *cid == id)
+            .map(|idx| guard.swap_remove(idx).1)
+    });
+    if let Some(mut child) = removed {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+}
+
 fn spawn_monitor_command(
     program: &str,
     args: &[&str],
-    children: &Arc<Mutex<Vec<Child>>>,
-    stop: &Arc<AtomicBool>,
-) -> Option<std::process::ChildStdout> {
-    if stop.load(Ordering::Relaxed) {
+    next_id: &AtomicU64,
+    children: &Arc<Mutex<Vec<(u64, Child)>>>,
+    stop_state: &Arc<(Mutex<bool>, Condvar)>,
+) -> Option<(u64, std::process::ChildStdout)> {
+    if is_stopped(stop_state) {
         return None;
     }
     let mut child = Command::new(program)
@@ -57,19 +78,23 @@ fn spawn_monitor_command(
         .spawn()
         .ok()?;
     let stdout = child.stdout.take()?;
-    if stop.load(Ordering::SeqCst) {
-        let _ = child.kill();
-        let _ = child.wait();
-        return None;
+    let id = next_id.fetch_add(1, Ordering::Relaxed);
+    {
+        let stopped_guard = stop_state.0.lock().unwrap_or_else(|e| e.into_inner());
+        if *stopped_guard {
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        }
+        if let Ok(mut guard) = children.lock() {
+            guard.push((id, child));
+        } else {
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        }
     }
-    if let Ok(mut guard) = children.lock() {
-        guard.push(child);
-    } else {
-        let _ = child.kill();
-        let _ = child.wait();
-        return None;
-    }
-    Some(stdout)
+    Some((id, stdout))
 }
 
 fn gsettings_key_exists(schema: &str, key: &str) -> bool {
@@ -83,14 +108,16 @@ fn gsettings_key_exists(schema: &str, key: &str) -> bool {
 }
 
 /// Start event-driven Linux theme watchers (UKUI, Deepin DDE / XDG Portal, GNOME)
-/// with a low-frequency fallback poll only when zero monitors stay alive.
-pub fn start_theme_watcher<F>(initial_dark: bool, on_dark_changed: F) -> ThemeWatcherGuard
+/// entirely off the UI thread, with a Condvar-based fallback poll when zero event
+/// monitors are active (or on KDE where `kdeglobals` may change without D-Bus signals).
+pub fn start_theme_watcher<F>(initial_dark: Option<bool>, on_dark_changed: F) -> ThemeWatcherGuard
 where
     F: Fn(bool) + Send + Sync + 'static,
 {
-    let stop = Arc::new(AtomicBool::new(false));
-    let children: Arc<Mutex<Vec<Child>>> = Arc::new(Mutex::new(Vec::new()));
-    let last_dark = Arc::new(AtomicBool::new(initial_dark));
+    let stop_state = Arc::new((Mutex::new(false), Condvar::new()));
+    let children: Arc<Mutex<Vec<(u64, Child)>>> = Arc::new(Mutex::new(Vec::new()));
+    let next_child_id = Arc::new(AtomicU64::new(1));
+    let last_dark = Arc::new(AtomicBool::new(initial_dark.unwrap_or(false)));
     let probe_lock = Arc::new(Mutex::new(()));
     let active_monitors = Arc::new(AtomicUsize::new(0));
     let callback = Arc::new(on_dark_changed);
@@ -98,19 +125,19 @@ where
     let make_reprober = |last_dark: &Arc<AtomicBool>,
                          probe_lock: &Arc<Mutex<()>>,
                          callback: &Arc<F>,
-                         stop: &Arc<AtomicBool>| {
+                         stop_state: &Arc<(Mutex<bool>, Condvar)>| {
         let last_dark = Arc::clone(last_dark);
         let probe_lock = Arc::clone(probe_lock);
         let callback = Arc::clone(callback);
-        let stop = Arc::clone(stop);
+        let stop_state = Arc::clone(stop_state);
         move |source: &'static str| {
-            if stop.load(Ordering::Relaxed) {
+            if is_stopped(&stop_state) {
                 return;
             }
             let Ok(_guard) = probe_lock.lock() else {
                 return;
             };
-            if stop.load(Ordering::Relaxed) {
+            if is_stopped(&stop_state) {
                 return;
             }
             let detected = linux_desktop::detect_system_dark();
@@ -128,141 +155,186 @@ where
         }
     };
 
-    // 1. UKUI (Kylin V10 SP1)
-    if gsettings_key_exists("org.ukui.style", "style-name")
-        && let Some(stdout) = spawn_monitor_command(
-            "gsettings",
-            &["monitor", "org.ukui.style", "style-name"],
-            &children,
-            &stop,
-        )
-    {
-        active_monitors.fetch_add(1, Ordering::Relaxed);
-        let reprobe = make_reprober(&last_dark, &probe_lock, &callback, &stop);
-        let stop_t = Arc::clone(&stop);
-        let active_t = Arc::clone(&active_monitors);
-        let _ = thread::Builder::new()
-            .name("theme-ukui".to_string())
-            .spawn(move || {
-                log_debug!("theme", "started gsettings monitor org.ukui.style style-name");
-                let reader = BufReader::new(stdout);
-                for line in reader.lines() {
-                    if stop_t.load(Ordering::Relaxed) {
-                        break;
-                    }
-                    if let Ok(text) = line
-                        && !text.trim().is_empty()
-                    {
-                        reprobe("ukui-gsettings");
-                    }
-                }
-                active_t.fetch_sub(1, Ordering::Relaxed);
-            });
-    }
+    let init_stop = Arc::clone(&stop_state);
+    let init_children = Arc::clone(&children);
+    let init_next_id = Arc::clone(&next_child_id);
+    let init_active = Arc::clone(&active_monitors);
+    let init_last_dark = Arc::clone(&last_dark);
+    let init_probe_lock = Arc::clone(&probe_lock);
+    let init_callback = Arc::clone(&callback);
 
-    // 2. UOS / Deepin DDE Appearance & XDG Desktop Portal Settings
-    if let Some(stdout) = spawn_monitor_command(
-        "dbus-monitor",
-        &[
-            "--session",
-            "type='signal',interface='org.freedesktop.DBus.Properties',member='PropertiesChanged',path='/com/deepin/daemon/Appearance'",
-            "type='signal',interface='org.freedesktop.portal.Settings',member='SettingChanged'",
-        ],
-        &children,
-        &stop,
-    ) {
-        active_monitors.fetch_add(1, Ordering::Relaxed);
-        let reprobe = make_reprober(&last_dark, &probe_lock, &callback, &stop);
-        let stop_t = Arc::clone(&stop);
-        let active_t = Arc::clone(&active_monitors);
-        let _ = thread::Builder::new()
-            .name("theme-dbus".to_string())
-            .spawn(move || {
-                log_debug!("theme", "started dbus-monitor for DDE Appearance & XDG Portal");
-                let mut last_probe = Instant::now() - Duration::from_secs(1);
-                let reader = BufReader::new(stdout);
-                for line in reader.lines() {
-                    if stop_t.load(Ordering::Relaxed) {
-                        break;
-                    }
-                    let Ok(text) = line else {
-                        break;
-                    };
-                    if text.contains("PropertiesChanged")
-                        || text.contains("SettingChanged")
-                        || text.contains("GtkTheme")
-                        || text.contains("color-scheme")
-                    {
-                        let now = Instant::now();
-                        if now.duration_since(last_probe) >= Duration::from_millis(120) {
-                            last_probe = now;
-                            reprobe("dbus-monitor");
+    let _ = thread::Builder::new()
+        .name("theme-init".to_string())
+        .spawn(move || {
+            if is_stopped(&init_stop) {
+                return;
+            }
+            if initial_dark.is_none() {
+                init_last_dark.store(linux_desktop::detect_system_dark(), Ordering::SeqCst);
+            }
+            let mut has_kdeglobals = false;
+            if let Ok(home) = std::env::var("HOME") {
+                has_kdeglobals = std::path::Path::new(&home)
+                    .join(".config/kdeglobals")
+                    .exists();
+            }
+
+            // 1. UKUI (Kylin V10 SP1)
+            if linux_desktop::is_ukui_desktop()
+                && gsettings_key_exists("org.ukui.style", "style-name")
+                && let Some((cid, stdout)) = spawn_monitor_command(
+                    "gsettings",
+                    &["monitor", "org.ukui.style", "style-name"],
+                    &init_next_id,
+                    &init_children,
+                    &init_stop,
+                )
+            {
+                init_active.fetch_add(1, Ordering::Relaxed);
+                let reprobe =
+                    make_reprober(&init_last_dark, &init_probe_lock, &init_callback, &init_stop);
+                let stop_t = Arc::clone(&init_stop);
+                let active_t = Arc::clone(&init_active);
+                let children_t = Arc::clone(&init_children);
+                let _ = thread::Builder::new()
+                    .name("theme-ukui".to_string())
+                    .spawn(move || {
+                        log_debug!("theme", "started gsettings monitor org.ukui.style style-name");
+                        let reader = BufReader::new(stdout);
+                        for line in reader.lines() {
+                            if is_stopped(&stop_t) {
+                                break;
+                            }
+                            if let Ok(text) = line
+                                && !text.trim().is_empty()
+                            {
+                                reprobe("ukui-gsettings");
+                            }
                         }
-                    }
-                }
-                active_t.fetch_sub(1, Ordering::Relaxed);
-            });
-    }
+                        reap_child(&children_t, cid);
+                        active_t.fetch_sub(1, Ordering::Relaxed);
+                    });
+            }
 
-    // 3. GNOME / GTK color-scheme
-    if gsettings_key_exists("org.gnome.desktop.interface", "color-scheme")
-        && let Some(stdout) = spawn_monitor_command(
-            "gsettings",
-            &["monitor", "org.gnome.desktop.interface", "color-scheme"],
-            &children,
-            &stop,
-        )
-    {
-        active_monitors.fetch_add(1, Ordering::Relaxed);
-        let reprobe = make_reprober(&last_dark, &probe_lock, &callback, &stop);
-        let stop_t = Arc::clone(&stop);
-        let active_t = Arc::clone(&active_monitors);
-        let _ = thread::Builder::new()
-            .name("theme-gnome".to_string())
-            .spawn(move || {
-                log_debug!(
-                    "theme",
-                    "started gsettings monitor org.gnome.desktop.interface color-scheme"
-                );
-                let reader = BufReader::new(stdout);
-                for line in reader.lines() {
-                    if stop_t.load(Ordering::Relaxed) {
-                        break;
-                    }
-                    if let Ok(text) = line
-                        && !text.trim().is_empty()
-                    {
-                        reprobe("gnome-gsettings");
-                    }
-                }
-                active_t.fetch_sub(1, Ordering::Relaxed);
-            });
-    }
-
-    // Fallback low-frequency poller that only probes when zero event-driven monitors are running.
-    {
-        let reprobe = make_reprober(&last_dark, &probe_lock, &callback, &stop);
-        let stop_t = Arc::clone(&stop);
-        let active_t = Arc::clone(&active_monitors);
-        let _ = thread::Builder::new()
-            .name("theme-fallback".to_string())
-            .spawn(move || {
-                thread::sleep(Duration::from_millis(1500));
-                while !stop_t.load(Ordering::Relaxed) {
-                    if active_t.load(Ordering::Relaxed) == 0 {
-                        reprobe("fallback-poll");
-                    }
-                    for _ in 0..10 {
-                        if stop_t.load(Ordering::Relaxed) {
-                            return;
+            // 2. UOS / Deepin DDE Appearance & XDG Desktop Portal Settings
+            if let Some((cid, stdout)) = spawn_monitor_command(
+                "dbus-monitor",
+                &[
+                    "--session",
+                    "type='signal',interface='org.freedesktop.DBus.Properties',member='PropertiesChanged',path='/com/deepin/daemon/Appearance'",
+                    "type='signal',interface='org.freedesktop.portal.Settings',member='SettingChanged'",
+                ],
+                &init_next_id,
+                &init_children,
+                &init_stop,
+            ) {
+                init_active.fetch_add(1, Ordering::Relaxed);
+                let reprobe =
+                    make_reprober(&init_last_dark, &init_probe_lock, &init_callback, &init_stop);
+                let stop_t = Arc::clone(&init_stop);
+                let active_t = Arc::clone(&init_active);
+                let children_t = Arc::clone(&init_children);
+                let _ = thread::Builder::new()
+                    .name("theme-dbus".to_string())
+                    .spawn(move || {
+                        log_debug!("theme", "started dbus-monitor for DDE Appearance & XDG Portal");
+                        let mut last_probe = Instant::now() - Duration::from_secs(1);
+                        let reader = BufReader::new(stdout);
+                        for line in reader.lines() {
+                            if is_stopped(&stop_t) {
+                                break;
+                            }
+                            let Ok(text) = line else {
+                                break;
+                            };
+                            if text.contains("PropertiesChanged")
+                                || text.contains("SettingChanged")
+                                || text.contains("GtkTheme")
+                                || text.contains("color-scheme")
+                            {
+                                let now = Instant::now();
+                                if now.duration_since(last_probe) >= Duration::from_millis(120) {
+                                    last_probe = now;
+                                    reprobe("dbus-monitor");
+                                }
+                            }
                         }
-                        thread::sleep(Duration::from_millis(200));
-                    }
-                }
-            });
-    }
+                        reap_child(&children_t, cid);
+                        active_t.fetch_sub(1, Ordering::Relaxed);
+                    });
+            }
 
-    ThemeWatcherGuard { stop, children }
+            // 3. GNOME / GTK color-scheme
+            if gsettings_key_exists("org.gnome.desktop.interface", "color-scheme")
+                && let Some((cid, stdout)) = spawn_monitor_command(
+                    "gsettings",
+                    &["monitor", "org.gnome.desktop.interface", "color-scheme"],
+                    &init_next_id,
+                    &init_children,
+                    &init_stop,
+                )
+            {
+                init_active.fetch_add(1, Ordering::Relaxed);
+                let reprobe =
+                    make_reprober(&init_last_dark, &init_probe_lock, &init_callback, &init_stop);
+                let stop_t = Arc::clone(&init_stop);
+                let active_t = Arc::clone(&init_active);
+                let children_t = Arc::clone(&init_children);
+                let _ = thread::Builder::new()
+                    .name("theme-gnome".to_string())
+                    .spawn(move || {
+                        log_debug!(
+                            "theme",
+                            "started gsettings monitor org.gnome.desktop.interface color-scheme"
+                        );
+                        let reader = BufReader::new(stdout);
+                        for line in reader.lines() {
+                            if is_stopped(&stop_t) {
+                                break;
+                            }
+                            if let Ok(text) = line
+                                && !text.trim().is_empty()
+                            {
+                                reprobe("gnome-gsettings");
+                            }
+                        }
+                        reap_child(&children_t, cid);
+                        active_t.fetch_sub(1, Ordering::Relaxed);
+                    });
+            }
+
+            // Fallback poller sleeping on Condvar (wakes immediately on Drop).
+            let reprobe =
+                make_reprober(&init_last_dark, &init_probe_lock, &init_callback, &init_stop);
+            let mut stopped = init_stop.0.lock().unwrap_or_else(|e| e.into_inner());
+            let mut first = true;
+            while !*stopped {
+                let wait = if first {
+                    first = false;
+                    Duration::from_millis(1500)
+                } else {
+                    Duration::from_secs(2)
+                };
+                let (guard, _) = init_stop
+                    .1
+                    .wait_timeout(stopped, wait)
+                    .unwrap_or_else(|e| e.into_inner());
+                stopped = guard;
+                if *stopped {
+                    break;
+                }
+                if init_active.load(Ordering::Relaxed) == 0 || has_kdeglobals {
+                    drop(stopped);
+                    reprobe("fallback-poll");
+                    stopped = init_stop.0.lock().unwrap_or_else(|e| e.into_inner());
+                }
+            }
+        });
+
+    ThemeWatcherGuard {
+        stop_state,
+        children,
+    }
 }
 
 /// Shared timing/focus state between `winit`'s window event hook and the X11 unfocused input bridge.
@@ -395,7 +467,7 @@ pub fn start_x11_unfocused_input_bridge(
             }
 
             let mut last_bridge_move_ms: u64 = 0;
-            let mut logged_wheel = false;
+            let logged_wheel = Arc::new(AtomicBool::new(false));
 
             loop {
                 let ev = match conn.wait_for_event() {
@@ -415,34 +487,34 @@ pub fn start_x11_unfocused_input_bridge(
                             && !input_state.is_focused()
                         {
                             let event_ms = input_state.now_ms();
+                            let cutoff = event_ms.saturating_sub(15);
                             let ev_x = ev.event_x;
                             let ev_y = ev.event_y;
-                            thread::sleep(Duration::from_millis(10));
-                            let cutoff = event_ms.saturating_sub(15);
-                            if !input_state.is_focused()
-                                && input_state.last_winit_wheel_ms() < cutoff
-                            {
-                                let weak = ui_weak.clone();
-                                let st = Arc::clone(&input_state);
-                                if !logged_wheel {
-                                    logged_wheel = true;
-                                    log_info!(
-                                        "x11_input",
-                                        "forwarding unfocused scroll wheel via XInput2 bridge (win_id=0x{:x})",
-                                        win_id
-                                    );
-                                } else {
-                                    log_debug!(
-                                        "x11_input",
-                                        "bridge scroll detail={} dx={} dy={}",
-                                        ev.detail,
-                                        dx,
-                                        dy
-                                    );
-                                }
-                                let _ = slint::invoke_from_event_loop(move || {
+                            let detail = ev.detail;
+                            let weak = ui_weak.clone();
+                            let st = Arc::clone(&input_state);
+                            let logged_w = Arc::clone(&logged_wheel);
+                            // Defer the dedupe check onto the Slint event loop instead of
+                            // blocking the X11 reader thread for 10ms.
+                            let _ = slint::invoke_from_event_loop(move || {
+                                slint::Timer::single_shot(Duration::from_millis(10), move || {
                                     if st.is_focused() || st.last_winit_wheel_ms() >= cutoff {
                                         return;
+                                    }
+                                    if !logged_w.swap(true, Ordering::Relaxed) {
+                                        log_info!(
+                                            "x11_input",
+                                            "forwarding unfocused scroll wheel via XInput2 bridge (win_id=0x{:x})",
+                                            win_id
+                                        );
+                                    } else {
+                                        log_debug!(
+                                            "x11_input",
+                                            "bridge scroll detail={} dx={} dy={}",
+                                            detail,
+                                            dx,
+                                            dy
+                                        );
                                     }
                                     if let Some(ui) = weak.upgrade() {
                                         let sf = st.scale_factor();
@@ -458,7 +530,7 @@ pub fn start_x11_unfocused_input_bridge(
                                         let _ = ui.window().with_winit_window(|w| w.request_redraw());
                                     }
                                 });
-                            }
+                            });
                         }
                     }
                     Event::XinputMotion(ev) if ev.event == win_id => {

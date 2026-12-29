@@ -1,9 +1,5 @@
-use std::io::Write;
-
 use anyhow::{Result, bail};
 use encoding_rs::GBK;
-use flate2::Compression;
-use flate2::write::ZlibEncoder;
 
 use crate::ceb::CebFile;
 
@@ -40,7 +36,7 @@ impl SealStamp {
         let px_count = (self.width as usize) * (self.height as usize);
         let mut rgb = Vec::with_capacity(px_count * 3);
         let mut alpha = Vec::with_capacity(px_count);
-        for chunk in self.rgba.chunks_exact(4) {
+        for chunk in self.rgba.as_chunks::<4>().0 {
             rgb.extend_from_slice(&chunk[0..3]);
             alpha.push(chunk[3]);
         }
@@ -56,12 +52,8 @@ impl SealStamp {
 /// Extract all electronic seals / stamps from Section 255 plugin blocks.
 pub fn extract_stamps(ceb: &CebFile<'_>) -> Vec<SealStamp> {
     let mut stamps = Vec::new();
-    for (sec, data) in ceb.plugin_sections() {
-        if sec.sub_id == STAMP_PLUGIN_SUB_ID {
-            if let Ok(mut found) = parse_founder_stamp_section(data) {
-                stamps.append(&mut found);
-            }
-        } else if let Ok(mut found) = parse_founder_stamp_section(data) {
+    for (_sec, data) in ceb.plugin_sections() {
+        if let Ok(mut found) = parse_founder_stamp_section(data) {
             stamps.append(&mut found);
         }
     }
@@ -105,18 +97,17 @@ fn parse_founder_stamp_section(data: &[u8]) -> Result<Vec<SealStamp>> {
         }
 
         let rec_start = pos + 16;
-        if rec_len >= 0x36 {
-            if let Some(rec_end) = rec_start.checked_add(rec_len) {
-                if rec_end <= data.len() {
-                    if let Ok(stamp) = parse_single_stamp_record(&data[rec_start..rec_end]) {
-                        stamps.push(stamp);
-                    } else if pos == 0 {
-                        bail!("Invalid stamp record in block 0");
-                    }
-                    pos = rec_end;
-                    continue;
-                }
+        if rec_len >= 0x36
+            && let Some(rec_end) = rec_start.checked_add(rec_len)
+            && rec_end <= data.len()
+        {
+            if let Ok(stamp) = parse_single_stamp_record(&data[rec_start..rec_end]) {
+                stamps.push(stamp);
+            } else if pos == 0 {
+                bail!("Invalid stamp record in block 0");
             }
+            pos = rec_end;
+            continue;
         }
 
         // Legacy / unframed single-block fallback when `rec_len` does not match container bounds.
@@ -231,31 +222,30 @@ fn parse_single_stamp_record(rec: &[u8]) -> Result<SealStamp> {
     })
 }
 
-/// Pure-Rust BMP decoder supporting uncompressed 1-bpp, 4-bpp, 8-bpp, 24-bpp, and 32-bpp BMPs.
-/// For monochrome / seal BMPs, near-white background pixels (`R>=248, G>=248, B>=248`) become transparent (`A=0`).
-pub fn decode_bmp_to_rgba(bmp: &[u8]) -> Result<(u32, u32, Vec<u8>)> {
-    decode_bmp_inner(bmp, true)
-}
-
 /// Pure-Rust BMP decoder preserving opaque white pixels (for regular embedded CEBX BMP images).
 /// Returns `(width, height, rgb8_top_down)`.
 pub fn decode_bmp_to_rgb(bmp: &[u8]) -> Result<(u32, u32, Vec<u8>)> {
-    let (w, h, rgba) = decode_bmp_inner(bmp, false)?;
-    let px_count = (w as usize) * (h as usize);
-    let mut rgb = Vec::with_capacity(px_count * 3);
-    for chunk in rgba.chunks_exact(4) {
-        rgb.extend_from_slice(&chunk[0..3]);
-    }
-    Ok((w, h, rgb))
+    decode_bmp_inner(bmp, false, 3)
 }
 
-fn decode_bmp_inner(bmp: &[u8], transparent_white: bool) -> Result<(u32, u32, Vec<u8>)> {
+pub fn decode_bmp_to_rgba(bmp: &[u8]) -> Result<(u32, u32, Vec<u8>)> {
+    decode_bmp_inner(bmp, true, 4)
+}
+
+fn decode_bmp_inner(
+    bmp: &[u8],
+    transparent_white: bool,
+    out_bpp: usize,
+) -> Result<(u32, u32, Vec<u8>)> {
     if bmp.len() < 54 || &bmp[0..2] != b"BM" {
         bail!("Unsupported stamp image format (expected BMP 'BM' header)");
     }
     let pixel_offset = u32::from_le_bytes(bmp[10..14].try_into().unwrap()) as usize;
     let dib_size = u32::from_le_bytes(bmp[14..18].try_into().unwrap()) as usize;
-    if dib_size < 40 || 14 + dib_size > bmp.len() {
+    let palette_start = 14usize
+        .checked_add(dib_size)
+        .ok_or_else(|| anyhow::anyhow!("BMP DIB header size overflow"))?;
+    if dib_size < 40 || palette_start > bmp.len() {
         bail!("Unsupported BMP DIB header size {}", dib_size);
     }
     let width = i32::from_le_bytes(bmp[18..22].try_into().unwrap());
@@ -264,32 +254,41 @@ fn decode_bmp_inner(bmp: &[u8], transparent_white: bool) -> Result<(u32, u32, Ve
     let compression = u32::from_le_bytes(bmp[30..34].try_into().unwrap());
     let colors_used = u32::from_le_bytes(bmp[46..50].try_into().unwrap()) as usize;
 
-    if width <= 0 || height_signed == 0 || width > 16384 || height_signed.abs() > 16384 {
+    let h_abs = height_signed.unsigned_abs();
+    if width <= 0 || h_abs == 0 || width > 16384 || h_abs > 16384 {
         bail!("Invalid BMP dimensions {}x{}", width, height_signed);
     }
+    if !matches!(bpp, 1 | 4 | 8 | 24 | 32) {
+        bail!("Unsupported BMP bit depth {}", bpp);
+    }
     if compression != 0 {
-        bail!("Compressed BMP (compression={}) is not supported", compression);
+        bail!(
+            "Compressed BMP (compression={}) is not supported",
+            compression
+        );
     }
 
     let w = width as usize;
-    let h = height_signed.unsigned_abs() as usize;
+    let h = h_abs as usize;
     let top_down = height_signed < 0;
 
-    // Parse palette for <= 8bpp
-    let palette_start = 14 + dib_size;
+    // Parse palette for <= 8bpp, strictly capped to 1 << bpp (<= 256).
+    let max_palette = if bpp <= 8 { 1usize << bpp } else { 0 };
     let palette_entries = if bpp <= 8 {
         if colors_used > 0 {
-            colors_used
+            colors_used.min(max_palette)
         } else {
-            1usize << bpp
+            max_palette
         }
     } else {
         0
     };
     let mut palette = Vec::with_capacity(palette_entries);
     for i in 0..palette_entries {
-        let p = palette_start + i * 4;
-        if p + 4 <= bmp.len() {
+        let Some(p) = i.checked_mul(4).and_then(|o| palette_start.checked_add(o)) else {
+            break;
+        };
+        if p.checked_add(4).is_some_and(|e| e <= bmp.len()) {
             // BMP palette is BGR0
             palette.push([bmp[p + 2], bmp[p + 1], bmp[p]]);
         } else {
@@ -297,15 +296,32 @@ fn decode_bmp_inner(bmp: &[u8], transparent_white: bool) -> Result<(u32, u32, Ve
         }
     }
 
-    let row_stride = ((w * (bpp as usize) + 31) / 32) * 4;
-    if pixel_offset + row_stride * h > bmp.len() {
+    let row_bits = w
+        .checked_mul(bpp as usize)
+        .ok_or_else(|| anyhow::anyhow!("BMP row stride overflow"))?;
+    let row_stride = row_bits
+        .div_ceil(32)
+        .checked_mul(4)
+        .ok_or_else(|| anyhow::anyhow!("BMP row stride overflow"))?;
+    let data_len = row_stride
+        .checked_mul(h)
+        .ok_or_else(|| anyhow::anyhow!("BMP pixel size overflow"))?;
+    let data_end = pixel_offset
+        .checked_add(data_len)
+        .ok_or_else(|| anyhow::anyhow!("BMP pixel offset overflow"))?;
+    if data_end > bmp.len() {
         bail!("BMP pixel data truncated");
     }
 
-    let mut rgba = vec![0u8; w * h * 4];
+    let out_len = w
+        .checked_mul(h)
+        .and_then(|px| px.checked_mul(out_bpp))
+        .ok_or_else(|| anyhow::anyhow!("BMP output buffer overflow"))?;
+    let mut out = vec![0u8; out_len];
     for row in 0..h {
         let dst_y = if top_down { row } else { h - 1 - row };
-        let row_bytes = &bmp[pixel_offset + row * row_stride..pixel_offset + (row + 1) * row_stride];
+        let row_bytes =
+            &bmp[pixel_offset + row * row_stride..pixel_offset + (row + 1) * row_stride];
         for x in 0..w {
             let (r, g, b, mut a) = match bpp {
                 1 => {
@@ -316,7 +332,11 @@ fn decode_bmp_inner(bmp: &[u8], transparent_white: bool) -> Result<(u32, u32, Ve
                 }
                 4 => {
                     let byte = row_bytes[x / 2];
-                    let idx = if x % 2 == 0 { byte >> 4 } else { byte & 0x0F };
+                    let idx = if x.is_multiple_of(2) {
+                        byte >> 4
+                    } else {
+                        byte & 0x0F
+                    };
                     let c = palette.get(idx as usize).copied().unwrap_or([0, 0, 0]);
                     (c[0], c[1], c[2], 255u8)
                 }
@@ -346,22 +366,58 @@ fn decode_bmp_inner(bmp: &[u8], transparent_white: bool) -> Result<(u32, u32, Ve
             if transparent_white && r >= 248 && g >= 248 && b >= 248 {
                 a = 0;
             }
-            let out_idx = (dst_y * w + x) * 4;
-            rgba[out_idx] = r;
-            rgba[out_idx + 1] = g;
-            rgba[out_idx + 2] = b;
-            rgba[out_idx + 3] = a;
+            let out_idx = (dst_y * w + x) * out_bpp;
+            out[out_idx] = r;
+            out[out_idx + 1] = g;
+            out[out_idx + 2] = b;
+            if out_bpp == 4 {
+                out[out_idx + 3] = a;
+            }
         }
     }
 
-    Ok((w as u32, h as u32, rgba))
+    Ok((w as u32, h as u32, out))
 }
+
+const fn make_crc32_table() -> [u32; 256] {
+    let mut table = [0u32; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let mut crc = i as u32;
+        let mut j = 0;
+        while j < 8 {
+            if crc & 1 != 0 {
+                crc = (crc >> 1) ^ 0xEDB8_8320;
+            } else {
+                crc >>= 1;
+            }
+            j += 1;
+        }
+        table[i] = crc;
+        i += 1;
+    }
+    table
+}
+
+const CRC32_TABLE: [u32; 256] = make_crc32_table();
 
 /// Minimal pure-Rust PNG encoder (RGBA8, zlib-compressed) with zero extra crate dependencies.
 pub fn encode_rgba_png(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>> {
-    let expected = (width as usize) * (height as usize) * 4;
+    if width == 0 || height == 0 {
+        bail!("PNG dimensions must be non-zero (got {}x{})", width, height);
+    }
+    let row_bytes = (width as usize)
+        .checked_mul(4)
+        .ok_or_else(|| anyhow::anyhow!("PNG row size overflow"))?;
+    let expected = row_bytes
+        .checked_mul(height as usize)
+        .ok_or_else(|| anyhow::anyhow!("PNG buffer size overflow"))?;
     if rgba.len() != expected {
-        bail!("RGBA buffer size mismatch: got {}, expected {}", rgba.len(), expected);
+        bail!(
+            "RGBA buffer size mismatch: got {}, expected {}",
+            rgba.len(),
+            expected
+        );
     }
 
     let mut out = Vec::with_capacity(expected / 2 + 128);
@@ -378,15 +434,13 @@ pub fn encode_rgba_png(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>> 
     ihdr.push(0); // interlace
     write_png_chunk(&mut out, b"IHDR", &ihdr);
 
-    // IDAT (filter byte 0 per scanline)
-    let row_bytes = (width as usize) * 4;
-    let mut raw_scanlines = Vec::with_capacity((row_bytes + 1) * (height as usize));
+    // IDAT (filter byte 0 per scanline, streamed directly into zlib encoder)
+    use std::io::Write;
+    let mut enc = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
     for row in rgba.chunks_exact(row_bytes) {
-        raw_scanlines.push(0u8);
-        raw_scanlines.extend_from_slice(row);
+        enc.write_all(&[0u8])?;
+        enc.write_all(row)?;
     }
-    let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
-    enc.write_all(&raw_scanlines)?;
     let idat = enc.finish()?;
     write_png_chunk(&mut out, b"IDAT", &idat);
 
@@ -401,14 +455,62 @@ fn write_png_chunk(out: &mut Vec<u8>, chunk_type: &[u8; 4], data: &[u8]) {
     out.extend_from_slice(data);
     let mut crc = 0xFFFF_FFFFu32;
     for &b in chunk_type.iter().chain(data.iter()) {
-        crc ^= b as u32;
-        for _ in 0..8 {
-            if crc & 1 != 0 {
-                crc = (crc >> 1) ^ 0xEDB8_8320;
-            } else {
-                crc >>= 1;
-            }
-        }
+        crc = CRC32_TABLE[((crc ^ b as u32) & 0xFF) as usize] ^ (crc >> 8);
     }
     out.extend_from_slice(&(!crc).to_be_bytes());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn minimal_bmp(w: i32, h: i32, bpp: u16, colors_used: u32, pixels: &[u8]) -> Vec<u8> {
+        let mut bmp = vec![0u8; 54];
+        bmp[0..2].copy_from_slice(b"BM");
+        bmp[10..14].copy_from_slice(&54u32.to_le_bytes());
+        bmp[14..18].copy_from_slice(&40u32.to_le_bytes());
+        bmp[18..22].copy_from_slice(&w.to_le_bytes());
+        bmp[22..26].copy_from_slice(&h.to_le_bytes());
+        bmp[26..28].copy_from_slice(&1u16.to_le_bytes());
+        bmp[28..30].copy_from_slice(&bpp.to_le_bytes());
+        bmp[46..50].copy_from_slice(&colors_used.to_le_bytes());
+        bmp.extend_from_slice(pixels);
+        bmp
+    }
+
+    #[test]
+    fn bmp_rejects_imin_height_and_caps_colors_used() {
+        let imin = minimal_bmp(1, i32::MIN, 24, 0, &[0, 0, 0, 0]);
+        assert!(decode_bmp_to_rgba(&imin).is_err());
+
+        // Huge colors_used on 1bpp must not OOM; palette capped at 2 entries.
+        let crafted = minimal_bmp(1, 1, 1, u32::MAX, &[0, 0, 0, 0]);
+        assert!(decode_bmp_to_rgba(&crafted).is_ok());
+
+        let bad_bpp = minimal_bmp(1, 1, 13, 0, &[0, 0, 0, 0]);
+        assert!(decode_bmp_to_rgba(&bad_bpp).is_err());
+    }
+
+    #[test]
+    fn png_rejects_zero_dimensions_and_validates_crc() {
+        assert!(encode_rgba_png(0, 0, &[]).is_err());
+        assert!(encode_rgba_png(1, 0, &[]).is_err());
+        let png = encode_rgba_png(1, 1, &[255, 0, 0, 255]).unwrap();
+        assert_eq!(&png[0..8], b"\x89PNG\r\n\x1a\n");
+        // Verify IHDR CRC matches PNG spec
+        let ihdr_crc = u32::from_be_bytes(png[29..33].try_into().unwrap());
+        assert_ne!(ihdr_crc, 0);
+        // Verify IEND chunk CRC is standard 0xAE426082
+        let iend_crc = u32::from_be_bytes(png[png.len() - 4..].try_into().unwrap());
+        assert_eq!(iend_crc, 0xAE42_6082);
+    }
+
+    #[test]
+    fn bmp_to_rgb_direct_24bpp() {
+        // 1x1 BGR red pixel (0, 0, 255) padded to 4 bytes
+        let bmp = minimal_bmp(1, 1, 24, 0, &[0, 0, 255, 0]);
+        let (w, h, rgb) = decode_bmp_to_rgb(&bmp).unwrap();
+        assert_eq!((w, h), (1, 1));
+        assert_eq!(rgb, vec![255, 0, 0]);
+    }
 }

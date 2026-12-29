@@ -33,7 +33,6 @@ pub struct CebFile<'a> {
     pub raw: &'a [u8],
     pub version_major: u8,
     pub version_minor: u8,
-    pub index_table_size: u32,
     pub sections: Vec<CebSection>,
 }
 
@@ -69,7 +68,6 @@ impl<'a> CebFile<'a> {
             (maj, min)
         };
 
-        let index_table_size = u32::from_le_bytes(raw[16..20].try_into().unwrap());
         let entry_count = u16::from_le_bytes(raw[20..22].try_into().unwrap()) as usize;
 
         let table_end = 22usize
@@ -119,32 +117,32 @@ impl<'a> CebFile<'a> {
             raw,
             version_major,
             version_minor,
-            index_table_size,
             sections,
         })
     }
 
     pub fn find_section(&self, section_type: u8) -> Option<&CebSection> {
-        self.sections.iter().find(|s| s.section_type == section_type)
+        self.sections
+            .iter()
+            .find(|s| s.section_type == section_type)
     }
 
     pub fn section_bytes(&self, section_type: u8) -> Option<&'a [u8]> {
         let sec = self.find_section(section_type)?;
         let start = sec.offset as usize;
-        let end = start + sec.size as usize;
-        Some(&self.raw[start..end])
+        let end = start.checked_add(sec.size as usize)?;
+        self.raw.get(start..end)
     }
 
-    pub fn plugin_sections(&self) -> Vec<(&CebSection, &'a [u8])> {
+    pub fn plugin_sections(&self) -> impl Iterator<Item = (&CebSection, &'a [u8])> {
         self.sections
             .iter()
             .filter(|s| s.section_type == SEC_PLUGIN)
-            .map(|s| {
+            .filter_map(|s| {
                 let start = s.offset as usize;
-                let end = start + s.size as usize;
-                (s, &self.raw[start..end])
+                let end = start.checked_add(s.size as usize)?;
+                Some((s, self.raw.get(start..end)?))
             })
-            .collect()
     }
 
     /// Matches CCEBFileEngine::IsDRM (CEBFileEngine.dll sub_100028B0):
@@ -158,10 +156,10 @@ impl<'a> CebFile<'a> {
     }
 
     pub fn detect_charset(&self) -> u16 {
-        if let Some(buf) = self.section_bytes(SEC_DOC_INFO_V3) {
-            if buf.len() >= 70 {
-                return u16::from_le_bytes(buf[68..70].try_into().unwrap());
-            }
+        if let Some(buf) = self.section_bytes(SEC_DOC_INFO_V3)
+            && buf.len() >= 70
+        {
+            return u16::from_le_bytes(buf[68..70].try_into().unwrap());
         }
         0 // GBK default
     }
@@ -187,8 +185,10 @@ pub fn decode_c_string(slice: &[u8], charset: u16) -> String {
     match charset {
         3 => {
             let u16s: Vec<u16> = slice
-                .chunks_exact(2)
-                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| u16::from_le_bytes(*c))
                 .take_while(|&w| w != 0)
                 .collect();
             String::from_utf16_lossy(&u16s)
@@ -221,5 +221,59 @@ pub fn section_type_name(st: u8) -> &'static str {
         SEC_DOC_INFO_V3 => "DocInfoV3",
         SEC_PLUGIN => "PluginData",
         _ => "Other",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_rejects_short_bad_magic_and_truncated_table() {
+        assert!(CebFile::parse(b"short").is_err());
+        assert!(CebFile::parse(&[0u8; 32]).is_err());
+
+        let mut hdr = Vec::new();
+        hdr.extend_from_slice(CEB_MAGIC);
+        hdr.extend_from_slice(b" 2.00"); // 5 bytes
+        hdr.extend_from_slice(&0u32.to_le_bytes()); // index table size
+        hdr.extend_from_slice(&10u16.to_le_bytes()); // 10 entries > file len
+        assert!(CebFile::parse(&hdr).is_err());
+    }
+
+    #[test]
+    fn parse_valid_minimal_ceb_and_bounds_check() {
+        let mut raw = Vec::new();
+        raw.extend_from_slice(CEB_MAGIC);
+        raw.extend_from_slice(&[0, 0, 0, 3, 1]); // binary version 3.1
+        raw.extend_from_slice(&17u32.to_le_bytes());
+        raw.extend_from_slice(&1u16.to_le_bytes());
+        let payload = b"%PDF-1.4\n";
+        raw.push(SEC_DOCUMENT);
+        raw.extend_from_slice(&[0u8; 8]);
+        raw.extend_from_slice(&((22 + 17) as u32).to_le_bytes());
+        raw.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        raw.extend_from_slice(payload);
+
+        let ceb = CebFile::parse(&raw).unwrap();
+        assert_eq!((ceb.version_major, ceb.version_minor), (3, 1));
+        assert_eq!(ceb.section_bytes(SEC_DOCUMENT), Some(payload.as_slice()));
+        assert!(!ceb.has_drm_rights());
+        assert_eq!(ceb.plugin_sections().count(), 0);
+    }
+
+    #[test]
+    fn decode_c_string_charsets() {
+        let (gbk, _, _) = GBK.encode("公文");
+        let mut buf = gbk.into_owned();
+        buf.extend_from_slice(&[0, b'X']);
+        assert_eq!(decode_c_string(&buf, 0), "公文");
+
+        let mut u16_buf = Vec::new();
+        for u in "中文".encode_utf16() {
+            u16_buf.extend_from_slice(&u.to_le_bytes());
+        }
+        u16_buf.extend_from_slice(&[0, 0, 0x41, 0]);
+        assert_eq!(decode_c_string(&u16_buf, 3), "中文");
     }
 }

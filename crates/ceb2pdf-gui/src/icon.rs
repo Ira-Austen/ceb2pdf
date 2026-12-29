@@ -39,7 +39,7 @@ pub fn render_app_icon_rgba(size: u32) -> Vec<u8> {
             // White folded document sheet inside normalized [17..47, 13..51] with top-right dog-ear
             let nx = px / s;
             let ny = py / s;
-            let in_doc = nx >= 17.0 && nx <= 47.0 && ny >= 13.0 && ny <= 51.0;
+            let in_doc = (17.0..=47.0).contains(&nx) && (13.0..=51.0).contains(&ny);
             let cut_corner = (nx - 37.0) + (13.0 - ny) > 0.0 && nx > 37.0 && ny < 23.0;
             if in_doc && !cut_corner {
                 let in_fold = nx >= 37.0 && ny <= 23.0;
@@ -52,8 +52,8 @@ pub fn render_app_icon_rgba(size: u32) -> Vec<u8> {
                     cg = 255;
                     cb = 255;
                 }
-                let line1 = ny >= 26.0 && ny <= 29.0 && nx >= 22.0 && nx <= 40.0;
-                let line2 = ny >= 33.0 && ny <= 36.0 && nx >= 22.0 && nx <= 42.0;
+                let line1 = (26.0..=29.0).contains(&ny) && (22.0..=40.0).contains(&nx);
+                let line2 = (33.0..=36.0).contains(&ny) && (22.0..=42.0).contains(&nx);
                 let seal_d = (nx - 38.0).hypot(ny - 43.0);
                 if seal_d <= 4.6 {
                     cr = 217;
@@ -82,7 +82,7 @@ pub fn generate_slint_app_icon() -> Image {
     const SIZE: u32 = 64;
     let rgba = render_app_icon_rgba(SIZE);
     let mut buf = SharedPixelBuffer::<Rgba8Pixel>::new(SIZE, SIZE);
-    for (dst, px) in buf.make_mut_slice().iter_mut().zip(rgba.chunks_exact(4)) {
+    for (dst, px) in buf.make_mut_slice().iter_mut().zip(rgba.as_chunks::<4>().0) {
         *dst = Rgba8Pixel::new(px[0], px[1], px[2], px[3]);
     }
     Image::from_rgba8(buf)
@@ -98,16 +98,13 @@ pub fn render_app_icon_png(size: u32) -> Result<Vec<u8>> {
 /// Pack multi-size non-premultiplied ARGB32 icon stream for X11 `_NET_WM_ICON`.
 #[cfg(any(target_os = "linux", test))]
 pub fn render_x11_net_wm_icon_argb32(sizes: &[u32]) -> Vec<u32> {
-    let total: usize = sizes
-        .iter()
-        .map(|&s| 2 + (s as usize) * (s as usize))
-        .sum();
+    let total: usize = sizes.iter().map(|&s| 2 + (s as usize) * (s as usize)).sum();
     let mut out = Vec::with_capacity(total);
     for &size in sizes {
         out.push(size);
         out.push(size);
         let rgba = render_app_icon_rgba(size);
-        for px in rgba.chunks_exact(4) {
+        for px in rgba.as_chunks::<4>().0 {
             let r = px[0] as u32;
             let g = px[1] as u32;
             let b = px[2] as u32;

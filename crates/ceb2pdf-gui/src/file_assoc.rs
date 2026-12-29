@@ -110,7 +110,10 @@ mod win {
     }
 
     fn to_wide(s: &str) -> Vec<u16> {
-        OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
+        OsStr::new(s)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect()
     }
 
     fn current_exe_command() -> Result<(String, String)> {
@@ -162,15 +165,8 @@ mod win {
     fn query_reg_sz(subkey: &str, name: Option<&str>) -> Option<String> {
         let subkey_w = to_wide(subkey);
         let mut hkey: HKEY = ptr::null_mut();
-        let status = unsafe {
-            RegOpenKeyExW(
-                HKEY_CURRENT_USER,
-                subkey_w.as_ptr(),
-                0,
-                KEY_READ,
-                &mut hkey,
-            )
-        };
+        let status =
+            unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, subkey_w.as_ptr(), 0, KEY_READ, &mut hkey) };
         if status != ERROR_SUCCESS {
             return None;
         }
@@ -216,15 +212,8 @@ mod win {
     fn reg_value_exists(subkey: &str, name: &str) -> bool {
         let subkey_w = to_wide(subkey);
         let mut hkey: HKEY = ptr::null_mut();
-        if unsafe {
-            RegOpenKeyExW(
-                HKEY_CURRENT_USER,
-                subkey_w.as_ptr(),
-                0,
-                KEY_READ,
-                &mut hkey,
-            )
-        } != ERROR_SUCCESS
+        if unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, subkey_w.as_ptr(), 0, KEY_READ, &mut hkey) }
+            != ERROR_SUCCESS
         {
             return false;
         }
@@ -256,7 +245,12 @@ mod win {
 
     fn notify_shell() {
         unsafe {
-            SHChangeNotify(SHCNE_ASSOCCHANGED as i32, SHCNF_IDLIST, ptr::null(), ptr::null());
+            SHChangeNotify(
+                SHCNE_ASSOCCHANGED as i32,
+                SHCNF_IDLIST,
+                ptr::null(),
+                ptr::null(),
+            );
         }
     }
 
@@ -298,7 +292,8 @@ mod win {
                 supported: true,
                 registered: false,
                 needs_path_update: false,
-                detail: "未注册（点击下方按钮后，右键 .ceb / .cebx → 打开方式即可选择 ceb2pdf）".to_string(),
+                detail: "未注册（点击下方按钮后，右键 .ceb / .cebx → 打开方式即可选择 ceb2pdf）"
+                    .to_string(),
             },
         }
     }
@@ -308,7 +303,11 @@ mod win {
         let icon = format!("\"{}\",0", exe);
         let app_key = app_reg_key();
 
-        set_reg_sz(&app_key, Some("FriendlyAppName"), "ceb2pdf - CEB/CEBX 阅读与转换")?;
+        set_reg_sz(
+            &app_key,
+            Some("FriendlyAppName"),
+            "ceb2pdf - CEB/CEBX 阅读与转换",
+        )?;
         set_reg_sz(&format!(r"{app_key}\DefaultIcon"), None, &icon)?;
         set_reg_sz(&format!(r"{app_key}\shell\open\command"), None, &cmd)?;
         set_reg_sz(&format!(r"{app_key}\SupportedTypes"), Some(".ceb"), "")?;
@@ -406,8 +405,7 @@ mod mac {
 
     use super::AssocStatus;
 
-    const LSREGISTER: &str =
-        "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister";
+    const LSREGISTER: &str = "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister";
 
     fn app_bundle_path() -> Option<PathBuf> {
         let exe = std::env::current_exe().ok()?;
@@ -434,7 +432,12 @@ mod mac {
             .output()
             .ok()
             .filter(|o| o.status.success())
-            .is_some_and(|o| String::from_utf8_lossy(&o.stdout).contains(needle.as_ref()))
+            .is_some_and(|o| {
+                super::lsregister_contains_bundle(
+                    &String::from_utf8_lossy(&o.stdout),
+                    needle.as_ref(),
+                )
+            })
     }
 
     pub fn probe_status() -> AssocStatus {
@@ -497,5 +500,44 @@ mod mac {
             );
         }
         Ok(probe_status())
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn lsregister_contains_bundle(dump: &str, bundle_path: &str) -> bool {
+    dump.lines().any(|raw| {
+        let line = raw.trim();
+        let Some(rest) = line.strip_prefix("path:") else {
+            return false;
+        };
+        let value = rest.trim();
+        value == bundle_path
+            || value
+                .strip_prefix(bundle_path)
+                .is_some_and(|tail| tail.starts_with(" ("))
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::lsregister_contains_bundle;
+
+    #[test]
+    fn lsregister_matches_exact_bundle_path_only() {
+        let dump = "\
+bundle id:   (0x1234)
+path:        /Applications/ceb2pdf.app.bak (0x10)
+path:        /Applications/ceb2pdf.app (0x20)
+";
+        assert!(lsregister_contains_bundle(
+            dump,
+            "/Applications/ceb2pdf.app"
+        ));
+        assert!(!lsregister_contains_bundle(dump, "/Applications/ceb2pdf"));
+        let only_bak = "path:        /Applications/ceb2pdf.app.bak (0x10)\n";
+        assert!(!lsregister_contains_bundle(
+            only_bak,
+            "/Applications/ceb2pdf.app"
+        ));
     }
 }

@@ -102,7 +102,13 @@ pub(super) fn publish_thumbnails(
                 .unwrap_or_default(),
         })
         .collect();
-    models.thumbs.set_vec(items);
+    if models.thumbs.row_count() == items.len() {
+        for (i, item) in items.into_iter().enumerate() {
+            models.thumbs.set_row_data(i, item);
+        }
+    } else {
+        models.thumbs.set_vec(items);
+    }
 }
 
 impl ReaderState {
@@ -110,11 +116,13 @@ impl ReaderState {
         let Some(tab) = self.tabs.iter().find(|tab| tab.id == key.doc_id) else {
             return;
         };
+        // Reject stale rotation / eye-care renders before inserting into the LRU cache.
+        if tab.rotation_deg % 360 != key.rotation_deg || tab.eye_care_mode != key.eye_care_mode {
+            return;
+        }
         self.thumb_cache.insert(key, pixmap.clone());
         if self.active_tab_id != key.doc_id
             || self.active_displayed_doc_id != key.doc_id
-            || tab.rotation_deg % 360 != key.rotation_deg
-            || tab.eye_care_mode != key.eye_care_mode
             || !self.thumb_window.retained.contains(&key.page_idx)
         {
             return;

@@ -4,11 +4,14 @@ pub mod crypto;
 pub mod docx;
 pub mod fonts;
 pub mod layout;
+pub mod output;
 pub mod pdf;
 pub mod pdf_crypto;
 pub mod stamp;
 pub mod toc;
+pub(crate) mod zlib_util;
 
+use output::{OutputPaths, write_bytes_atomic};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -82,6 +85,22 @@ pub enum DocumentFormat {
     Cebx,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProtectionKind {
+    None,
+    CebSecurity,
+    PdfStandard,
+    CebxLocalSecurity,
+    Drm,
+}
+
+/// Returns `true` when `path` has a `.ceb` or `.cebx` extension (ASCII case-insensitive).
+pub fn is_ceb_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("ceb") || e.eq_ignore_ascii_case("cebx"))
+}
+
 #[derive(Debug, Clone)]
 pub struct CebInfo {
     pub format: DocumentFormat,
@@ -96,6 +115,30 @@ pub struct CebInfo {
     pub stamps: Vec<SealStamp>,
     pub toc_entries: Vec<TocEntry>,
     pub toc_tree: Vec<TocNode>,
+}
+
+impl CebInfo {
+    pub fn protection_kind(&self) -> ProtectionKind {
+        if self.is_drm {
+            return ProtectionKind::Drm;
+        }
+        match self.pdf.as_ref().and_then(|p| p.encrypt_filter.as_deref()) {
+            Some("SECURITY_CEB") => ProtectionKind::CebSecurity,
+            Some("Standard") => ProtectionKind::PdfStandard,
+            Some("CEBX_LOCAL_SECURITY") => ProtectionKind::CebxLocalSecurity,
+            Some("CEBX_DRM") => ProtectionKind::Drm,
+            _ => ProtectionKind::None,
+        }
+    }
+
+    pub fn is_password_protected(&self) -> bool {
+        matches!(
+            self.protection_kind(),
+            ProtectionKind::CebSecurity
+                | ProtectionKind::PdfStandard
+                | ProtectionKind::CebxLocalSecurity
+        )
+    }
 }
 
 /// Inspect a CEB or CEBX file's container header, sections, cipher mode, stamps, TOC bookmarks, and PDF metadata.
@@ -153,7 +196,10 @@ pub fn inspect_bytes(raw: &[u8]) -> Result<CebInfo> {
 }
 
 /// Convert a non-DRM CEB or CEBX byte buffer into standard PDF bytes (with optional stamps & TOC outlines).
-pub fn convert_to_pdf_bytes(raw: &[u8], opts: &PdfOptions) -> Result<(Vec<u8>, PdfStats, Vec<SealStamp>)> {
+pub fn convert_to_pdf_bytes(
+    raw: &[u8],
+    opts: &PdfOptions,
+) -> Result<(Vec<u8>, PdfStats, Vec<SealStamp>)> {
     if cebx::is_cebx_bytes(raw) {
         let (pdf_bytes, stats) = cebx::convert_cebx_to_pdf_bytes(raw, opts)?;
         return Ok((pdf_bytes, stats, Vec::new()));
@@ -194,7 +240,8 @@ pub fn convert_to_pdf_bytes(raw: &[u8], opts: &PdfOptions) -> Result<(Vec<u8>, P
         .unwrap_or_default();
     let toc_tree = build_toc_tree(&toc_entries);
 
-    let (pdf_bytes, stats) = transform_pdf(&decoded_pdf, cipher.as_ref(), &stamps, &toc_tree, opts)?;
+    let (pdf_bytes, stats) =
+        transform_pdf(&decoded_pdf, cipher.as_ref(), &stamps, &toc_tree, opts)?;
     Ok((pdf_bytes, stats, stamps))
 }
 
@@ -217,6 +264,82 @@ pub fn convert_to_markdown(raw: &[u8], pdf_opts: &PdfOptions) -> Result<(String,
     Ok((export_markdown(&layout), stats))
 }
 
+pub type ConvertedPdf = (Vec<u8>, PdfStats);
+
+/// Inspect and convert a CEB or CEBX buffer in a single parse pass, avoiding redundant
+/// RC4 outer-layer decoding, RSA key unwrapping, BMP seal decoding, and TOC parsing.
+pub fn inspect_and_convert_to_pdf_bytes(
+    raw: &[u8],
+    opts: &PdfOptions,
+) -> Result<(CebInfo, Option<ConvertedPdf>)> {
+    if cebx::is_cebx_bytes(raw) {
+        return cebx::inspect_and_convert_cebx_to_pdf_bytes(raw, opts);
+    }
+    let ceb = CebFile::parse(raw)?;
+    let is_drm = ceb.has_drm_rights();
+    let metadata = ceb.parse_metadata();
+    let stamps = extract_stamps(&ceb);
+
+    let toc_entries = ceb
+        .section_bytes(SEC_CATALOG)
+        .and_then(|s8| parse_toc_section(s8, ceb.detect_charset()).ok())
+        .unwrap_or_default();
+    let toc_tree = build_toc_tree(&toc_entries);
+
+    let unwrapped = if let (Some(s4), Some(s5)) = (
+        ceb.section_bytes(SEC_CONTENT_KEY),
+        ceb.section_bytes(SEC_CONTENT_ALG),
+    ) {
+        Some(unwrap_content_key(s4, s5))
+    } else {
+        None
+    };
+
+    let stream_algorithm = unwrapped
+        .as_ref()
+        .and_then(|r| r.as_ref().ok())
+        .and_then(|(alg_id, _)| StreamAlgorithm::from_id(*alg_id).ok());
+
+    let decoded_pdf = if let Some(s1) = ceb.section_bytes(SEC_DOCUMENT) {
+        if let Some(s3) = ceb.section_bytes(SEC_OUTER_KEY) {
+            Some(decode_section1(s1, s3).context("Failed to decode CEB Section 1 outer stream")?)
+        } else {
+            Some(s1.to_vec())
+        }
+    } else {
+        None
+    };
+
+    let pdf_inspect = decoded_pdf.as_deref().and_then(|buf| inspect_pdf(buf).ok());
+    let info = CebInfo {
+        format: DocumentFormat::Ceb,
+        cebx_subset: None,
+        version_major: ceb.version_major,
+        version_minor: ceb.version_minor,
+        is_drm,
+        sections: ceb.sections,
+        metadata,
+        stream_algorithm,
+        pdf: pdf_inspect,
+        stamps: stamps.clone(),
+        toc_entries,
+        toc_tree: toc_tree.clone(),
+    };
+
+    if is_drm {
+        return Ok((info, None));
+    }
+
+    let decoded_pdf = decoded_pdf.context("CEB container is missing Section 1 (DocumentBody)")?;
+    let cipher = match unwrapped {
+        Some(Ok((alg_id, key))) => Some(ContentCipher::new(alg_id, key)?),
+        Some(Err(e)) => return Err(e).context("Failed to unwrap CEB Section 4/5 content key"),
+        None => None,
+    };
+    let converted = transform_pdf(&decoded_pdf, cipher.as_ref(), &stamps, &toc_tree, opts)?;
+    Ok((info, Some(converted)))
+}
+
 /// Convert a `.ceb` file on disk according to `ConvertOptions`.
 /// When `output_override` is `Some(path)`:
 /// - If `path` is a directory (or multiple formats are requested), outputs are written inside it using the input stem.
@@ -226,76 +349,68 @@ pub fn convert_file_with_options(
     output_override: Option<&Path>,
     opts: &ConvertOptions,
 ) -> Result<ConvertResult> {
+    convert_to_paths(
+        input,
+        OutputPaths::resolve(input, output_override, opts.format),
+        opts,
+    )
+}
+
+/// Convert beside the input or into a directory, including one that doesn't exist yet.
+pub fn convert_file_to_directory(
+    input: &Path,
+    output_dir: Option<&Path>,
+    opts: &ConvertOptions,
+) -> Result<ConvertResult> {
+    convert_to_paths(
+        input,
+        OutputPaths::in_directory(input, output_dir, opts.format),
+        opts,
+    )
+}
+
+fn convert_to_paths(
+    input: &Path,
+    paths: OutputPaths,
+    opts: &ConvertOptions,
+) -> Result<ConvertResult> {
     let raw = fs::read(input).with_context(|| format!("Failed to read {}", input.display()))?;
-    let (pdf_bytes, stats, stamps) = convert_to_pdf_bytes(&raw, &opts.pdf)?;
-
-    let stem = input
-        .file_stem()
-        .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "output".to_string());
-    let default_dir = input.parent().unwrap_or_else(|| Path::new("."));
-
-    let multi_output = matches!(opts.format, OutputFormat::PdfAndDocx | OutputFormat::All);
-    let resolve_path = |ext: &str| -> PathBuf {
-        match output_override {
-            Some(out) if !multi_output && !out.is_dir() => out.to_path_buf(),
-            Some(out_dir) => out_dir.join(format!("{}.{}", stem, ext)),
-            None => default_dir.join(format!("{}.{}", stem, ext)),
+    // Only PDF decoration is redundant for layout exports. Honor explicit verification.
+    let pdf_opts = if paths.pdf.is_some() {
+        opts.pdf.clone()
+    } else {
+        PdfOptions {
+            embed_stamps: false,
+            embed_toc: false,
+            ..opts.pdf.clone()
         }
     };
+    let (pdf_bytes, stats, stamps) = convert_to_pdf_bytes(&raw, &pdf_opts)?;
 
     let mut written_files = Vec::new();
     let mut warnings = Vec::new();
-    let write_artifact = |path: PathBuf, data: &[u8], list: &mut Vec<PathBuf>| -> Result<()> {
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                fs::create_dir_all(parent)
-                    .with_context(|| format!("Failed to create directory {}", parent.display()))?;
-            }
-        }
-        let tmp_name = match path.file_name().and_then(|n| n.to_str()) {
-            Some(name) => format!("{}.ceb2pdf.tmp.{}", name, std::process::id()),
-            None => format!("output.ceb2pdf.tmp.{}", std::process::id()),
-        };
-        let tmp_path = path.with_file_name(tmp_name);
-        if fs::write(&tmp_path, data).is_ok() {
-            if fs::rename(&tmp_path, &path).is_ok() {
-                list.push(path);
-                return Ok(());
-            }
-            let _ = fs::remove_file(&tmp_path);
-        }
-        fs::write(&path, data).with_context(|| format!("Failed to write {}", path.display()))?;
-        list.push(path);
+    let mut write_artifact = |path: PathBuf, data: &[u8]| -> Result<()> {
+        write_bytes_atomic(&path, data)?;
+        written_files.push(path);
         Ok(())
     };
 
-    let want_pdf = matches!(
-        opts.format,
-        OutputFormat::Pdf | OutputFormat::PdfAndDocx | OutputFormat::All
-    );
-    let want_docx = matches!(
-        opts.format,
-        OutputFormat::Docx | OutputFormat::PdfAndDocx | OutputFormat::All
-    );
-    let want_md = matches!(opts.format, OutputFormat::Markdown | OutputFormat::All);
-
-    if want_pdf {
-        write_artifact(resolve_path("pdf"), &pdf_bytes, &mut written_files)?;
+    if let Some(path) = paths.pdf {
+        write_artifact(path, &pdf_bytes)?;
     }
 
-    if want_docx || want_md {
+    if paths.docx.is_some() || paths.markdown.is_some() {
         let layout = extract_document_layout(&pdf_bytes, &stamps, opts.pdf.embed_stamps)?;
         if let Some(w) = layout.diagnostics.warning.clone() {
             warnings.push(w);
         }
-        if want_docx {
+        if let Some(path) = paths.docx {
             let docx_bytes = build_docx(&layout, &opts.docx)?;
-            write_artifact(resolve_path("docx"), &docx_bytes, &mut written_files)?;
+            write_artifact(path, &docx_bytes)?;
         }
-        if want_md {
+        if let Some(path) = paths.markdown {
             let md = export_markdown(&layout);
-            write_artifact(resolve_path("md"), md.as_bytes(), &mut written_files)?;
+            write_artifact(path, md.as_bytes())?;
         }
     }
 
@@ -366,11 +481,23 @@ mod integration_tests {
         assert!(docx_bytes.starts_with(b"PK\x03\x04"));
         let mut archive = zip::ZipArchive::new(std::io::Cursor::new(docx_bytes)).unwrap();
         let mut doc_xml = String::new();
-        std::io::Read::read_to_string(&mut archive.by_name("word/document.xml").unwrap(), &mut doc_xml)
-            .unwrap();
-        assert!(doc_xml.contains("<wp:anchor"), "electronic seal should be floating anchor");
-        assert!(doc_xml.contains("<w:pgMar"), "page margins should be preserved");
-        assert!(doc_xml.contains("<w:tab/>"), "right-aligned split line should use tab stop");
+        std::io::Read::read_to_string(
+            &mut archive.by_name("word/document.xml").unwrap(),
+            &mut doc_xml,
+        )
+        .unwrap();
+        assert!(
+            doc_xml.contains("<wp:anchor"),
+            "electronic seal should be floating anchor"
+        );
+        assert!(
+            doc_xml.contains("<w:pgMar"),
+            "page margins should be preserved"
+        );
+        assert!(
+            doc_xml.contains("<w:tab/>"),
+            "right-aligned split line should use tab stop"
+        );
         assert_eq!(
             doc_xml.matches("<w:br w:type=\"page\"/>").count(),
             1,
@@ -426,13 +553,25 @@ mod integration_tests {
         assert!(styles_xml.contains("<w:autoSpaceDN w:val=\"0\"/>"));
         assert!(styles_xml.contains("<w:snapToGrid w:val=\"0\"/>"));
         // Verify trailing colophon (版记) is anchored flush to the bottom margin inside <w:tbl>
-        assert!(doc_xml.contains("w:tblpYSpec=\"bottom\""), "colophon should anchor to bottom");
-        assert!(doc_xml.contains("w:vertAnchor=\"margin\""), "colophon vertAnchor should be margin");
-        assert!(doc_xml.contains("w:tblpXSpec=\"center\""), "colophon should center horizontally");
+        assert!(
+            doc_xml.contains("w:tblpYSpec=\"bottom\""),
+            "colophon should anchor to bottom"
+        );
+        assert!(
+            doc_xml.contains("w:vertAnchor=\"margin\""),
+            "colophon vertAnchor should be margin"
+        );
+        assert!(
+            doc_xml.contains("w:tblpXSpec=\"center\""),
+            "colophon should center horizontally"
+        );
         let tbl_start = doc_xml.find("<w:tbl>").expect("colophon <w:tbl> missing");
         let tbl_end = doc_xml.find("</w:tbl>").expect("colophon </w:tbl> missing");
         let tbl_xml = &doc_xml[tbl_start..tbl_end];
-        assert!(tbl_xml.contains("主送："), "主送： should be inside colophon table");
+        assert!(
+            tbl_xml.contains("主送："),
+            "主送： should be inside colophon table"
+        );
         assert!(
             tbl_xml.contains("苏州市人民政府办公室"),
             "issuing office should be inside colophon table"
@@ -441,8 +580,16 @@ mod integration_tests {
             .filter_map(|i| archive.by_index(i).ok().map(|f| f.name().to_string()))
             .filter(|n| n.starts_with("word/media/"))
             .collect();
-        assert!(media_names.iter().any(|n| n.ends_with(".jpg")), "banner JPEG missing: {:?}", media_names);
-        assert!(media_names.iter().any(|n| n.ends_with(".png")), "seal PNG missing: {:?}", media_names);
+        assert!(
+            media_names.iter().any(|n| n.ends_with(".jpg")),
+            "banner JPEG missing: {:?}",
+            media_names
+        );
+        assert!(
+            media_names.iter().any(|n| n.ends_with(".png")),
+            "seal PNG missing: {:?}",
+            media_names
+        );
     }
 
     #[test]
@@ -487,7 +634,7 @@ mod integration_tests {
         // Minimal PDF with /Filter /SECURITY_CEB, /U = Base64(MD5("123456"))
         let mut pdf = Vec::new();
         pdf.extend_from_slice(b"%PDF-1.4\n");
-        let mut offs = vec![0usize; 6];
+        let mut offs = [0usize; 6];
         offs[1] = pdf.len();
         pdf.extend_from_slice(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
         offs[2] = pdf.len();
@@ -496,7 +643,9 @@ mod integration_tests {
         pdf.extend_from_slice(b"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Contents 4 0 R >>\nendobj\n");
         offs[4] = pdf.len();
         let stream_data = b"BT ET";
-        pdf.extend_from_slice(format!("4 0 obj\n<< /Length {} >>\nstream\n", stream_data.len()).as_bytes());
+        pdf.extend_from_slice(
+            format!("4 0 obj\n<< /Length {} >>\nstream\n", stream_data.len()).as_bytes(),
+        );
         pdf.extend_from_slice(stream_data);
         pdf.extend_from_slice(b"\nendstream\nendobj\n");
         offs[5] = pdf.len();
@@ -509,7 +658,10 @@ mod integration_tests {
             pdf.extend_from_slice(format!("{:010} 00000 n \n", o).as_bytes());
         }
         pdf.extend_from_slice(
-            format!("trailer\n<< /Size 6 /Root 1 0 R /Encrypt 5 0 R >>\nstartxref\n{xref}\n%%EOF\n").as_bytes(),
+            format!(
+                "trailer\n<< /Size 6 /Root 1 0 R /Encrypt 5 0 R >>\nstartxref\n{xref}\n%%EOF\n"
+            )
+            .as_bytes(),
         );
 
         let ceb = wrap_pdf_in_minimal_ceb(&pdf);
@@ -541,7 +693,10 @@ mod integration_tests {
         let ciph = ContentCipher::new(1, key.to_vec()).unwrap();
         let enc_s4 = ciph.decrypt_pdf_stream(stream_data);
         let mut pdf_enc = pdf.clone();
-        let s4_pos = pdf_enc.windows(stream_data.len()).position(|w| w == stream_data).unwrap();
+        let s4_pos = pdf_enc
+            .windows(stream_data.len())
+            .position(|w| w == stream_data)
+            .unwrap();
         pdf_enc[s4_pos..s4_pos + stream_data.len()].copy_from_slice(&enc_s4);
         ceb_k.extend_from_slice(&pdf_enc);
         ceb_k.extend_from_slice(&key);
@@ -637,7 +792,7 @@ mod integration_tests {
 
         let mut pdf = Vec::new();
         pdf.extend_from_slice(b"%PDF-1.4\n");
-        let mut offs = vec![0usize; 7];
+        let mut offs = [0usize; 7];
         offs[1] = pdf.len();
         pdf.extend_from_slice(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
         offs[2] = pdf.len();
@@ -645,7 +800,9 @@ mod integration_tests {
         offs[3] = pdf.len();
         pdf.extend_from_slice(b"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Contents 4 0 R >>\nendobj\n");
         offs[4] = pdf.len();
-        pdf.extend_from_slice(format!("4 0 obj\n<< /Length {} >>\nstream\n", enc_stream.len()).as_bytes());
+        pdf.extend_from_slice(
+            format!("4 0 obj\n<< /Length {} >>\nstream\n", enc_stream.len()).as_bytes(),
+        );
         pdf.extend_from_slice(&enc_stream);
         pdf.extend_from_slice(b"\nendstream\nendobj\n");
         offs[5] = pdf.len();
@@ -658,7 +815,9 @@ mod integration_tests {
             .as_bytes(),
         );
         offs[6] = pdf.len();
-        pdf.extend_from_slice(format!("6 0 obj\n<< /Title <{}> >>\nendobj\n", to_hex(&enc_title)).as_bytes());
+        pdf.extend_from_slice(
+            format!("6 0 obj\n<< /Title <{}> >>\nendobj\n", to_hex(&enc_title)).as_bytes(),
+        );
         let xref = pdf.len();
         pdf.extend_from_slice(b"xref\n0 7\n0000000000 65535 f \n");
         for o in &offs[1..] {
@@ -805,7 +964,11 @@ mod integration_tests {
         assert_eq!(stats.toc_entries_embedded, 1);
         assert!(stats.flate_verified >= 1);
         assert!(pdf_bytes.starts_with(b"%PDF-1.5\n"));
-        assert!(pdf_bytes.windows(b"/Outlines".len()).any(|w| w == b"/Outlines"));
+        assert!(
+            pdf_bytes
+                .windows(b"/Outlines".len())
+                .any(|w| w == b"/Outlines")
+        );
 
         let (md, _) = convert_to_markdown(&raw, &opts).unwrap();
         assert!(md.contains("第一章") && md.contains("概述"), "md={md}");
@@ -817,7 +980,8 @@ mod integration_tests {
 
     #[test]
     fn real_apabi_help_and_empty_cebx_conversion() {
-        let empty_path = PathBuf::from(r"C:\Program Files (x86)\Founder\Apabi Reader 4.0\Resource\empty.cebx");
+        let empty_path =
+            PathBuf::from(r"C:\Program Files (x86)\Founder\Apabi Reader 4.0\Resource\empty.cebx");
         if empty_path.exists() {
             let raw = fs::read(&empty_path).unwrap();
             let info = inspect_bytes(&raw).unwrap();
@@ -828,7 +992,8 @@ mod integration_tests {
             assert_eq!(stats.page_count, 0);
         }
 
-        let help_path = PathBuf::from(r"C:\Program Files (x86)\Founder\Apabi Reader 4.0\ApaReaderHelp.cebx");
+        let help_path =
+            PathBuf::from(r"C:\Program Files (x86)\Founder\Apabi Reader 4.0\ApaReaderHelp.cebx");
         if help_path.exists() {
             let raw = fs::read(&help_path).unwrap();
             let info = inspect_bytes(&raw).unwrap();
@@ -852,7 +1017,10 @@ mod integration_tests {
 
             let (md, _) = convert_to_markdown(&raw, &opts).unwrap();
             assert!(md.contains("Apabi Reader"), "md missing title");
-            assert!(md.contains("用户手册") || md.contains("目录导航"), "md missing Chinese text");
+            assert!(
+                md.contains("用户手册") || md.contains("目录导航"),
+                "md missing Chinese text"
+            );
 
             let (docx, _) = convert_to_docx_bytes(&raw, &opts, &DocxOptions::default()).unwrap();
             assert!(docx.starts_with(b"PK\x03\x04"));
@@ -881,7 +1049,10 @@ mod integration_tests {
         assert!((info.stamps[0].rect.bottom - 367.0).abs() < 0.01);
 
         assert_eq!(info.stamps[1].page, 2);
-        assert_eq!(info.stamps[1].signer.as_deref(), Some("丽水市市场监督管理局"));
+        assert_eq!(
+            info.stamps[1].signer.as_deref(),
+            Some("丽水市市场监督管理局")
+        );
         assert!((info.stamps[1].rect.left - 337.0).abs() < 0.01);
         assert!((info.stamps[1].rect.top - 263.0).abs() < 0.01);
         assert!((info.stamps[1].rect.right - 456.0).abs() < 0.01);

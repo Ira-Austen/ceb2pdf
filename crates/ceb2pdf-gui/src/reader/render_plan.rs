@@ -9,8 +9,8 @@ use super::{LoadedDocument, ReaderState, ReaderTab};
 const PREFETCH_RADIUS: usize = 2;
 
 pub(super) struct PageWindow {
-    first: usize,
-    last: usize,
+    pub first: usize,
+    pub last: usize,
     pub start: usize,
     pub end: usize,
 }
@@ -66,6 +66,7 @@ pub(super) struct RenderPlan {
     pub dirty_page_rows: Vec<usize>,
     pub dirty_thumb_rows: std::ops::Range<usize>,
     pub retain_window: (usize, usize),
+    pub window_changed: bool,
 }
 
 pub(super) fn hydrate_and_plan_renders(
@@ -97,16 +98,20 @@ pub(super) fn hydrate_and_plan_renders(
     let previous = st
         .last_retain_window
         .replace((tab.id, window.start, window.end));
+    let window_changed = previous != Some((tab.id, window.start, window.end));
     let mut dirty_page_rows = Vec::new();
     if let Some((_, start, end)) = previous {
-        for (offset, slot) in st.active_displayed_images[start..=end]
-            .iter_mut()
-            .enumerate()
-        {
-            let idx = start + offset;
-            if !(window.start..=window.end).contains(&idx) {
-                *slot = None;
-                dirty_page_rows.push(idx);
+        let clamped_end = end.min(st.active_displayed_images.len().saturating_sub(1));
+        if start <= clamped_end {
+            for (offset, slot) in st.active_displayed_images[start..=clamped_end]
+                .iter_mut()
+                .enumerate()
+            {
+                let idx = start + offset;
+                if !(window.start..=window.end).contains(&idx) {
+                    *slot = None;
+                    dirty_page_rows.push(idx);
+                }
             }
         }
     }
@@ -121,12 +126,14 @@ pub(super) fn hydrate_and_plan_renders(
         let mut changed = entering;
         if !st.failed_pages.contains(&key) {
             if let Some(pm) = st.page_cache.get(&key) {
-                if slot.is_none() {
-                    *slot = Some(pm);
+                if slot.as_ref().is_none_or(|(shown, _)| *shown != key) {
+                    *slot = Some((key, pm));
                     changed = true;
                 }
-            } else if let Some(pm) = slot {
-                // Another tab or a late result evicted this still-visible page.
+            } else if let Some((shown, pm)) = slot
+                && *shown == key
+            {
+                // Only reuse evicted pixels at their original scale, rotation and color mode.
                 st.page_cache.insert(key, pm.clone());
             } else {
                 high_jobs.push(RenderJob::Page {
@@ -155,5 +162,6 @@ pub(super) fn hydrate_and_plan_renders(
         dirty_page_rows,
         dirty_thumb_rows,
         retain_window: (window.start, window.end),
+        window_changed,
     })
 }

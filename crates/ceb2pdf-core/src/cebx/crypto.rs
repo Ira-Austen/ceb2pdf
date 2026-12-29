@@ -20,14 +20,15 @@
 //! - Stream IV prefix: CEBX v1.2+ (`version_code >= 0x0102`) prepends a 16-byte IV
 //!   to each encrypted stream; v1.0/v1.1 use all-zero IV.
 
+use std::collections::HashMap;
+use std::fmt;
+
 use anyhow::{Context, Result, bail};
 
 use crate::cebx::xda::normalize_cebx_path;
 use crate::cebx::xml::XmlNode;
-use crate::pdf_crypto::{
-    aes_128_ctr_crypt, aes_cbc_decrypt_nopad, aes_cbc_decrypt_pkcs7, base64_decode, base64_encode,
-    md5, sha1, sha256,
-};
+use crate::crypto::zeroize_bytes;
+use crate::pdf_crypto::{Aes, aes_128_ctr_crypt, base64_decode, base64_encode, md5, sha1, sha256};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CebxDigestMethod {
@@ -100,7 +101,7 @@ impl CebxCipherMode {
 pub struct CebxSegmentRule {
     pub seg_id: u32,
     pub page_ranges: Vec<(u32, u32)>,
-    pub components: Vec<String>,
+    pub components_lower: Vec<String>,
     pub encrypt_method: Option<CebxCipherMode>,
 }
 
@@ -116,7 +117,6 @@ pub struct CebxLocalSecurity {
     pub version_code: u16,
     pub digest_method: CebxDigestMethod,
     pub encrypt_method: CebxCipherMode,
-    pub encrypt_mode: u32,
     pub pwd_method: String,
     pub ck_encrypt_method: String,
     pub admin_password_hash: Option<String>,
@@ -127,15 +127,37 @@ pub struct CebxLocalSecurity {
     pub segments: Vec<CebxSegmentRule>,
 }
 
-#[derive(Debug, Clone)]
 pub struct CebxDecryptor {
     pub role: CebxAccessRole,
     pub content_key: [u8; 16],
+    master_aes: Box<Aes>,
+    seg_cache: HashMap<u32, ([u8; 16], Box<Aes>)>,
     pub version_code: u16,
     pub digest_method: CebxDigestMethod,
     pub encrypt_method: CebxCipherMode,
     pub segment_method: Option<String>,
     pub segments: Vec<CebxSegmentRule>,
+}
+
+impl fmt::Debug for CebxDecryptor {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CebxDecryptor")
+            .field("role", &self.role)
+            .field("content_key", &"<redacted>")
+            .field("version_code", &self.version_code)
+            .field("digest_method", &self.digest_method)
+            .field("encrypt_method", &self.encrypt_method)
+            .finish()
+    }
+}
+
+impl Drop for CebxDecryptor {
+    fn drop(&mut self) {
+        zeroize_bytes(&mut self.content_key);
+        for (k, _) in self.seg_cache.values_mut() {
+            zeroize_bytes(k);
+        }
+    }
 }
 
 /// Encode a UTF-8 string as UTF-16LE bytes (no BOM, no NUL terminator).
@@ -230,14 +252,18 @@ pub fn derive_pwd_key(password: &str, doc_id: &[u8; 16]) -> [u8; 16] {
 
 fn parse_page_ranges(s: &str) -> Vec<(u32, u32)> {
     let mut out = Vec::new();
-    for part in s.split(|c: char| c == ',' || c == ';') {
+    for part in s.split([',', ';']) {
         let p = part.trim();
         if p.is_empty() {
             continue;
         }
         if let Some((a, b)) = p.split_once('-') {
             if let (Ok(start), Ok(end)) = (a.trim().parse::<u32>(), b.trim().parse::<u32>()) {
-                let (lo, hi) = if start <= end { (start, end) } else { (end, start) };
+                let (lo, hi) = if start <= end {
+                    (start, end)
+                } else {
+                    (end, start)
+                };
                 out.push((lo, hi));
             }
         } else if let Ok(n) = p.parse::<u32>() {
@@ -258,9 +284,7 @@ impl CebxLocalSecurity {
             .child("LocalSecurity")
             .context("CEBX security XML is missing <LocalSecurity>")?;
 
-        let doc_id = doc_id_hex
-            .and_then(parse_doc_id_hex)
-            .unwrap_or([0u8; 16]);
+        let doc_id = doc_id_hex.and_then(parse_doc_id_hex).unwrap_or([0u8; 16]);
         let version_code = ((version_major as u16) << 8) | (version_minor as u16);
 
         let digest_method = CebxDigestMethod::parse(
@@ -275,10 +299,6 @@ impl CebxLocalSecurity {
                 .map(|n| n.text.as_str())
                 .unwrap_or(""),
         )?;
-        let encrypt_mode = sec_xml
-            .child("EncryptMode")
-            .and_then(|n| n.text.trim().parse::<u32>().ok())
-            .unwrap_or(0);
 
         let pwd_method = local
             .child("PwdMethod")
@@ -326,17 +346,17 @@ impl CebxLocalSecurity {
                         Some(m) if !m.trim().is_empty() => Some(CebxCipherMode::parse(m)?),
                         _ => None,
                     };
-                    let mut components = Vec::new();
+                    let mut components_lower = Vec::new();
                     for comp in seg.children_named("Component") {
                         let t = comp.text.trim();
                         if !t.is_empty() {
-                            components.push(normalize_cebx_path(t));
+                            components_lower.push(normalize_cebx_path(t).to_ascii_lowercase());
                         }
                     }
                     segments.push(CebxSegmentRule {
                         seg_id,
                         page_ranges,
-                        components,
+                        components_lower,
                         encrypt_method: seg_cipher,
                     });
                 }
@@ -348,7 +368,6 @@ impl CebxLocalSecurity {
             version_code,
             digest_method,
             encrypt_method,
-            encrypt_mode,
             pwd_method,
             ck_encrypt_method,
             admin_password_hash,
@@ -406,7 +425,7 @@ impl CebxLocalSecurity {
         });
 
         let Some(role) = role else {
-            if password.map_or(true, str::is_empty) {
+            if password.is_none_or(str::is_empty) {
                 return Err(crate::PasswordError::Required(
                     "该 CEBX 文档受口令保护（CEBX_LOCAL_SECURITY），请通过 -p/--password 或界面口令框提供打开口令"
                         .to_string(),
@@ -451,10 +470,33 @@ impl CebxLocalSecurity {
         ck_input.extend_from_slice(&h_ctx);
         ck_input.extend_from_slice(&r);
         let content_key = md5(&ck_input);
+        let content_key_b64 = base64_encode(&content_key);
+        let master_aes = Box::new(Aes::new(&content_key)?);
+
+        let mut seg_cache = HashMap::with_capacity(self.segments.len());
+        let standard_seg = self
+            .segment_method
+            .as_deref()
+            .is_none_or(|m| m.is_empty() || m.eq_ignore_ascii_case("Standard"));
+        if standard_seg {
+            for seg in &self.segments {
+                if let std::collections::hash_map::Entry::Vacant(e) = seg_cache.entry(seg.seg_id) {
+                    let mut buf = format!("{}{}", content_key_b64, seg.seg_id).into_bytes();
+                    let seg_key = self.digest_method.digest_to_16(&buf);
+                    zeroize_bytes(&mut buf);
+                    let seg_aes = Box::new(Aes::new(&seg_key)?);
+                    e.insert((seg_key, seg_aes));
+                }
+            }
+        }
+        let mut ck_b64_bytes = content_key_b64.into_bytes();
+        zeroize_bytes(&mut ck_b64_bytes);
 
         Ok(CebxDecryptor {
             role,
             content_key,
+            master_aes,
+            seg_cache,
             version_code: self.version_code,
             digest_method: self.digest_method,
             encrypt_method: self.encrypt_method,
@@ -465,47 +507,54 @@ impl CebxLocalSecurity {
 }
 
 impl CebxDecryptor {
-    pub fn key_and_cipher_for_entry(
+    fn entry_key_aes_cipher(
         &self,
         path: &str,
         page_num: Option<u32>,
-    ) -> ([u8; 16], CebxCipherMode) {
+    ) -> ([u8; 16], &Aes, CebxCipherMode) {
         let standard_seg = self
             .segment_method
             .as_deref()
-            .map_or(true, |m| m.is_empty() || m.eq_ignore_ascii_case("Standard"));
+            .is_none_or(|m| m.is_empty() || m.eq_ignore_ascii_case("Standard"));
 
         if standard_seg && !self.segments.is_empty() {
             let norm_path = normalize_cebx_path(path);
             let norm_lower = norm_path.to_ascii_lowercase();
             for seg in &self.segments {
-                let comp_match = seg.components.iter().any(|c| {
-                    let cl = c.to_ascii_lowercase();
-                    if cl == norm_lower {
+                let comp_match = seg.components_lower.iter().any(|cl| {
+                    if *cl == norm_lower {
                         return true;
                     }
-                    let prefix = if cl.ends_with('/') {
-                        cl
-                    } else {
-                        format!("{}/", cl)
-                    };
-                    norm_lower.starts_with(&prefix)
+                    let cl_trimmed = cl.trim_end_matches('/');
+                    norm_lower
+                        .strip_prefix(cl_trimmed)
+                        .is_some_and(|rest| rest.starts_with('/'))
                 });
-                let page_match = page_num.is_some_and(|pn| {
-                    seg.page_ranges
-                        .iter()
-                        .any(|&(lo, hi)| pn >= lo && pn <= hi)
-                });
-                if comp_match || page_match {
-                    let buf = format!("{}{}", base64_encode(&self.content_key), seg.seg_id);
-                    let seg_key = self.digest_method.digest_to_16(buf.as_bytes());
+                let page_match = page_num
+                    .is_some_and(|pn| seg.page_ranges.iter().any(|&(lo, hi)| pn >= lo && pn <= hi));
+                if (comp_match || page_match)
+                    && let Some((seg_key, seg_aes)) = self.seg_cache.get(&seg.seg_id)
+                {
                     let cipher = seg.encrypt_method.unwrap_or(self.encrypt_method);
-                    return (seg_key, cipher);
+                    return (*seg_key, seg_aes.as_ref(), cipher);
                 }
             }
         }
 
-        (self.content_key, self.encrypt_method)
+        (
+            self.content_key,
+            self.master_aes.as_ref(),
+            self.encrypt_method,
+        )
+    }
+
+    pub fn key_and_cipher_for_entry(
+        &self,
+        path: &str,
+        page_num: Option<u32>,
+    ) -> ([u8; 16], CebxCipherMode) {
+        let (k, _, c) = self.entry_key_aes_cipher(path, page_num);
+        (k, c)
     }
 
     pub fn decrypt_stream(
@@ -517,7 +566,7 @@ impl CebxDecryptor {
         if data.is_empty() {
             return Ok(Vec::new());
         }
-        let (key, cipher) = self.key_and_cipher_for_entry(path, page_num);
+        let (_key, aes, cipher) = self.entry_key_aes_cipher(path, page_num);
         let (iv, ct) = if self.version_code >= 0x0102 {
             if data.len() < 16 {
                 bail!(
@@ -533,24 +582,13 @@ impl CebxDecryptor {
         };
 
         match cipher {
-            CebxCipherMode::Aes128Ctr => aes_128_ctr_crypt(&key, iv, ct)
-                .with_context(|| format!("AES-128-CTR decryption failed for {}", path)),
+            CebxCipherMode::Aes128Ctr => Ok(aes.ctr_crypt(iv, ct)),
             CebxCipherMode::Aes128Cbc => {
                 if ct.is_empty() {
                     return Ok(Vec::new());
                 }
-                if let Ok(pt) = aes_cbc_decrypt_pkcs7(&key, iv, ct) {
-                    return Ok(pt);
-                }
-                if ct.len() % 16 == 0 {
-                    return aes_cbc_decrypt_nopad(&key, iv, ct)
-                        .with_context(|| format!("AES-128-CBC decryption failed for {}", path));
-                }
-                bail!(
-                    "AES-128-CBC ciphertext length {} is not a multiple of 16 for {}",
-                    ct.len(),
-                    path
-                );
+                aes.cbc_decrypt_pkcs7(iv, ct)
+                    .with_context(|| format!("AES-128-CBC decryption failed for {}", path))
             }
         }
     }
@@ -593,18 +631,33 @@ pub(crate) fn encrypt_stream_with_key(
 }
 
 #[cfg(test)]
-pub(crate) fn build_test_local_security_xml(
-    doc_id_hex: &str,
-    version_major: u8,
-    version_minor: u8,
-    digest_method: CebxDigestMethod,
-    encrypt_method: CebxCipherMode,
-    admin_pwd: &str,
-    user_pwd: &str,
-    rights_xml: &str,
-    segment_desc_xml: &str,
-    secret_r: &[u8; 32],
-) -> (Vec<u8>, [u8; 16]) {
+pub(crate) struct TestSecuritySpec<'a> {
+    pub(crate) doc_id_hex: &'a str,
+    pub(crate) version_major: u8,
+    pub(crate) version_minor: u8,
+    pub(crate) digest_method: CebxDigestMethod,
+    pub(crate) encrypt_method: CebxCipherMode,
+    pub(crate) admin_pwd: &'a str,
+    pub(crate) user_pwd: &'a str,
+    pub(crate) rights_xml: &'a str,
+    pub(crate) segment_desc_xml: &'a str,
+    pub(crate) secret_r: &'a [u8; 32],
+}
+
+#[cfg(test)]
+pub(crate) fn build_test_local_security_xml(spec: &TestSecuritySpec<'_>) -> (Vec<u8>, [u8; 16]) {
+    let TestSecuritySpec {
+        doc_id_hex,
+        version_major,
+        version_minor,
+        digest_method,
+        encrypt_method,
+        admin_pwd,
+        user_pwd,
+        rights_xml,
+        segment_desc_xml,
+        secret_r,
+    } = *spec;
     let doc_id = parse_doc_id_hex(doc_id_hex).expect("valid 32-hex test DocID");
     let version_code = ((version_major as u16) << 8) | (version_minor as u16);
 
@@ -665,8 +718,7 @@ mod tests {
         let xml = r#"<RightsObject z="last" a="first">  <Print copy="true" Allow="1">yes</Print> <Copy Value="0"></Copy></RightsObject>"#;
         let node = parse_plain_xml(xml.as_bytes()).unwrap();
         let bytes = canonicalize_rights_object_utf16le(&node);
-        let expected_str =
-            r#"<RightsObjecta="first"z="last"><PrintAllow="1"copy="true">yes</Print><CopyValue="0"></Copy></RightsObject>"#;
+        let expected_str = r#"<RightsObjecta="first"z="last"><PrintAllow="1"copy="true">yes</Print><CopyValue="0"></Copy></RightsObject>"#;
         assert_eq!(bytes, utf16le_bytes(expected_str));
     }
 
@@ -691,7 +743,8 @@ mod tests {
     fn local_security_v10_v11_v12_unlock_and_segment_keys() {
         let doc_id_hex = "80757E0533352F44B122BC980A8F03AC";
         let secret_r: [u8; 32] = (1u8..=32).collect::<Vec<_>>().try_into().unwrap();
-        let rights = r#"<RightsObject Version="1.0" Id="RO1"><Perm Type="Print">1</Perm></RightsObject>"#;
+        let rights =
+            r#"<RightsObject Version="1.0" Id="RO1"><Perm Type="Print">1</Perm></RightsObject>"#;
         let seg_desc = r#"<SegmentDescription><SegmentMethod>Standard</SegmentMethod><SegmentTable><Segment SegID="1" PageRange="1-2"><Component>Doc_1/PublicRes.xml</Component></Segment><Segment SegID="2" PageRange="3" EncryptMethod="AES-128-CBC"><Component>Doc_1/Special.xml</Component></Segment></SegmentTable></SegmentDescription>"#;
 
         for (maj, min, digest) in [
@@ -699,18 +752,18 @@ mod tests {
             (1u8, 1u8, CebxDigestMethod::Sha1),
             (1u8, 2u8, CebxDigestMethod::Sha256),
         ] {
-            let (sec_bytes, ck) = build_test_local_security_xml(
+            let (sec_bytes, ck) = build_test_local_security_xml(&TestSecuritySpec {
                 doc_id_hex,
-                maj,
-                min,
-                digest,
-                CebxCipherMode::Aes128Ctr,
-                "admin密码",
-                "user123",
-                rights,
-                seg_desc,
-                &secret_r,
-            );
+                version_major: maj,
+                version_minor: min,
+                digest_method: digest,
+                encrypt_method: CebxCipherMode::Aes128Ctr,
+                admin_pwd: "admin密码",
+                user_pwd: "user123",
+                rights_xml: rights,
+                segment_desc_xml: seg_desc,
+                secret_r: &secret_r,
+            });
             let sec_xml = parse_plain_xml(&sec_bytes).unwrap();
             let ls = CebxLocalSecurity::parse(&sec_xml, Some(doc_id_hex), maj, min).unwrap();
 
@@ -731,18 +784,15 @@ mod tests {
             assert_eq!(m_def, CebxCipherMode::Aes128Ctr);
 
             // Segment 1 by page range & component
-            let expected_s1 =
-                digest.digest_to_16(format!("{}1", base64_encode(&ck)).as_bytes());
+            let expected_s1 = digest.digest_to_16(format!("{}1", base64_encode(&ck)).as_bytes());
             let (k_s1_page, _) =
                 dec_user.key_and_cipher_for_entry("/Doc_1/Page_2/Content.xml", Some(2));
-            let (k_s1_comp, _) =
-                dec_user.key_and_cipher_for_entry("/Doc_1/PublicRes.xml", None);
+            let (k_s1_comp, _) = dec_user.key_and_cipher_for_entry("/Doc_1/PublicRes.xml", None);
             assert_eq!(k_s1_page, expected_s1);
             assert_eq!(k_s1_comp, expected_s1);
 
             // Segment 2 overrides cipher to AES-128-CBC
-            let expected_s2 =
-                digest.digest_to_16(format!("{}2", base64_encode(&ck)).as_bytes());
+            let expected_s2 = digest.digest_to_16(format!("{}2", base64_encode(&ck)).as_bytes());
             let (k_s2, m_s2) = dec_user.key_and_cipher_for_entry("/Doc_1/Special.xml", None);
             assert_eq!(k_s2, expected_s2);
             assert_eq!(m_s2, CebxCipherMode::Aes128Cbc);
@@ -790,18 +840,18 @@ mod tests {
         let doc_id_hex = "00112233445566778899AABBCCDDEEFF";
         let secret_r = [0x5Au8; 32];
         let rights = r#"<RightsObject><Perm>1</Perm></RightsObject>"#;
-        let (sec_bytes, ck) = build_test_local_security_xml(
+        let (sec_bytes, ck) = build_test_local_security_xml(&TestSecuritySpec {
             doc_id_hex,
-            1,
-            1,
-            CebxDigestMethod::Sha256,
-            CebxCipherMode::Aes128Ctr,
-            "owner-only",
-            "",
-            rights,
-            "",
-            &secret_r,
-        );
+            version_major: 1,
+            version_minor: 1,
+            digest_method: CebxDigestMethod::Sha256,
+            encrypt_method: CebxCipherMode::Aes128Ctr,
+            admin_pwd: "owner-only",
+            user_pwd: "",
+            rights_xml: rights,
+            segment_desc_xml: "",
+            secret_r: &secret_r,
+        });
         let sec_xml = parse_plain_xml(&sec_bytes).unwrap();
         let ls = CebxLocalSecurity::parse(&sec_xml, Some(doc_id_hex), 1, 1).unwrap();
         let dec = ls.unlock(None).unwrap();

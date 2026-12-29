@@ -1,0 +1,484 @@
+import { Theme } from "../theme.slint";
+import { AppleSwitch, SoftButton } from "../components/switch.slint";
+import { InteractiveVScrollbar } from "../components/scrollbar.slint";
+import { IconMinus, IconMonitor, IconMoon, IconPlus, IconSun } from "../components/icons.slint";
+
+export component SettingsTab inherits Rectangle {
+    in property <int> worker-threads: 4;
+    in property <int> max-threads: 16;
+    in-out property <bool> opt-verify-streams: true;
+    in-out property <bool> opt-docx-page-breaks: true;
+    in-out property <bool> opt-single-instance: true;
+    in property <int> theme-mode: 0;
+    in property <int> log-level: 2;
+    in property <bool> assoc-supported: false;
+    in property <bool> assoc-registered: false;
+    in property <bool> assoc-needs-update: false;
+    in property <string> assoc-detail: "";
+    in property <string> platform-info: "";
+    in property <string> renderer-info: "";
+    in property <string> config-path-info: "";
+    in property <string> log-path-info: "";
+
+    callback set-worker-threads(int);
+    callback settings-changed();
+    callback set-theme-mode(int);
+    callback set-log-level(int);
+    callback register-file-assoc();
+    callback unregister-file-assoc();
+    callback open-log-file();
+    callback reveal-log-file();
+
+    clip: true;
+
+    settings-flick := Flickable {
+        x: 0px;
+        y: 0px;
+        width: 100%;
+        height: 100%;
+        content-width: self.width;
+        content-height: settings-body.preferred-height + 40px;
+
+        settings-body := VerticalLayout {
+            width: parent.width;
+            padding: 24px;
+            padding-right: 28px;
+            spacing: 16px;
+
+            Rectangle {
+                border-radius: 12px;
+                background: Theme.card-bg;
+                border-width: 1px;
+                border-color: Theme.card-border;
+
+                VerticalLayout {
+                    padding: 18px;
+                    spacing: 14px;
+
+                    Text {
+                        text: "转换与质量选项";
+                        font-size: 14px;
+                        font-weight: 600;
+                        color: Theme.text-primary;
+                    }
+
+                    HorizontalLayout {
+                        alignment: space-between;
+                        VerticalLayout {
+                            spacing: 2px;
+                            Text {
+                                text: "批量转换并发线程数";
+                                font-size: 13px;
+                                color: Theme.text-primary;
+                            }
+                            Text {
+                                text: "多文件批量转换时使用的工作线程数量（推荐 2–8）";
+                                font-size: 11px;
+                                color: Theme.text-muted;
+                            }
+                        }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            alignment: end;
+                            SoftButton {
+                                min-width: 30px;
+                                height: 28px;
+                                enabled: root.worker-threads > 1;
+                                clicked => { root.set-worker-threads(root.worker-threads - 1); }
+                                VerticalLayout {
+                                    alignment: center;
+                                    IconMinus { width: 15px; height: 15px; color: Theme.text-primary; }
+                                }
+                            }
+                            Text {
+                                text: root.worker-threads + " 线程";
+                                font-size: 13px;
+                                font-weight: 500;
+                                color: Theme.text-primary;
+                                vertical-alignment: center;
+                                width: 54px;
+                                horizontal-alignment: center;
+                            }
+                            SoftButton {
+                                min-width: 30px;
+                                height: 28px;
+                                enabled: root.worker-threads < root.max-threads;
+                                clicked => { root.set-worker-threads(root.worker-threads + 1); }
+                                VerticalLayout {
+                                    alignment: center;
+                                    IconPlus { width: 15px; height: 15px; color: Theme.text-primary; }
+                                }
+                            }
+                        }
+                    }
+
+                    Rectangle { height: 1px; background: Theme.card-border; }
+
+                    HorizontalLayout {
+                        alignment: space-between;
+                        VerticalLayout {
+                            spacing: 2px;
+                            Text {
+                                text: "转换后自动校验流完整性";
+                                font-size: 13px;
+                                color: Theme.text-primary;
+                            }
+                            Text {
+                                text: "校验全部 FlateDecode (zlib) 内容流与 DCTDecode (JPEG) 图像头";
+                                font-size: 11px;
+                                color: Theme.text-muted;
+                            }
+                        }
+                        AppleSwitch {
+                            checked <=> root.opt-verify-streams;
+                            toggled(_) => { root.settings-changed(); }
+                        }
+                    }
+
+                    Rectangle { height: 1px; background: Theme.card-border; }
+
+                    HorizontalLayout {
+                        alignment: space-between;
+                        VerticalLayout {
+                            spacing: 2px;
+                            Text {
+                                text: "Word (.docx) 保留原页分页符";
+                                font-size: 13px;
+                                color: Theme.text-primary;
+                            }
+                            Text {
+                                text: "开启后在每页末尾插入分页符；关闭后全部正文连续流式排布";
+                                font-size: 11px;
+                                color: Theme.text-muted;
+                            }
+                        }
+                        AppleSwitch {
+                            checked <=> root.opt-docx-page-breaks;
+                            toggled(_) => { root.settings-changed(); }
+                        }
+                    }
+
+                    Rectangle { height: 1px; background: Theme.card-border; }
+
+                    HorizontalLayout {
+                        alignment: space-between;
+                        VerticalLayout {
+                            spacing: 2px;
+                            Text {
+                                text: "外观主题";
+                                font-size: 13px;
+                                color: Theme.text-primary;
+                            }
+                            Text {
+                                text: "支持跟随系统或手动固定为亮色 / 暗色（标题栏同步切换）";
+                                font-size: 11px;
+                                color: Theme.text-muted;
+                            }
+                        }
+                        VerticalLayout {
+                            alignment: center;
+                            Rectangle {
+                                height: 32px;
+                                border-radius: 8px;
+                                background: Theme.segment-bg;
+                                border-width: 1px;
+                                border-color: Theme.card-border;
+
+                                HorizontalLayout {
+                                    padding: 3px;
+                                    spacing: 2px;
+
+                                    for opt in [
+                                        { mode: 0, label: "跟随系统" },
+                                        { mode: 1, label: "亮色" },
+                                        { mode: 2, label: "暗色" },
+                                    ] : Rectangle {
+                                        width: opt.mode == 0 ? 84px : 62px;
+                                        border-radius: 6px;
+                                        background: root.theme-mode == opt.mode ? Theme.segment-active-bg : transparent;
+                                        drop-shadow-blur: root.theme-mode == opt.mode ? 3px : 0px;
+                                        drop-shadow-offset-y: root.theme-mode == opt.mode ? 1px : 0px;
+                                        drop-shadow-color: #00000018;
+
+                                        HorizontalLayout {
+                                            spacing: 4px;
+                                            alignment: center;
+
+                                            VerticalLayout {
+                                                alignment: center;
+                                                if opt.mode == 0 : IconMonitor {
+                                                    width: 15px; height: 15px;
+                                                    color: root.theme-mode == opt.mode ? Theme.text-primary : Theme.text-secondary;
+                                                }
+                                                if opt.mode == 1 : IconSun {
+                                                    width: 15px; height: 15px;
+                                                    color: root.theme-mode == opt.mode ? Theme.warning-text : Theme.text-secondary;
+                                                }
+                                                if opt.mode == 2 : IconMoon {
+                                                    width: 15px; height: 15px;
+                                                    color: root.theme-mode == opt.mode ? Theme.accent : Theme.text-secondary;
+                                                }
+                                            }
+
+                                            Text {
+                                                text: opt.label;
+                                                font-size: 12px;
+                                                font-weight: root.theme-mode == opt.mode ? 500 : 400;
+                                                color: root.theme-mode == opt.mode ? Theme.text-primary : Theme.text-secondary;
+                                                vertical-alignment: center;
+                                            }
+                                        }
+
+                                        TouchArea {
+                                            mouse-cursor: pointer;
+                                            clicked => { root.set-theme-mode(opt.mode); }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    Rectangle { height: 1px; background: Theme.card-border; }
+
+                    HorizontalLayout {
+                        alignment: space-between;
+                        VerticalLayout {
+                            spacing: 2px;
+                            Text {
+                                text: "日志等级";
+                                font-size: 13px;
+                                color: Theme.text-primary;
+                            }
+                            Text {
+                                text: "控制诊断日志 ceb2pdf.log 的详细程度（排查问题时可切至「调试」）";
+                                font-size: 11px;
+                                color: Theme.text-muted;
+                            }
+                        }
+                        VerticalLayout {
+                            alignment: center;
+                            Rectangle {
+                                height: 32px;
+                                border-radius: 8px;
+                                background: Theme.segment-bg;
+                                border-width: 1px;
+                                border-color: Theme.card-border;
+
+                                HorizontalLayout {
+                                    padding: 3px;
+                                    spacing: 2px;
+
+                                    for opt in [
+                                        { level: 0, label: "错误" },
+                                        { level: 1, label: "警告" },
+                                        { level: 2, label: "信息" },
+                                        { level: 3, label: "调试" },
+                                    ] : Rectangle {
+                                        width: 52px;
+                                        border-radius: 6px;
+                                        background: root.log-level == opt.level ? Theme.segment-active-bg : transparent;
+                                        drop-shadow-blur: root.log-level == opt.level ? 3px : 0px;
+                                        drop-shadow-offset-y: root.log-level == opt.level ? 1px : 0px;
+                                        drop-shadow-color: #00000018;
+
+                                        Text {
+                                            text: opt.label;
+                                            font-size: 12px;
+                                            font-weight: root.log-level == opt.level ? 500 : 400;
+                                            color: root.log-level == opt.level ? Theme.text-primary : Theme.text-secondary;
+                                            horizontal-alignment: center;
+                                            vertical-alignment: center;
+                                        }
+
+                                        TouchArea {
+                                            mouse-cursor: pointer;
+                                            clicked => { root.set-log-level(opt.level); }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            Rectangle {
+                border-radius: 12px;
+                background: Theme.card-bg;
+                border-width: 1px;
+                border-color: Theme.card-border;
+
+                VerticalLayout {
+                    padding: 18px;
+                    spacing: 12px;
+                    Text {
+                        text: "文件关联与阅读器设置";
+                        font-size: 14px;
+                        font-weight: 600;
+                        color: Theme.text-primary;
+                    }
+
+                    HorizontalLayout {
+                        alignment: space-between;
+                        spacing: 12px;
+                        VerticalLayout {
+                            spacing: 2px;
+                            horizontal-stretch: 1;
+                            Text {
+                                text: "右键「打开方式」关联 (.ceb / .cebx)";
+                                font-size: 13px;
+                                color: Theme.text-primary;
+                            }
+                            Text {
+                                text: root.assoc-detail;
+                                font-size: 11px;
+                                color: root.assoc-needs-update
+                                    ? Theme.warning-text
+                                    : (root.assoc-registered ? Theme.success-text : Theme.text-muted);
+                                wrap: word-wrap;
+                            }
+                        }
+                        HorizontalLayout {
+                            spacing: 6px;
+                            alignment: end;
+                            if root.assoc-supported : VerticalLayout {
+                                alignment: center;
+                                SoftButton {
+                                    label: !root.assoc-registered
+                                        ? "注册打开方式"
+                                        : (root.assoc-needs-update ? "更新关联路径" : "刷新关联");
+                                    soft-accent: !root.assoc-registered || root.assoc-needs-update;
+                                    height: 28px;
+                                    min-width: 96px;
+                                    clicked => { root.register-file-assoc(); }
+                                }
+                            }
+                            if root.assoc-supported && root.assoc-registered : VerticalLayout {
+                                alignment: center;
+                                SoftButton {
+                                    label: "取消注册";
+                                    height: 28px;
+                                    min-width: 72px;
+                                    clicked => { root.unregister-file-assoc(); }
+                                }
+                            }
+                        }
+                    }
+
+                    Rectangle { height: 1px; background: Theme.card-border; }
+
+                    HorizontalLayout {
+                        spacing: 12px;
+                        alignment: space-between;
+                        VerticalLayout {
+                            horizontal-stretch: 1;
+                            spacing: 2px;
+                            Text {
+                                text: "单窗口多标签模式";
+                                font-size: 13px;
+                                color: Theme.text-primary;
+                            }
+                            Text {
+                                text: "再次从右键「打开方式」打开文件时，合并为当前窗口的新标签页（重启生效；可传 --new-window 强制新开）";
+                                font-size: 11px;
+                                color: Theme.text-muted;
+                                wrap: word-wrap;
+                            }
+                        }
+                        VerticalLayout {
+                            alignment: center;
+                            AppleSwitch {
+                                checked <=> root.opt-single-instance;
+                                toggled(_) => { root.settings-changed(); }
+                            }
+                        }
+                    }
+                }
+            }
+
+            Rectangle {
+                border-radius: 12px;
+                background: Theme.card-bg;
+                border-width: 1px;
+                border-color: Theme.card-border;
+
+                VerticalLayout {
+                    padding: 18px;
+                    spacing: 8px;
+                    Text {
+                        text: "跨平台与信创运行环境";
+                        font-size: 14px;
+                        font-weight: 600;
+                        color: Theme.text-primary;
+                    }
+                    Text {
+                        text: "运行平台：" + root.platform-info;
+                        font-size: 12px;
+                        color: Theme.text-secondary;
+                    }
+                    Text {
+                        text: "渲染栈：" + root.renderer-info;
+                        font-size: 12px;
+                        color: Theme.text-secondary;
+                    }
+                    if root.config-path-info != "" : Text {
+                        text: "配置文件：" + root.config-path-info;
+                        font-size: 12px;
+                        color: Theme.text-secondary;
+                        wrap: word-wrap;
+                    }
+                    if root.log-path-info != "" : HorizontalLayout {
+                        spacing: 8px;
+                        alignment: space-between;
+                        Text {
+                            text: "诊断日志：" + root.log-path-info;
+                            font-size: 12px;
+                            color: Theme.text-secondary;
+                            wrap: word-wrap;
+                            vertical-alignment: center;
+                            horizontal-stretch: 1;
+                        }
+                        HorizontalLayout {
+                            spacing: 6px;
+                            alignment: end;
+                            VerticalLayout {
+                                alignment: center;
+                                SoftButton {
+                                    label: "打开日志";
+                                    height: 26px;
+                                    min-width: 72px;
+                                    clicked => { root.open-log-file(); }
+                                }
+                            }
+                            VerticalLayout {
+                                alignment: center;
+                                SoftButton {
+                                    label: "所在目录";
+                                    height: 26px;
+                                    min-width: 72px;
+                                    clicked => { root.reveal-log-file(); }
+                                }
+                            }
+                        }
+                    }
+                    Text {
+                        text: "Linux（含 UOS 20 / 银河麒麟 V10 SP1 及各类国产显卡）与 Windows 默认均直接使用纯 CPU 软件渲染（零 OpenGL/GPU 驱动依赖）；如需尝鲜 GPU 渲染可传 --gpu-render，排查问题可传 --debug 或设置环境变量 CEB2PDF_LOG=debug。";
+                        font-size: 11px;
+                        color: Theme.text-muted;
+                        wrap: word-wrap;
+                    }
+                }
+            }
+        }
+    }
+
+    if settings-flick.content-height > settings-flick.height : InteractiveVScrollbar {
+        x: parent.width - self.width;
+        y: 0px;
+        height: parent.height;
+        content-height: settings-flick.content-height;
+        viewport-height: settings-flick.height;
+        content-y <=> settings-flick.content-y;
+    }
+}

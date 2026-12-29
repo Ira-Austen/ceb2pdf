@@ -3,15 +3,16 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 fn main() {
-    let config = slint_build::CompilerConfiguration::new()
-        .with_style("fluent-light".into());
+    let config = slint_build::CompilerConfiguration::new().with_style("fluent-light".into());
     slint_build::compile_with_config("ui/app.slint", config).unwrap();
 
     if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
         if env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
             embed_windows_icon();
         } else {
-            println!("cargo:warning=Skipping Windows icon/version resource embedding for non-MSVC target env");
+            println!(
+                "cargo:warning=Skipping Windows icon/version resource embedding for non-MSVC target env"
+            );
         }
     }
 }
@@ -102,12 +103,17 @@ fn push_utf16_nul(out: &mut Vec<u8>, s: &str) {
 }
 
 fn align4(out: &mut Vec<u8>) {
-    while out.len() % 4 != 0 {
+    while !out.len().is_multiple_of(4) {
         out.push(0);
     }
 }
 
-fn build_version_block(key: &str, value_is_text: bool, value: &[u8], children: &[Vec<u8>]) -> Vec<u8> {
+fn build_version_block(
+    key: &str,
+    value_is_text: bool,
+    value: &[u8],
+    children: &[Vec<u8>],
+) -> Vec<u8> {
     let mut buf = Vec::new();
     buf.extend_from_slice(&0u16.to_le_bytes()); // wLength (patched at end)
     let w_val_len: u16 = if value_is_text {
@@ -199,7 +205,7 @@ fn push_res_entry(
     out.extend_from_slice(&0u32.to_le_bytes()); // Version
     out.extend_from_slice(&0u32.to_le_bytes()); // Characteristics
     out.extend_from_slice(data);
-    while out.len() % 4 != 0 {
+    while !out.len().is_multiple_of(4) {
         out.push(0);
     }
 }

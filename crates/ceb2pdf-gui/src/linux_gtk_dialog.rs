@@ -27,19 +27,12 @@ struct GSList {
 }
 
 type FnGtkInitCheck = unsafe extern "C" fn(*mut c_int, *mut *mut *mut c_char) -> c_int;
-type FnGtkFileChooserDialogNew = unsafe extern "C" fn(
-    *const c_char,
-    *mut c_void,
-    c_int,
-    *const c_char,
-    ...
-) -> *mut c_void;
-type FnGtkDialogAddButton =
-    unsafe extern "C" fn(*mut c_void, *const c_char, c_int) -> *mut c_void;
+type FnGtkFileChooserDialogNew =
+    unsafe extern "C" fn(*const c_char, *mut c_void, c_int, *const c_char, ...) -> *mut c_void;
+type FnGtkDialogAddButton = unsafe extern "C" fn(*mut c_void, *const c_char, c_int) -> *mut c_void;
 type FnGtkDialogSetDefaultResponse = unsafe extern "C" fn(*mut c_void, c_int);
 type FnGtkFileChooserSetSelectMultiple = unsafe extern "C" fn(*mut c_void, c_int);
-type FnGtkFileChooserSetCurrentFolder =
-    unsafe extern "C" fn(*mut c_void, *const c_char) -> c_int;
+type FnGtkFileChooserSetCurrentFolder = unsafe extern "C" fn(*mut c_void, *const c_char) -> c_int;
 type FnGtkFileFilterNew = unsafe extern "C" fn() -> *mut c_void;
 type FnGtkFileFilterSetName = unsafe extern "C" fn(*mut c_void, *const c_char);
 type FnGtkFileFilterAddPattern = unsafe extern "C" fn(*mut c_void, *const c_char);
@@ -127,8 +120,9 @@ pub fn run_helper_from_args(args: &[String]) -> i32 {
         eprintln!("missing symbol gtk_dialog_add_button");
         return 2;
     };
-    let gtk_dialog_set_default_response =
-        unsafe { load_sym::<FnGtkDialogSetDefaultResponse>(gtk, c"gtk_dialog_set_default_response") };
+    let gtk_dialog_set_default_response = unsafe {
+        load_sym::<FnGtkDialogSetDefaultResponse>(gtk, c"gtk_dialog_set_default_response")
+    };
     let gtk_file_chooser_set_select_multiple = unsafe {
         load_sym::<FnGtkFileChooserSetSelectMultiple>(gtk, c"gtk_file_chooser_set_select_multiple")
     };
@@ -148,9 +142,9 @@ pub fn run_helper_from_args(args: &[String]) -> i32 {
         eprintln!("missing symbol gtk_dialog_run");
         return 2;
     };
-    let Some(gtk_file_chooser_get_filenames) =
-        (unsafe { load_sym::<FnGtkFileChooserGetFilenames>(gtk, c"gtk_file_chooser_get_filenames") })
-    else {
+    let Some(gtk_file_chooser_get_filenames) = (unsafe {
+        load_sym::<FnGtkFileChooserGetFilenames>(gtk, c"gtk_file_chooser_get_filenames")
+    }) else {
         eprintln!("missing symbol gtk_file_chooser_get_filenames");
         return 2;
     };
@@ -247,10 +241,7 @@ pub fn run_helper_from_args(args: &[String]) -> i32 {
             unsafe {
                 let ceb_filter = filter_new();
                 if !ceb_filter.is_null() {
-                    set_name(
-                        ceb_filter,
-                        c"方正 CEB / CEBX 文档 (*.ceb, *.cebx)".as_ptr(),
-                    );
+                    set_name(ceb_filter, c"方正 CEB / CEBX 文档 (*.ceb, *.cebx)".as_ptr());
                     for pat in [c"*.ceb", c"*.CEB", c"*.cebx", c"*.CEBX"] {
                         add_pat(ceb_filter, pat.as_ptr());
                     }

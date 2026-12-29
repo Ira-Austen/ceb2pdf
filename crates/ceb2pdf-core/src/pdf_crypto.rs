@@ -4,6 +4,9 @@
 
 use anyhow::{Result, bail};
 use encoding_rs::GBK;
+use std::fmt;
+
+use crate::crypto::zeroize_bytes;
 
 /// Standard 32-byte PDF padding string (ISO 32000-1, Algorithm 2).
 const PDF_PADDING: [u8; 32] = [
@@ -32,57 +35,52 @@ const MD5_K: [u32; 64] = [
     0x6fa87e4f, 0xfe2ce6e0, 0xa3014314, 0x4e0811a1, 0xf7537e82, 0xbd3af235, 0x2ad7d2bb, 0xeb86d391,
 ];
 
+#[inline]
+fn md5_compress(state: &mut [u32; 4], chunk: &[u8]) {
+    let mut m = [0u32; 16];
+    for (dst, src) in m.iter_mut().zip(chunk.as_chunks::<4>().0) {
+        *dst = u32::from_le_bytes(*src);
+    }
+    let [mut a, mut b, mut c, mut d] = *state;
+    for i in 0..64 {
+        let (f, g) = match i {
+            0..=15 => ((b & c) | (!b & d), i),
+            16..=31 => ((d & b) | (!d & c), (5 * i + 1) % 16),
+            32..=47 => (b ^ c ^ d, (3 * i + 5) % 16),
+            _ => (c ^ (b | !d), (7 * i) % 16),
+        };
+        let f = f.wrapping_add(a).wrapping_add(MD5_K[i]).wrapping_add(m[g]);
+        a = d;
+        d = c;
+        c = b;
+        b = b.wrapping_add(f.rotate_left(MD5_S[i]));
+    }
+    state[0] = state[0].wrapping_add(a);
+    state[1] = state[1].wrapping_add(b);
+    state[2] = state[2].wrapping_add(c);
+    state[3] = state[3].wrapping_add(d);
+}
+
 pub fn md5(data: &[u8]) -> [u8; 16] {
-    let mut a0: u32 = 0x6745_2301;
-    let mut b0: u32 = 0xefcd_ab89;
-    let mut c0: u32 = 0x98ba_dcfe;
-    let mut d0: u32 = 0x1032_5476;
-
+    let mut state = [0x6745_2301u32, 0xefcd_ab89, 0x98ba_dcfe, 0x1032_5476];
+    let (chunks, rem) = data.as_chunks::<64>();
+    for chunk in chunks {
+        md5_compress(&mut state, chunk);
+    }
     let bit_len = (data.len() as u64).wrapping_mul(8);
-    let mut msg = Vec::with_capacity(data.len() + 72);
-    msg.extend_from_slice(data);
-    msg.push(0x80);
-    while (msg.len() % 64) != 56 {
-        msg.push(0);
+    let mut tail = [0u8; 128];
+    tail[..rem.len()].copy_from_slice(rem);
+    tail[rem.len()] = 0x80;
+    let total = if rem.len() < 56 { 64 } else { 128 };
+    tail[total - 8..total].copy_from_slice(&bit_len.to_le_bytes());
+    md5_compress(&mut state, &tail[..64]);
+    if total == 128 {
+        md5_compress(&mut state, &tail[64..128]);
     }
-    msg.extend_from_slice(&bit_len.to_le_bytes());
-
-    for chunk in msg.chunks_exact(64) {
-        let mut m = [0u32; 16];
-        for i in 0..16 {
-            m[i] = u32::from_le_bytes(chunk[i * 4..i * 4 + 4].try_into().unwrap());
-        }
-        let mut a = a0;
-        let mut b = b0;
-        let mut c = c0;
-        let mut d = d0;
-        for i in 0..64 {
-            let (f, g) = match i {
-                0..=15 => ((b & c) | (!b & d), i),
-                16..=31 => ((d & b) | (!d & c), (5 * i + 1) % 16),
-                32..=47 => (b ^ c ^ d, (3 * i + 5) % 16),
-                _ => (c ^ (b | !d), (7 * i) % 16),
-            };
-            let f = f
-                .wrapping_add(a)
-                .wrapping_add(MD5_K[i])
-                .wrapping_add(m[g]);
-            a = d;
-            d = c;
-            c = b;
-            b = b.wrapping_add(f.rotate_left(MD5_S[i]));
-        }
-        a0 = a0.wrapping_add(a);
-        b0 = b0.wrapping_add(b);
-        c0 = c0.wrapping_add(c);
-        d0 = d0.wrapping_add(d);
-    }
-
     let mut out = [0u8; 16];
-    out[0..4].copy_from_slice(&a0.to_le_bytes());
-    out[4..8].copy_from_slice(&b0.to_le_bytes());
-    out[8..12].copy_from_slice(&c0.to_le_bytes());
-    out[12..16].copy_from_slice(&d0.to_le_bytes());
+    for (dst, &w) in out.as_chunks_mut::<4>().0.iter_mut().zip(&state) {
+        dst.copy_from_slice(&w.to_le_bytes());
+    }
     out
 }
 
@@ -90,63 +88,68 @@ pub fn md5(data: &[u8]) -> [u8; 16] {
 // SHA-1 (FIPS 180-4)
 // ============================================================================
 
+#[inline]
+fn sha1_compress(state: &mut [u32; 5], chunk: &[u8]) {
+    let mut w = [0u32; 80];
+    for (dst, src) in w[..16].iter_mut().zip(chunk.as_chunks::<4>().0) {
+        *dst = u32::from_be_bytes(*src);
+    }
+    for i in 16..80 {
+        w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+    }
+    let [mut a, mut b, mut c, mut d, mut e] = *state;
+    for (i, &wi) in w.iter().enumerate() {
+        let (f, k) = match i {
+            0..=19 => ((b & c) | (!b & d), 0x5a82_7999u32),
+            20..=39 => (b ^ c ^ d, 0x6ed9_eba1u32),
+            40..=59 => ((b & c) | (b & d) | (c & d), 0x8f1b_bcdcu32),
+            _ => (b ^ c ^ d, 0xca62_c1d6u32),
+        };
+        let temp = a
+            .rotate_left(5)
+            .wrapping_add(f)
+            .wrapping_add(e)
+            .wrapping_add(k)
+            .wrapping_add(wi);
+        e = d;
+        d = c;
+        c = b.rotate_left(30);
+        b = a;
+        a = temp;
+    }
+    state[0] = state[0].wrapping_add(a);
+    state[1] = state[1].wrapping_add(b);
+    state[2] = state[2].wrapping_add(c);
+    state[3] = state[3].wrapping_add(d);
+    state[4] = state[4].wrapping_add(e);
+}
+
 pub fn sha1(data: &[u8]) -> [u8; 20] {
-    let mut h0: u32 = 0x6745_2301;
-    let mut h1: u32 = 0xefcd_ab89;
-    let mut h2: u32 = 0x98ba_dcfe;
-    let mut h3: u32 = 0x1032_5476;
-    let mut h4: u32 = 0xc3d2_e1f0;
-
+    let mut state = [
+        0x6745_2301u32,
+        0xefcd_ab89,
+        0x98ba_dcfe,
+        0x1032_5476,
+        0xc3d2_e1f0,
+    ];
+    let (chunks, rem) = data.as_chunks::<64>();
+    for chunk in chunks {
+        sha1_compress(&mut state, chunk);
+    }
     let bit_len = (data.len() as u64).wrapping_mul(8);
-    let mut msg = Vec::with_capacity(data.len() + 72);
-    msg.extend_from_slice(data);
-    msg.push(0x80);
-    while (msg.len() % 64) != 56 {
-        msg.push(0);
+    let mut tail = [0u8; 128];
+    tail[..rem.len()].copy_from_slice(rem);
+    tail[rem.len()] = 0x80;
+    let total = if rem.len() < 56 { 64 } else { 128 };
+    tail[total - 8..total].copy_from_slice(&bit_len.to_be_bytes());
+    sha1_compress(&mut state, &tail[..64]);
+    if total == 128 {
+        sha1_compress(&mut state, &tail[64..128]);
     }
-    msg.extend_from_slice(&bit_len.to_be_bytes());
-
-    for chunk in msg.chunks_exact(64) {
-        let mut w = [0u32; 80];
-        for i in 0..16 {
-            w[i] = u32::from_be_bytes(chunk[i * 4..i * 4 + 4].try_into().unwrap());
-        }
-        for i in 16..80 {
-            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
-        }
-        let (mut a, mut b, mut c, mut d, mut e) = (h0, h1, h2, h3, h4);
-        for i in 0..80 {
-            let (f, k) = match i {
-                0..=19 => ((b & c) | (!b & d), 0x5a82_7999u32),
-                20..=39 => (b ^ c ^ d, 0x6ed9_eba1u32),
-                40..=59 => ((b & c) | (b & d) | (c & d), 0x8f1b_bcdcu32),
-                _ => (b ^ c ^ d, 0xca62_c1d6u32),
-            };
-            let temp = a
-                .rotate_left(5)
-                .wrapping_add(f)
-                .wrapping_add(e)
-                .wrapping_add(k)
-                .wrapping_add(w[i]);
-            e = d;
-            d = c;
-            c = b.rotate_left(30);
-            b = a;
-            a = temp;
-        }
-        h0 = h0.wrapping_add(a);
-        h1 = h1.wrapping_add(b);
-        h2 = h2.wrapping_add(c);
-        h3 = h3.wrapping_add(d);
-        h4 = h4.wrapping_add(e);
-    }
-
     let mut out = [0u8; 20];
-    out[0..4].copy_from_slice(&h0.to_be_bytes());
-    out[4..8].copy_from_slice(&h1.to_be_bytes());
-    out[8..12].copy_from_slice(&h2.to_be_bytes());
-    out[12..16].copy_from_slice(&h3.to_be_bytes());
-    out[16..20].copy_from_slice(&h4.to_be_bytes());
+    for (dst, &w) in out.as_chunks_mut::<4>().0.iter_mut().zip(&state) {
+        dst.copy_from_slice(&w.to_be_bytes());
+    }
     out
 }
 
@@ -165,153 +168,225 @@ const SHA256_K: [u32; 64] = [
     0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
 ];
 
+#[inline]
+fn sha256_compress(h: &mut [u32; 8], chunk: &[u8]) {
+    let mut w = [0u32; 64];
+    for (dst, src) in w[..16].iter_mut().zip(chunk.as_chunks::<4>().0) {
+        *dst = u32::from_be_bytes(*src);
+    }
+    for i in 16..64 {
+        let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+        let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+        w[i] = w[i - 16]
+            .wrapping_add(s0)
+            .wrapping_add(w[i - 7])
+            .wrapping_add(s1);
+    }
+    let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = *h;
+    for i in 0..64 {
+        let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+        let ch = (e & f) ^ (!e & g);
+        let t1 = hh
+            .wrapping_add(s1)
+            .wrapping_add(ch)
+            .wrapping_add(SHA256_K[i])
+            .wrapping_add(w[i]);
+        let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+        let maj = (a & b) ^ (a & c) ^ (b & c);
+        let t2 = s0.wrapping_add(maj);
+
+        hh = g;
+        g = f;
+        f = e;
+        e = d.wrapping_add(t1);
+        d = c;
+        c = b;
+        b = a;
+        a = t1.wrapping_add(t2);
+    }
+    h[0] = h[0].wrapping_add(a);
+    h[1] = h[1].wrapping_add(b);
+    h[2] = h[2].wrapping_add(c);
+    h[3] = h[3].wrapping_add(d);
+    h[4] = h[4].wrapping_add(e);
+    h[5] = h[5].wrapping_add(f);
+    h[6] = h[6].wrapping_add(g);
+    h[7] = h[7].wrapping_add(hh);
+}
+
 pub fn sha256(data: &[u8]) -> [u8; 32] {
     let mut h: [u32; 8] = [
         0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
         0x5be0cd19,
     ];
+    let (chunks, rem) = data.as_chunks::<64>();
+    for chunk in chunks {
+        sha256_compress(&mut h, chunk);
+    }
     let bit_len = (data.len() as u64).wrapping_mul(8);
-    let mut msg = Vec::with_capacity(data.len() + 72);
-    msg.extend_from_slice(data);
-    msg.push(0x80);
-    while (msg.len() % 64) != 56 {
-        msg.push(0);
+    let mut tail = [0u8; 128];
+    tail[..rem.len()].copy_from_slice(rem);
+    tail[rem.len()] = 0x80;
+    let total = if rem.len() < 56 { 64 } else { 128 };
+    tail[total - 8..total].copy_from_slice(&bit_len.to_be_bytes());
+    sha256_compress(&mut h, &tail[..64]);
+    if total == 128 {
+        sha256_compress(&mut h, &tail[64..128]);
     }
-    msg.extend_from_slice(&bit_len.to_be_bytes());
-
-    for chunk in msg.chunks_exact(64) {
-        let mut w = [0u32; 64];
-        for i in 0..16 {
-            w[i] = u32::from_be_bytes(chunk[i * 4..i * 4 + 4].try_into().unwrap());
-        }
-        for i in 16..64 {
-            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
-            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
-            w[i] = w[i - 16]
-                .wrapping_add(s0)
-                .wrapping_add(w[i - 7])
-                .wrapping_add(s1);
-        }
-        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
-        for i in 0..64 {
-            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
-            let ch = (e & f) ^ (!e & g);
-            let t1 = hh
-                .wrapping_add(s1)
-                .wrapping_add(ch)
-                .wrapping_add(SHA256_K[i])
-                .wrapping_add(w[i]);
-            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
-            let maj = (a & b) ^ (a & c) ^ (b & c);
-            let t2 = s0.wrapping_add(maj);
-
-            hh = g;
-            g = f;
-            f = e;
-            e = d.wrapping_add(t1);
-            d = c;
-            c = b;
-            b = a;
-            a = t1.wrapping_add(t2);
-        }
-        h[0] = h[0].wrapping_add(a);
-        h[1] = h[1].wrapping_add(b);
-        h[2] = h[2].wrapping_add(c);
-        h[3] = h[3].wrapping_add(d);
-        h[4] = h[4].wrapping_add(e);
-        h[5] = h[5].wrapping_add(f);
-        h[6] = h[6].wrapping_add(g);
-        h[7] = h[7].wrapping_add(hh);
-    }
-
     let mut out = [0u8; 32];
-    for i in 0..8 {
-        out[i * 4..i * 4 + 4].copy_from_slice(&h[i].to_be_bytes());
+    for (dst, &w) in out.as_chunks_mut::<4>().0.iter_mut().zip(&h) {
+        dst.copy_from_slice(&w.to_be_bytes());
     }
     out
 }
 
 const SHA512_K: [u64; 80] = [
-    0x428a2f98d728ae22, 0x7137449123ef65cd, 0xb5c0fbcfec4d3b2f, 0xe9b5dba58189dbbc,
-    0x3956c25bf348b538, 0x59f111f1b605d019, 0x923f82a4af194f9b, 0xab1c5ed5da6d8118,
-    0xd807aa98a3030242, 0x12835b0145706fbe, 0x243185be4ee4b28c, 0x550c7dc3d5ffb4e2,
-    0x72be5d74f27b896f, 0x80deb1fe3b1696b1, 0x9bdc06a725c71235, 0xc19bf174cf692694,
-    0xe49b69c19ef14ad2, 0xefbe4786384f25e3, 0x0fc19dc68b8cd5b5, 0x240ca1cc77ac9c65,
-    0x2de92c6f592b0275, 0x4a7484aa6ea6e483, 0x5cb0a9dcbd41fbd4, 0x76f988da831153b5,
-    0x983e5152ee66dfab, 0xa831c66d2db43210, 0xb00327c898fb213f, 0xbf597fc7beef0ee4,
-    0xc6e00bf33da88fc2, 0xd5a79147930aa725, 0x06ca6351e003826f, 0x142929670a0e6e70,
-    0x27b70a8546d22ffc, 0x2e1b21385c26c926, 0x4d2c6dfc5ac42aed, 0x53380d139d95b3df,
-    0x650a73548baf63de, 0x766a0abb3c77b2a8, 0x81c2c92e47edaee6, 0x92722c851482353b,
-    0xa2bfe8a14cf10364, 0xa81a664bbc423001, 0xc24b8b70d0f89791, 0xc76c51a30654be30,
-    0xd192e819d6ef5218, 0xd69906245565a910, 0xf40e35855771202a, 0x106aa07032bbd1b8,
-    0x19a4c116b8d2d0c8, 0x1e376c085141ab53, 0x2748774cdf8eeb99, 0x34b0bcb5e19b48a8,
-    0x391c0cb3c5c95a63, 0x4ed8aa4ae3418acb, 0x5b9cca4f7763e373, 0x682e6ff3d6b2b8a3,
-    0x748f82ee5defb2fc, 0x78a5636f43172f60, 0x84c87814a1f0ab72, 0x8cc702081a6439ec,
-    0x90befffa23631e28, 0xa4506cebde82bde9, 0xbef9a3f7b2c67915, 0xc67178f2e372532b,
-    0xca273eceea26619c, 0xd186b8c721c0c207, 0xeada7dd6cde0eb1e, 0xf57d4f7fee6ed178,
-    0x06f067aa72176fba, 0x0a637dc5a2c898a6, 0x113f9804bef90dae, 0x1b710b35131c471b,
-    0x28db77f523047d84, 0x32caab7b40c72493, 0x3c9ebe0a15c9bebc, 0x431d67c49c100d4c,
-    0x4cc5d4becb3e42b6, 0x597f299cfc657e2a, 0x5fcb6fab3ad6faec, 0x6c44198c4a475817,
+    0x428a2f98d728ae22,
+    0x7137449123ef65cd,
+    0xb5c0fbcfec4d3b2f,
+    0xe9b5dba58189dbbc,
+    0x3956c25bf348b538,
+    0x59f111f1b605d019,
+    0x923f82a4af194f9b,
+    0xab1c5ed5da6d8118,
+    0xd807aa98a3030242,
+    0x12835b0145706fbe,
+    0x243185be4ee4b28c,
+    0x550c7dc3d5ffb4e2,
+    0x72be5d74f27b896f,
+    0x80deb1fe3b1696b1,
+    0x9bdc06a725c71235,
+    0xc19bf174cf692694,
+    0xe49b69c19ef14ad2,
+    0xefbe4786384f25e3,
+    0x0fc19dc68b8cd5b5,
+    0x240ca1cc77ac9c65,
+    0x2de92c6f592b0275,
+    0x4a7484aa6ea6e483,
+    0x5cb0a9dcbd41fbd4,
+    0x76f988da831153b5,
+    0x983e5152ee66dfab,
+    0xa831c66d2db43210,
+    0xb00327c898fb213f,
+    0xbf597fc7beef0ee4,
+    0xc6e00bf33da88fc2,
+    0xd5a79147930aa725,
+    0x06ca6351e003826f,
+    0x142929670a0e6e70,
+    0x27b70a8546d22ffc,
+    0x2e1b21385c26c926,
+    0x4d2c6dfc5ac42aed,
+    0x53380d139d95b3df,
+    0x650a73548baf63de,
+    0x766a0abb3c77b2a8,
+    0x81c2c92e47edaee6,
+    0x92722c851482353b,
+    0xa2bfe8a14cf10364,
+    0xa81a664bbc423001,
+    0xc24b8b70d0f89791,
+    0xc76c51a30654be30,
+    0xd192e819d6ef5218,
+    0xd69906245565a910,
+    0xf40e35855771202a,
+    0x106aa07032bbd1b8,
+    0x19a4c116b8d2d0c8,
+    0x1e376c085141ab53,
+    0x2748774cdf8eeb99,
+    0x34b0bcb5e19b48a8,
+    0x391c0cb3c5c95a63,
+    0x4ed8aa4ae3418acb,
+    0x5b9cca4f7763e373,
+    0x682e6ff3d6b2b8a3,
+    0x748f82ee5defb2fc,
+    0x78a5636f43172f60,
+    0x84c87814a1f0ab72,
+    0x8cc702081a6439ec,
+    0x90befffa23631e28,
+    0xa4506cebde82bde9,
+    0xbef9a3f7b2c67915,
+    0xc67178f2e372532b,
+    0xca273eceea26619c,
+    0xd186b8c721c0c207,
+    0xeada7dd6cde0eb1e,
+    0xf57d4f7fee6ed178,
+    0x06f067aa72176fba,
+    0x0a637dc5a2c898a6,
+    0x113f9804bef90dae,
+    0x1b710b35131c471b,
+    0x28db77f523047d84,
+    0x32caab7b40c72493,
+    0x3c9ebe0a15c9bebc,
+    0x431d67c49c100d4c,
+    0x4cc5d4becb3e42b6,
+    0x597f299cfc657e2a,
+    0x5fcb6fab3ad6faec,
+    0x6c44198c4a475817,
 ];
 
+#[inline]
+fn sha512_compress(h: &mut [u64; 8], chunk: &[u8]) {
+    let mut w = [0u64; 80];
+    for (dst, src) in w[..16].iter_mut().zip(chunk.as_chunks::<8>().0) {
+        *dst = u64::from_be_bytes(*src);
+    }
+    for i in 16..80 {
+        let s0 = w[i - 15].rotate_right(1) ^ w[i - 15].rotate_right(8) ^ (w[i - 15] >> 7);
+        let s1 = w[i - 2].rotate_right(19) ^ w[i - 2].rotate_right(61) ^ (w[i - 2] >> 6);
+        w[i] = w[i - 16]
+            .wrapping_add(s0)
+            .wrapping_add(w[i - 7])
+            .wrapping_add(s1);
+    }
+    let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = *h;
+    for i in 0..80 {
+        let s1 = e.rotate_right(14) ^ e.rotate_right(18) ^ e.rotate_right(41);
+        let ch = (e & f) ^ (!e & g);
+        let t1 = hh
+            .wrapping_add(s1)
+            .wrapping_add(ch)
+            .wrapping_add(SHA512_K[i])
+            .wrapping_add(w[i]);
+        let s0 = a.rotate_right(28) ^ a.rotate_right(34) ^ a.rotate_right(39);
+        let maj = (a & b) ^ (a & c) ^ (b & c);
+        let t2 = s0.wrapping_add(maj);
+
+        hh = g;
+        g = f;
+        f = e;
+        e = d.wrapping_add(t1);
+        d = c;
+        c = b;
+        b = a;
+        a = t1.wrapping_add(t2);
+    }
+    h[0] = h[0].wrapping_add(a);
+    h[1] = h[1].wrapping_add(b);
+    h[2] = h[2].wrapping_add(c);
+    h[3] = h[3].wrapping_add(d);
+    h[4] = h[4].wrapping_add(e);
+    h[5] = h[5].wrapping_add(f);
+    h[6] = h[6].wrapping_add(g);
+    h[7] = h[7].wrapping_add(hh);
+}
+
 fn sha512_core(data: &[u8], mut h: [u64; 8]) -> [u8; 64] {
+    let (chunks, rem) = data.as_chunks::<128>();
+    for chunk in chunks {
+        sha512_compress(&mut h, chunk);
+    }
     let bit_len = (data.len() as u128).wrapping_mul(8);
-    let mut msg = Vec::with_capacity(data.len() + 144);
-    msg.extend_from_slice(data);
-    msg.push(0x80);
-    while (msg.len() % 128) != 112 {
-        msg.push(0);
+    let mut tail = [0u8; 256];
+    tail[..rem.len()].copy_from_slice(rem);
+    tail[rem.len()] = 0x80;
+    let total = if rem.len() < 112 { 128 } else { 256 };
+    tail[total - 16..total].copy_from_slice(&bit_len.to_be_bytes());
+    sha512_compress(&mut h, &tail[..128]);
+    if total == 256 {
+        sha512_compress(&mut h, &tail[128..256]);
     }
-    msg.extend_from_slice(&bit_len.to_be_bytes());
-
-    for chunk in msg.chunks_exact(128) {
-        let mut w = [0u64; 80];
-        for i in 0..16 {
-            w[i] = u64::from_be_bytes(chunk[i * 8..i * 8 + 8].try_into().unwrap());
-        }
-        for i in 16..80 {
-            let s0 = w[i - 15].rotate_right(1) ^ w[i - 15].rotate_right(8) ^ (w[i - 15] >> 7);
-            let s1 = w[i - 2].rotate_right(19) ^ w[i - 2].rotate_right(61) ^ (w[i - 2] >> 6);
-            w[i] = w[i - 16]
-                .wrapping_add(s0)
-                .wrapping_add(w[i - 7])
-                .wrapping_add(s1);
-        }
-        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
-        for i in 0..80 {
-            let s1 = e.rotate_right(14) ^ e.rotate_right(18) ^ e.rotate_right(41);
-            let ch = (e & f) ^ (!e & g);
-            let t1 = hh
-                .wrapping_add(s1)
-                .wrapping_add(ch)
-                .wrapping_add(SHA512_K[i])
-                .wrapping_add(w[i]);
-            let s0 = a.rotate_right(28) ^ a.rotate_right(34) ^ a.rotate_right(39);
-            let maj = (a & b) ^ (a & c) ^ (b & c);
-            let t2 = s0.wrapping_add(maj);
-
-            hh = g;
-            g = f;
-            f = e;
-            e = d.wrapping_add(t1);
-            d = c;
-            c = b;
-            b = a;
-            a = t1.wrapping_add(t2);
-        }
-        h[0] = h[0].wrapping_add(a);
-        h[1] = h[1].wrapping_add(b);
-        h[2] = h[2].wrapping_add(c);
-        h[3] = h[3].wrapping_add(d);
-        h[4] = h[4].wrapping_add(e);
-        h[5] = h[5].wrapping_add(f);
-        h[6] = h[6].wrapping_add(g);
-        h[7] = h[7].wrapping_add(hh);
-    }
-
     let mut out = [0u8; 64];
-    for i in 0..8 {
-        out[i * 8..i * 8 + 8].copy_from_slice(&h[i].to_be_bytes());
+    for (dst, &w) in out.as_chunks_mut::<8>().0.iter_mut().zip(&h) {
+        dst.copy_from_slice(&w.to_be_bytes());
     }
     out
 }
@@ -357,7 +432,7 @@ pub fn sha384(data: &[u8]) -> [u8; 48] {
 
 pub fn base64_encode(data: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(((data.len() + 2) / 3) * 4);
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
     for chunk in data.chunks(3) {
         let b0 = chunk[0] as u32;
         let b1 = chunk.get(1).copied().unwrap_or(0) as u32;
@@ -398,13 +473,13 @@ pub fn base64_decode(s: &str) -> Result<Vec<u8>> {
     if clean.is_empty() {
         return Ok(Vec::new());
     }
-    if clean.len() % 4 != 0 {
+    if !clean.len().is_multiple_of(4) {
         bail!("Invalid Base64 length: {}", clean.len());
     }
 
     let mut out = Vec::with_capacity((clean.len() / 4) * 3);
     let num_chunks = clean.len() / 4;
-    for (ci, chunk) in clean.chunks_exact(4).enumerate() {
+    for (ci, chunk) in clean.as_chunks::<4>().0.iter().enumerate() {
         let p2 = chunk[2] == b'=';
         let p3 = chunk[3] == b'=';
         if (p2 || p3) && ci + 1 != num_chunks {
@@ -456,8 +531,8 @@ pub fn rc4(key: &[u8], data: &[u8]) -> Vec<u8> {
         return data.to_vec();
     }
     let mut s = [0u8; 256];
-    for i in 0..256 {
-        s[i] = i as u8;
+    for (i, slot) in s.iter_mut().enumerate() {
+        *slot = i as u8;
     }
     let mut j: u8 = 0;
     for i in 0..256 {
@@ -482,95 +557,142 @@ pub fn rc4(key: &[u8], data: &[u8]) -> Vec<u8> {
 // ============================================================================
 
 #[inline]
-fn xtime(x: u8) -> u8 {
+const fn xtime(x: u8) -> u8 {
     (x << 1) ^ (if (x & 0x80) != 0 { 0x1b } else { 0 })
 }
 
 #[inline]
-fn gf_mul(mut a: u8, mut b: u8) -> u8 {
+const fn gf_mul_const(mut a: u8, mut b: u8) -> u8 {
     let mut p = 0u8;
-    for _ in 0..8 {
+    let mut i = 0;
+    while i < 8 {
         if (b & 1) != 0 {
             p ^= a;
         }
         a = xtime(a);
         b >>= 1;
+        i += 1;
     }
     p
 }
 
-fn gf_inv(a: u8) -> u8 {
+const fn gf_inv_const(a: u8) -> u8 {
     if a == 0 {
         return 0;
     }
-    // a^254 in GF(2^8)
     let mut r = 1u8;
     let mut base = a;
     let mut exp = 254u8;
     while exp > 0 {
         if (exp & 1) != 0 {
-            r = gf_mul(r, base);
+            r = gf_mul_const(r, base);
         }
-        base = gf_mul(base, base);
+        base = gf_mul_const(base, base);
         exp >>= 1;
     }
     r
 }
 
-fn build_aes_sboxes() -> ([u8; 256], [u8; 256]) {
+const fn build_sbox() -> [u8; 256] {
     let mut sbox = [0u8; 256];
-    let mut inv = [0u8; 256];
-    for x in 0..256usize {
-        let q = gf_inv(x as u8);
-        let s = q
-            ^ q.rotate_left(1)
-            ^ q.rotate_left(2)
-            ^ q.rotate_left(3)
-            ^ q.rotate_left(4)
-            ^ 0x63;
-        sbox[x] = s;
-        inv[s as usize] = x as u8;
+    let mut x = 0usize;
+    while x < 256 {
+        let q = gf_inv_const(x as u8);
+        sbox[x] =
+            q ^ q.rotate_left(1) ^ q.rotate_left(2) ^ q.rotate_left(3) ^ q.rotate_left(4) ^ 0x63;
+        x += 1;
     }
-    (sbox, inv)
+    sbox
 }
 
-struct Aes {
+const fn build_inv_sbox(sbox: [u8; 256]) -> [u8; 256] {
+    let mut inv = [0u8; 256];
+    let mut x = 0usize;
+    while x < 256 {
+        inv[sbox[x] as usize] = x as u8;
+        x += 1;
+    }
+    inv
+}
+
+const AES_SBOX: [u8; 256] = build_sbox();
+const AES_INV_SBOX: [u8; 256] = build_inv_sbox(AES_SBOX);
+
+#[inline]
+fn gf_mul_9(x: u8) -> u8 {
+    let x2 = xtime(x);
+    let x4 = xtime(x2);
+    let x8 = xtime(x4);
+    x8 ^ x
+}
+
+#[inline]
+fn gf_mul_11(x: u8) -> u8 {
+    let x2 = xtime(x);
+    let x4 = xtime(x2);
+    let x8 = xtime(x4);
+    x8 ^ x2 ^ x
+}
+
+#[inline]
+fn gf_mul_13(x: u8) -> u8 {
+    let x2 = xtime(x);
+    let x4 = xtime(x2);
+    let x8 = xtime(x4);
+    x8 ^ x4 ^ x
+}
+
+#[inline]
+fn gf_mul_14(x: u8) -> u8 {
+    let x2 = xtime(x);
+    let x4 = xtime(x2);
+    let x8 = xtime(x4);
+    x8 ^ x4 ^ x2
+}
+
+#[derive(Clone)]
+pub(crate) struct Aes {
     nr: usize,
     round_keys: [[u8; 16]; 15],
-    sbox: [u8; 256],
-    inv_sbox: [u8; 256],
+}
+
+impl Drop for Aes {
+    fn drop(&mut self) {
+        for rk in &mut self.round_keys {
+            zeroize_bytes(rk);
+        }
+    }
 }
 
 impl Aes {
-    fn new(key: &[u8]) -> Result<Self> {
+    pub(crate) fn new(key: &[u8]) -> Result<Self> {
         let (nk, nr) = match key.len() {
             16 => (4usize, 10usize),
             32 => (8usize, 14usize),
             other => bail!("Unsupported AES key length {} bytes", other),
         };
-        let (sbox, inv_sbox) = build_aes_sboxes();
         let total_words = 4 * (nr + 1);
-        let mut w = vec![[0u8; 4]; total_words];
-        for i in 0..nk {
-            w[i].copy_from_slice(&key[i * 4..i * 4 + 4]);
+        let mut w = [[0u8; 4]; 60];
+        for (dst, src) in w[..nk].iter_mut().zip(key.as_chunks::<4>().0) {
+            *dst = *src;
         }
         let mut rcon = 1u8;
         for i in nk..total_words {
             let mut temp = w[i - 1];
             if i % nk == 0 {
                 temp = [
-                    sbox[temp[1] as usize] ^ rcon,
-                    sbox[temp[2] as usize],
-                    sbox[temp[3] as usize],
-                    sbox[temp[0] as usize],
+                    AES_SBOX[temp[1] as usize] ^ rcon,
+                    AES_SBOX[temp[2] as usize],
+                    AES_SBOX[temp[3] as usize],
+                    AES_SBOX[temp[0] as usize],
                 ];
                 rcon = xtime(rcon);
             } else if nk == 8 && i % nk == 4 {
                 temp = [
-                    sbox[temp[0] as usize],
-                    sbox[temp[1] as usize],
-                    sbox[temp[2] as usize],
-                    sbox[temp[3] as usize],
+                    AES_SBOX[temp[0] as usize],
+                    AES_SBOX[temp[1] as usize],
+                    AES_SBOX[temp[2] as usize],
+                    AES_SBOX[temp[3] as usize],
                 ];
             }
             for j in 0..4 {
@@ -578,55 +700,97 @@ impl Aes {
             }
         }
         let mut round_keys = [[0u8; 16]; 15];
-        for r in 0..=nr {
+        for (r, rk) in round_keys[..=nr].iter_mut().enumerate() {
             for c in 0..4 {
-                round_keys[r][c * 4..c * 4 + 4].copy_from_slice(&w[r * 4 + c]);
+                rk[c * 4..c * 4 + 4].copy_from_slice(&w[r * 4 + c]);
             }
         }
-        Ok(Self {
-            nr,
-            round_keys,
-            sbox,
-            inv_sbox,
-        })
+        for word in &mut w {
+            zeroize_bytes(word);
+        }
+        Ok(Self { nr, round_keys })
     }
 
-    fn encrypt_block(&self, block: [u8; 16]) -> [u8; 16] {
+    pub(crate) fn encrypt_block(&self, block: [u8; 16]) -> [u8; 16] {
         let mut s = block;
         Self::add_round_key(&mut s, &self.round_keys[0]);
-        for r in 1..self.nr {
+        for rk in &self.round_keys[1..self.nr] {
             for b in &mut s {
-                *b = self.sbox[*b as usize];
+                *b = AES_SBOX[*b as usize];
             }
             Self::shift_rows(&mut s);
             Self::mix_columns(&mut s);
-            Self::add_round_key(&mut s, &self.round_keys[r]);
+            Self::add_round_key(&mut s, rk);
         }
         for b in &mut s {
-            *b = self.sbox[*b as usize];
+            *b = AES_SBOX[*b as usize];
         }
         Self::shift_rows(&mut s);
         Self::add_round_key(&mut s, &self.round_keys[self.nr]);
         s
     }
 
-    fn decrypt_block(&self, block: [u8; 16]) -> [u8; 16] {
+    pub(crate) fn decrypt_block(&self, block: [u8; 16]) -> [u8; 16] {
         let mut s = block;
         Self::add_round_key(&mut s, &self.round_keys[self.nr]);
         for r in (1..self.nr).rev() {
             Self::inv_shift_rows(&mut s);
             for b in &mut s {
-                *b = self.inv_sbox[*b as usize];
+                *b = AES_INV_SBOX[*b as usize];
             }
             Self::add_round_key(&mut s, &self.round_keys[r]);
             Self::inv_mix_columns(&mut s);
         }
         Self::inv_shift_rows(&mut s);
         for b in &mut s {
-            *b = self.inv_sbox[*b as usize];
+            *b = AES_INV_SBOX[*b as usize];
         }
         Self::add_round_key(&mut s, &self.round_keys[0]);
         s
+    }
+
+    pub(crate) fn cbc_decrypt_pkcs7(&self, iv: [u8; 16], data: &[u8]) -> Result<Vec<u8>> {
+        if data.is_empty() {
+            return Ok(Vec::new());
+        }
+        if !data.len().is_multiple_of(16) {
+            bail!(
+                "AES-CBC ciphertext length {} is not a multiple of 16",
+                data.len()
+            );
+        }
+        let mut plain = Vec::with_capacity(data.len());
+        let mut prev = iv;
+        for chunk in data.as_chunks::<16>().0 {
+            let dec = self.decrypt_block(*chunk);
+            for i in 0..16 {
+                plain.push(dec[i] ^ prev[i]);
+            }
+            prev = *chunk;
+        }
+        if let Some(&pad) = plain.last() {
+            let p = pad as usize;
+            if (1..=16).contains(&p)
+                && p <= plain.len()
+                && plain[plain.len() - p..].iter().all(|&b| b == pad)
+            {
+                plain.truncate(plain.len() - p);
+            }
+        }
+        Ok(plain)
+    }
+
+    pub(crate) fn ctr_crypt(&self, iv: [u8; 16], data: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(data.len());
+        let mut ctr = u128::from_be_bytes(iv);
+        for chunk in data.chunks(16) {
+            let keystream = self.encrypt_block(ctr.to_be_bytes());
+            for (i, &b) in chunk.iter().enumerate() {
+                out.push(b ^ keystream[i]);
+            }
+            ctr = ctr.wrapping_add(1);
+        }
+        out
     }
 
     #[inline]
@@ -676,10 +840,11 @@ impl Aes {
         for c in 0..4 {
             let i = c * 4;
             let [a0, a1, a2, a3] = [s[i], s[i + 1], s[i + 2], s[i + 3]];
-            s[i] = gf_mul(a0, 2) ^ gf_mul(a1, 3) ^ a2 ^ a3;
-            s[i + 1] = a0 ^ gf_mul(a1, 2) ^ gf_mul(a2, 3) ^ a3;
-            s[i + 2] = a0 ^ a1 ^ gf_mul(a2, 2) ^ gf_mul(a3, 3);
-            s[i + 3] = gf_mul(a0, 3) ^ a1 ^ a2 ^ gf_mul(a3, 2);
+            let t = a0 ^ a1 ^ a2 ^ a3;
+            s[i] = a0 ^ t ^ xtime(a0 ^ a1);
+            s[i + 1] = a1 ^ t ^ xtime(a1 ^ a2);
+            s[i + 2] = a2 ^ t ^ xtime(a2 ^ a3);
+            s[i + 3] = a3 ^ t ^ xtime(a3 ^ a0);
         }
     }
 
@@ -687,22 +852,25 @@ impl Aes {
         for c in 0..4 {
             let i = c * 4;
             let [a0, a1, a2, a3] = [s[i], s[i + 1], s[i + 2], s[i + 3]];
-            s[i] = gf_mul(a0, 14) ^ gf_mul(a1, 11) ^ gf_mul(a2, 13) ^ gf_mul(a3, 9);
-            s[i + 1] = gf_mul(a0, 9) ^ gf_mul(a1, 14) ^ gf_mul(a2, 11) ^ gf_mul(a3, 13);
-            s[i + 2] = gf_mul(a0, 13) ^ gf_mul(a1, 9) ^ gf_mul(a2, 14) ^ gf_mul(a3, 11);
-            s[i + 3] = gf_mul(a0, 11) ^ gf_mul(a1, 13) ^ gf_mul(a2, 9) ^ gf_mul(a3, 14);
+            s[i] = gf_mul_14(a0) ^ gf_mul_11(a1) ^ gf_mul_13(a2) ^ gf_mul_9(a3);
+            s[i + 1] = gf_mul_9(a0) ^ gf_mul_14(a1) ^ gf_mul_11(a2) ^ gf_mul_13(a3);
+            s[i + 2] = gf_mul_13(a0) ^ gf_mul_9(a1) ^ gf_mul_14(a2) ^ gf_mul_11(a3);
+            s[i + 3] = gf_mul_11(a0) ^ gf_mul_13(a1) ^ gf_mul_9(a2) ^ gf_mul_14(a3);
         }
     }
 }
 
 pub fn aes_cbc_encrypt_nopad(key: &[u8], iv: [u8; 16], data: &[u8]) -> Result<Vec<u8>> {
-    if data.len() % 16 != 0 {
-        bail!("AES-CBC input length {} is not a multiple of 16", data.len());
+    if !data.len().is_multiple_of(16) {
+        bail!(
+            "AES-CBC input length {} is not a multiple of 16",
+            data.len()
+        );
     }
     let aes = Aes::new(key)?;
     let mut out = Vec::with_capacity(data.len());
     let mut prev = iv;
-    for chunk in data.chunks_exact(16) {
+    for chunk in data.as_chunks::<16>().0 {
         let mut blk = [0u8; 16];
         for i in 0..16 {
             blk[i] = chunk[i] ^ prev[i];
@@ -715,19 +883,21 @@ pub fn aes_cbc_encrypt_nopad(key: &[u8], iv: [u8; 16], data: &[u8]) -> Result<Ve
 }
 
 pub fn aes_cbc_decrypt_nopad(key: &[u8], iv: [u8; 16], data: &[u8]) -> Result<Vec<u8>> {
-    if data.len() % 16 != 0 {
-        bail!("AES-CBC ciphertext length {} is not a multiple of 16", data.len());
+    if !data.len().is_multiple_of(16) {
+        bail!(
+            "AES-CBC ciphertext length {} is not a multiple of 16",
+            data.len()
+        );
     }
     let aes = Aes::new(key)?;
     let mut out = Vec::with_capacity(data.len());
     let mut prev = iv;
-    for chunk in data.chunks_exact(16) {
-        let ct: [u8; 16] = chunk.try_into().unwrap();
-        let dec = aes.decrypt_block(ct);
+    for chunk in data.as_chunks::<16>().0 {
+        let dec = aes.decrypt_block(*chunk);
         for i in 0..16 {
             out.push(dec[i] ^ prev[i]);
         }
-        prev = ct;
+        prev = *chunk;
     }
     Ok(out)
 }
@@ -736,29 +906,11 @@ pub fn aes_cbc_decrypt_pkcs7(key: &[u8], iv: [u8; 16], data: &[u8]) -> Result<Ve
     if data.is_empty() {
         return Ok(Vec::new());
     }
-    let mut plain = aes_cbc_decrypt_nopad(key, iv, data)?;
-    if let Some(&pad) = plain.last() {
-        let p = pad as usize;
-        if p >= 1 && p <= 16 && p <= plain.len() && plain[plain.len() - p..].iter().all(|&b| b == pad)
-        {
-            plain.truncate(plain.len() - p);
-        }
-    }
-    Ok(plain)
+    Aes::new(key)?.cbc_decrypt_pkcs7(iv, data)
 }
 
 pub fn aes_128_ctr_crypt(key: &[u8], iv: [u8; 16], data: &[u8]) -> Result<Vec<u8>> {
-    let aes = Aes::new(key)?;
-    let mut out = Vec::with_capacity(data.len());
-    let mut ctr = u128::from_be_bytes(iv);
-    for chunk in data.chunks(16) {
-        let keystream = aes.encrypt_block(ctr.to_be_bytes());
-        for (i, &b) in chunk.iter().enumerate() {
-            out.push(b ^ keystream[i]);
-        }
-        ctr = ctr.wrapping_add(1);
-    }
-    Ok(out)
+    Ok(Aes::new(key)?.ctr_crypt(iv, data))
 }
 
 #[cfg(test)]
@@ -798,13 +950,31 @@ pub struct StandardEncryptDict {
     pub encrypt_metadata: bool,
 }
 
-#[derive(Debug, Clone)]
 pub struct StandardSecurityHandler {
     v: u32,
     file_key: Vec<u8>,
+    aes256_cache: Option<Box<Aes>>,
     stm_cipher: PdfCipherKind,
     str_cipher: PdfCipherKind,
     encrypt_metadata: bool,
+}
+
+impl fmt::Debug for StandardSecurityHandler {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StandardSecurityHandler")
+            .field("v", &self.v)
+            .field("file_key", &"<redacted>")
+            .field("stm_cipher", &self.stm_cipher)
+            .field("str_cipher", &self.str_cipher)
+            .field("encrypt_metadata", &self.encrypt_metadata)
+            .finish()
+    }
+}
+
+impl Drop for StandardSecurityHandler {
+    fn drop(&mut self) {
+        zeroize_bytes(&mut self.file_key);
+    }
 }
 
 fn pad_password_32(pwd: &[u8]) -> [u8; 32] {
@@ -941,16 +1111,34 @@ fn pdf_v5_hash(r: u32, pwd: &[u8], salt: &[u8], udata: &[u8]) -> Result<[u8; 32]
 }
 
 impl StandardSecurityHandler {
+    fn build_v5(dict: &StandardEncryptDict, file_key: Vec<u8>) -> Result<Self> {
+        let aes256_cache = if dict.stm_cipher == PdfCipherKind::Aes256
+            || dict.str_cipher == PdfCipherKind::Aes256
+        {
+            Some(Box::new(Aes::new(&file_key)?))
+        } else {
+            None
+        };
+        Ok(Self {
+            v: dict.v,
+            file_key,
+            aes256_cache,
+            stm_cipher: dict.stm_cipher,
+            str_cipher: dict.str_cipher,
+            encrypt_metadata: dict.encrypt_metadata,
+        })
+    }
+
     pub fn authenticate(dict: &StandardEncryptDict, password: Option<&str>) -> Result<Self> {
         let mut candidates: Vec<Vec<u8>> = vec![Vec::new()];
-        if let Some(pwd) = password {
-            if !pwd.is_empty() {
-                candidates.push(pwd.as_bytes().to_vec());
-                if dict.r <= 4 && !pwd.is_ascii() {
-                    let gbk_bytes = GBK.encode(pwd).0.into_owned();
-                    if gbk_bytes != pwd.as_bytes() {
-                        candidates.push(gbk_bytes);
-                    }
+        if let Some(pwd) = password
+            && !pwd.is_empty()
+        {
+            candidates.push(pwd.as_bytes().to_vec());
+            if dict.r <= 4 && !pwd.is_ascii() {
+                let gbk_bytes = GBK.encode(pwd).0.into_owned();
+                if gbk_bytes != pwd.as_bytes() {
+                    candidates.push(gbk_bytes);
                 }
             }
         }
@@ -965,36 +1153,30 @@ impl StandardSecurityHandler {
                 // Try user password
                 let u_val = pdf_v5_hash(dict.r, cand, &dict.u[32..40], &[])?;
                 if u_val == dict.u[..32] {
-                    if let Some(ref ue) = dict.ue {
-                        if ue.len() >= 32 {
-                            let kek = pdf_v5_hash(dict.r, cand, &dict.u[40..48], &[])?;
-                            let fk = aes_cbc_decrypt_nopad(&kek, [0u8; 16], &ue[..32])?;
-                            return Ok(Self {
-                                v: dict.v,
-                                file_key: fk,
-                                stm_cipher: dict.stm_cipher,
-                                str_cipher: dict.str_cipher,
-                                encrypt_metadata: dict.encrypt_metadata,
-                            });
-                        }
-                    }
+                    let ue = dict
+                        .ue
+                        .as_deref()
+                        .filter(|b| b.len() >= 32)
+                        .ok_or_else(|| {
+                            anyhow::anyhow!("PDF V=5 /UE entry is missing or truncated")
+                        })?;
+                    let kek = pdf_v5_hash(dict.r, cand, &dict.u[40..48], &[])?;
+                    let fk = aes_cbc_decrypt_nopad(&kek, [0u8; 16], &ue[..32])?;
+                    return Self::build_v5(dict, fk);
                 }
                 // Try owner password
                 let o_val = pdf_v5_hash(dict.r, cand, &dict.o[32..40], &dict.u[..48])?;
                 if o_val == dict.o[..32] {
-                    if let Some(ref oe) = dict.oe {
-                        if oe.len() >= 32 {
-                            let kek = pdf_v5_hash(dict.r, cand, &dict.o[40..48], &dict.u[..48])?;
-                            let fk = aes_cbc_decrypt_nopad(&kek, [0u8; 16], &oe[..32])?;
-                            return Ok(Self {
-                                v: dict.v,
-                                file_key: fk,
-                                stm_cipher: dict.stm_cipher,
-                                str_cipher: dict.str_cipher,
-                                encrypt_metadata: dict.encrypt_metadata,
-                            });
-                        }
-                    }
+                    let oe = dict
+                        .oe
+                        .as_deref()
+                        .filter(|b| b.len() >= 32)
+                        .ok_or_else(|| {
+                            anyhow::anyhow!("PDF V=5 /OE entry is missing or truncated")
+                        })?;
+                    let kek = pdf_v5_hash(dict.r, cand, &dict.o[40..48], &dict.u[..48])?;
+                    let fk = aes_cbc_decrypt_nopad(&kek, [0u8; 16], &oe[..32])?;
+                    return Self::build_v5(dict, fk);
                 }
             }
         } else if matches!(dict.r, 2..=4) {
@@ -1014,6 +1196,7 @@ impl StandardSecurityHandler {
                     return Ok(Self {
                         v: dict.v,
                         file_key: fk,
+                        aes256_cache: None,
                         stm_cipher: dict.stm_cipher,
                         str_cipher: dict.str_cipher,
                         encrypt_metadata: dict.encrypt_metadata,
@@ -1034,6 +1217,7 @@ impl StandardSecurityHandler {
                     return Ok(Self {
                         v: dict.v,
                         file_key: fk_o,
+                        aes256_cache: None,
                         stm_cipher: dict.stm_cipher,
                         str_cipher: dict.str_cipher,
                         encrypt_metadata: dict.encrypt_metadata,
@@ -1048,17 +1232,17 @@ impl StandardSecurityHandler {
             );
         }
 
-        if password.map_or(true, str::is_empty) {
+        if password.is_none_or(str::is_empty) {
             return Err(crate::PasswordError::Required(
                 "该文档受 PDF 标准口令保护（Standard），请通过 -p/--password 或界面口令框提供打开口令"
                     .to_string(),
             )
             .into());
         }
-        Err(crate::PasswordError::Incorrect(
-            "口令错误：无法解锁该 PDF 标准加密文档".to_string(),
+        Err(
+            crate::PasswordError::Incorrect("口令错误：无法解锁该 PDF 标准加密文档".to_string())
+                .into(),
         )
-        .into())
     }
 
     fn object_key(&self, obj_num: u32, gen_num: u16, is_aes: bool) -> Vec<u8> {
@@ -1077,7 +1261,13 @@ impl StandardSecurityHandler {
         digest[..klen].to_vec()
     }
 
-    fn decrypt_payload(&self, cipher: PdfCipherKind, obj_num: u32, gen_num: u16, data: &[u8]) -> Result<Vec<u8>> {
+    fn decrypt_payload(
+        &self,
+        cipher: PdfCipherKind,
+        obj_num: u32,
+        gen_num: u16,
+        data: &[u8],
+    ) -> Result<Vec<u8>> {
         if data.is_empty() || cipher == PdfCipherKind::Identity {
             return Ok(data.to_vec());
         }
@@ -1100,12 +1290,22 @@ impl StandardSecurityHandler {
                     return Ok(data.to_vec());
                 }
                 let iv: [u8; 16] = data[..16].try_into().unwrap();
-                aes_cbc_decrypt_pkcs7(&self.file_key, iv, &data[16..])
+                if let Some(ref aes) = self.aes256_cache {
+                    aes.cbc_decrypt_pkcs7(iv, &data[16..])
+                } else {
+                    aes_cbc_decrypt_pkcs7(&self.file_key, iv, &data[16..])
+                }
             }
         }
     }
 
-    pub fn decrypt_stream(&self, obj_num: u32, gen_num: u16, data: &[u8], is_metadata: bool) -> Result<Vec<u8>> {
+    pub fn decrypt_stream(
+        &self,
+        obj_num: u32,
+        gen_num: u16,
+        data: &[u8],
+        is_metadata: bool,
+    ) -> Result<Vec<u8>> {
         if is_metadata && !self.encrypt_metadata {
             return Ok(data.to_vec());
         }
@@ -1136,7 +1336,9 @@ mod tests {
             "a9993e364706816aba3e25717850c26c9cd0d89d"
         );
         assert_eq!(
-            to_hex(&sha1(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq")),
+            to_hex(&sha1(
+                b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"
+            )),
             "84983e441c3bd26ebaae4aa1f95129e5e54670f1"
         );
     }
@@ -1264,7 +1466,13 @@ mod tests {
         assert_eq!(aes256.decrypt_block(ct256), pt);
     }
 
-    fn make_r3_dict(user_pwd: &[u8], owner_pwd: &[u8], id0: &[u8], cipher: PdfCipherKind, r: u32) -> (StandardEncryptDict, Vec<u8>) {
+    fn make_r3_dict(
+        user_pwd: &[u8],
+        owner_pwd: &[u8],
+        id0: &[u8],
+        cipher: PdfCipherKind,
+        r: u32,
+    ) -> (StandardEncryptDict, Vec<u8>) {
         let p: i32 = -3904;
         // Algorithm 3 forward (owner -> O)
         let mut od = md5(&pad_password_32(owner_pwd));

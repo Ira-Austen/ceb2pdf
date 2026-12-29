@@ -68,7 +68,7 @@ impl Level {
 }
 
 struct LoggerState {
-    file: Mutex<Option<File>>,
+    file: Mutex<Option<(File, u64)>>,
     log_path: Option<PathBuf>,
     crash_log_path: Option<PathBuf>,
     verbose: bool,
@@ -111,7 +111,12 @@ fn candidate_log_dirs() -> Vec<PathBuf> {
         dirs.push(PathBuf::from(xdg).join("ceb2pdf"));
     }
     if let Some(home) = std::env::var_os("HOME").filter(|s| !s.is_empty()) {
-        dirs.push(PathBuf::from(home).join(".local").join("state").join("ceb2pdf"));
+        dirs.push(
+            PathBuf::from(home)
+                .join(".local")
+                .join("state")
+                .join("ceb2pdf"),
+        );
     }
     dirs.push(std::env::temp_dir().join("ceb2pdf"));
     dirs
@@ -171,7 +176,10 @@ pub fn init(cli_verbose: bool, configured_level: Option<Level>) -> Option<PathBu
             }
         }
         let (file, log_path, crash_log_path) = match opened {
-            Some((f, lp, cp)) => (Some(f), Some(lp), Some(cp)),
+            Some((f, lp, cp)) => {
+                let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+                (Some((f, len)), Some(lp), Some(cp))
+            }
             None => (None, None, None),
         };
         LoggerState {
@@ -212,7 +220,10 @@ pub fn log_file_path() -> Option<PathBuf> {
 }
 
 pub fn is_verbose() -> bool {
-    STATE.get().map(|s| s.verbose).unwrap_or(cfg!(debug_assertions))
+    STATE
+        .get()
+        .map(|s| s.verbose)
+        .unwrap_or(cfg!(debug_assertions))
 }
 
 /// Install a panic hook that writes the panic payload, location, thread name, and backtrace
@@ -247,8 +258,14 @@ pub fn install_panic_hook() {
             std::env::consts::ARCH,
         );
 
-        log_msg(Level::Error, "panic", &format!("thread={thread_name} at {location}: {payload}"));
+        // Write the standalone crash report BEFORE locking the shared log file so a panic
+        // raised while holding `state.file` can never deadlock before recording the backtrace.
         write_crash_report(&report);
+        log_msg_panic_safe(
+            Level::Error,
+            "panic",
+            &format!("thread={thread_name} at {location}: {payload}"),
+        );
         let _ = writeln!(std::io::stderr(), "{report}");
         prev(info);
     }));
@@ -271,10 +288,53 @@ pub fn record_fatal_error(context: &str, err: &anyhow::Error) {
 }
 
 fn write_crash_report(report: &str) {
-    if let Some(state) = STATE.get() {
-        if let Some(ref path) = state.crash_log_path {
-            let _ = fs::write(path, report);
-        }
+    if let Some(state) = STATE.get()
+        && let Some(ref path) = state.crash_log_path
+    {
+        let _ = fs::write(path, report);
+    }
+}
+
+fn log_msg_panic_safe(level: Level, module: &str, message: &str) {
+    let ts = format_utc_timestamp(SystemTime::now());
+    let elapsed_secs = STATE
+        .get()
+        .map(|s| s.start.elapsed().as_secs_f64())
+        .unwrap_or(0.0);
+    let line = format!(
+        "[{ts}] [+{elapsed_secs:.3}s] [{}] [{module}] {message}\n",
+        level.tag()
+    );
+    if let Some(state) = STATE.get()
+        && let Ok(mut guard) = state.file.try_lock()
+        && let Some((ref mut f, ref mut bytes_written)) = *guard
+    {
+        let _ = f.write_all(line.as_bytes());
+        let _ = f.flush();
+        *bytes_written = bytes_written.saturating_add(line.len() as u64);
+    }
+}
+
+fn rotate_open_log(guard: &mut Option<(File, u64)>, lp: &Path) {
+    let Some((f, bytes_written)) = guard.take() else {
+        return;
+    };
+    let mut f = f;
+    let _ = f.flush();
+    // Drop the open handle before renaming so Windows does not fail with a sharing violation.
+    drop(f);
+
+    let rotated = lp.parent().map(|dir| dir.join(ROTATED_FILE_NAME));
+    if let Some(ref rot) = rotated {
+        let _ = fs::remove_file(rot);
+        let _ = fs::rename(lp, rot);
+    }
+
+    if let Ok(new_f) = OpenOptions::new().create(true).append(true).open(lp) {
+        let size = new_f.metadata().map(|m| m.len()).unwrap_or(0);
+        *guard = Some((new_f, size));
+    } else {
+        let _ = bytes_written;
     }
 }
 
@@ -287,14 +347,25 @@ pub fn log_msg(level: Level, module: &str, message: &str) {
         Some(s) => (s.start.elapsed().as_secs_f64(), s.verbose),
         None => (0.0, cfg!(debug_assertions)),
     };
-    let line = format!("[{ts}] [+{elapsed_secs:.3}s] [{}] [{module}] {message}\n", level.tag());
+    let line = format!(
+        "[{ts}] [+{elapsed_secs:.3}s] [{}] [{module}] {message}\n",
+        level.tag()
+    );
 
     if let Some(state) = STATE.get() {
-        if let Ok(mut guard) = state.file.lock() {
-            if let Some(ref mut f) = *guard {
-                let _ = f.write_all(line.as_bytes());
-                let _ = f.flush();
+        let mut guard = state.file.lock().unwrap_or_else(|e| e.into_inner());
+        let needs_rotate = guard
+            .as_ref()
+            .is_some_and(|(_, bytes_written)| *bytes_written > MAX_LOG_BYTES)
+            && state.log_path.is_some();
+        if needs_rotate && let Some(ref lp) = state.log_path {
+            rotate_open_log(&mut guard, lp);
+        }
+        if let Some((ref mut f, ref mut bytes_written)) = *guard {
+            if f.write_all(line.as_bytes()).is_ok() {
+                *bytes_written = bytes_written.saturating_add(line.len() as u64);
             }
+            let _ = f.flush();
         }
     }
 
@@ -381,10 +452,7 @@ mod tests {
 
     #[test]
     fn rotate_if_needed_moves_oversized_log() {
-        let dir = std::env::temp_dir().join(format!(
-            "ceb2pdf_log_rot_test_{}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("ceb2pdf_log_rot_test_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let log_path = dir.join(LOG_FILE_NAME);
@@ -395,6 +463,41 @@ mod tests {
         assert!(!log_path.exists());
         assert_eq!(fs::metadata(&rot_path).unwrap().len(), 128);
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rotate_open_log_rotates_active_handle_and_reopens() {
+        let dir = std::env::temp_dir().join(format!(
+            "ceb2pdf_log_active_rot_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let log_path = dir.join(LOG_FILE_NAME);
+        let rot_path = dir.join(ROTATED_FILE_NAME);
+
+        let mut f = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&log_path)
+            .unwrap();
+        let old_msg = b"old log content before rotation\n";
+        f.write_all(old_msg).unwrap();
+        f.flush().unwrap();
+
+        let mut guard = Some((f, old_msg.len() as u64));
+        rotate_open_log(&mut guard, &log_path);
+
+        assert_eq!(fs::read(&rot_path).unwrap(), old_msg);
+        let (reopened, size) = guard.as_mut().expect("log file must be reopened");
+        assert_eq!(*size, 0);
+        let new_msg = b"new log line after rotation\n";
+        reopened.write_all(new_msg).unwrap();
+        reopened.flush().unwrap();
+        drop(guard);
+
+        assert_eq!(fs::read(&log_path).unwrap(), new_msg);
         let _ = fs::remove_dir_all(&dir);
     }
 
