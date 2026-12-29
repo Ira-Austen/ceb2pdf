@@ -279,7 +279,7 @@ impl RenderWorkerPool {
                                 if gen_token.load(Ordering::Relaxed) != generation {
                                     continue;
                                 }
-                                let bg = eye_care_bg_rgba(key.eye_care_mode);
+                                let bg = PAPER_WHITE_BG;
                                 match doc.render_page_with_scratch(
                                     key.doc_id,
                                     key.page_idx,
@@ -289,9 +289,7 @@ impl RenderWorkerPool {
                                     &mut scratch,
                                 ) {
                                     Ok(mut pm) => {
-                                        if key.eye_care_mode == 2 {
-                                            apply_dark_eye_care(&mut pm);
-                                        }
+                                        apply_eye_care(key.eye_care_mode, &mut pm);
                                         // Always deliver a completed bitmap for this exact key so
                                         // newer generations deduplicated by `in_flight_pages`
                                         // never stall on "rendering...".
@@ -320,7 +318,7 @@ impl RenderWorkerPool {
                                 let (pw, _ph) =
                                     doc.page_size_rotated(key.page_idx, key.rotation_deg);
                                 let scale = (max_width_px / pw.max(1.0)).clamp(0.08, 0.5);
-                                let bg = eye_care_bg_rgba(key.eye_care_mode);
+                                let bg = PAPER_WHITE_BG;
                                 match doc.render_page_with_scratch(
                                     key.doc_id,
                                     key.page_idx,
@@ -330,9 +328,7 @@ impl RenderWorkerPool {
                                     &mut scratch,
                                 ) {
                                     Ok(mut pm) => {
-                                        if key.eye_care_mode == 2 {
-                                            apply_dark_eye_care(&mut pm);
-                                        }
+                                        apply_eye_care(key.eye_care_mode, &mut pm);
                                         cb_t(RenderEvent::ThumbReady { key, pixmap: pm });
                                     }
                                     Err(e) => {
@@ -424,10 +420,52 @@ fn job_doc_id(job: &RenderJob) -> i32 {
     }
 }
 
-pub fn eye_care_bg_rgba(eye_care_mode: u8) -> [u8; 4] {
+/// Always clear to white before rasterizing; sepia (#F9F3E3) and dark modes run as
+/// pixel post-processes so opaque white scanned pages and background fills are tinted too.
+const PAPER_WHITE_BG: [u8; 4] = [255, 255, 255, 255];
+
+struct SepiaLuts {
+    r: [u8; 256],
+    g: [u8; 256],
+    b: [u8; 256],
+}
+
+const fn build_sepia_luts() -> SepiaLuts {
+    let mut r = [0u8; 256];
+    let mut g = [0u8; 256];
+    let mut b = [0u8; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        // Exact integer rounding matching `(c * paper / 255.0).round()` for #F9F3E3 (249, 243, 227).
+        r[i] = ((i * 249 + 127) / 255) as u8;
+        g[i] = ((i * 243 + 127) / 255) as u8;
+        b[i] = ((i * 227 + 127) / 255) as u8;
+        i += 1;
+    }
+    SepiaLuts { r, g, b }
+}
+
+const SEPIA_LUTS: SepiaLuts = build_sepia_luts();
+
+/// Warm paper-tint multiply for premultiplied RGBA8:
+/// maps pure white to `#F9F3E3` (249, 243, 227) across both transparent vector pages and
+/// opaque white scanned images while keeping black ink crisp and red seals unmistakably red.
+/// Linear multiply commutes with alpha premultiplication and keeps `rgb <= a`.
+pub fn apply_sepia_eye_care(pm: &mut RenderedPixmap) {
+    let SepiaLuts { r, g, b } = &SEPIA_LUTS;
+    for px in pm.make_mut_bytes().as_chunks_mut::<4>().0 {
+        px[0] = r[px[0] as usize];
+        px[1] = g[px[1] as usize];
+        px[2] = b[px[2] as usize];
+    }
+}
+
+/// Apply the post-rasterization color transform for the selected reading mode.
+pub fn apply_eye_care(eye_care_mode: u8, pm: &mut RenderedPixmap) {
     match eye_care_mode {
-        1 => [249, 243, 227, 255], // warm sepia paper
-        _ => [255, 255, 255, 255], // crisp white (inverted in place for dark mode)
+        1 => apply_sepia_eye_care(pm),
+        2 => apply_dark_eye_care(pm),
+        _ => {}
     }
 }
 
@@ -616,6 +654,136 @@ mod tests {
                 (red_gb[c as usize] as i32 - (cf * 0.85 + 12.0).min(255.0).round() as i32).abs()
                     <= 1
             );
+        }
+    }
+
+    #[test]
+    fn sepia_eye_care_tints_scanned_and_vector_ceb_pages() {
+        use std::path::PathBuf;
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        use ceb2pdf_core::pdf::PdfOptions;
+
+        use crate::reader::document::{OpenOutcome, open_document};
+
+        fn assert_sepia_paper(label: &str, pm: &RenderedPixmap) {
+            let pixels = pm.as_bytes().as_chunks::<4>().0;
+            let white_count = pixels
+                .iter()
+                .filter(|px| px[0] >= 253 && px[1] >= 253 && px[2] >= 253)
+                .count();
+            let sepia_count = pixels
+                .iter()
+                .filter(|px| {
+                    (px[0] as i16 - 249).abs() <= 1
+                        && (px[1] as i16 - 243).abs() <= 1
+                        && (px[2] as i16 - 227).abs() <= 1
+                })
+                .count();
+            assert!(
+                sepia_count > pixels.len() / 2,
+                "{label}: expected majority sepia (#F9F3E3) paper pixels, got sepia={sepia_count} white={white_count} total={}",
+                pixels.len()
+            );
+            assert!(
+                white_count < pixels.len() / 20,
+                "{label}: expected no large pure-white paper regions, got white={white_count} total={}",
+                pixels.len()
+            );
+        }
+
+        let (tx, rx) = mpsc::channel();
+        let pool = RenderWorkerPool::spawn(1, move |event| {
+            let _ = tx.send(event);
+        });
+
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../data");
+        for (doc_id, name) in [(1, "01_tax_dutyfree.ceb"), (2, "03_edu_canteen.ceb")] {
+            let path = root.join(name);
+            let OpenOutcome::Loaded(doc) = open_document(&path, &PdfOptions::default())
+                .unwrap_or_else(|e| panic!("failed to open {name}: {e}"))
+            else {
+                panic!("expected Loaded outcome for {name}");
+            };
+            let page_key = PageRenderKey::from_params(doc_id, 0, 0.5, 0, 1);
+            let thumb_key = ThumbRenderKey {
+                doc_id,
+                page_idx: 0,
+                rotation_deg: 0,
+                eye_care_mode: 1,
+            };
+            pool.submit_high_batch(vec![RenderJob::Page {
+                key: page_key,
+                doc: Arc::clone(&doc),
+                scale: 0.5,
+                generation: 0,
+                gen_token: Arc::new(AtomicU64::new(0)),
+            }]);
+            pool.submit_thumbs(vec![RenderJob::Thumb {
+                key: thumb_key,
+                doc,
+                max_width_px: 140.0,
+            }]);
+
+            let mut saw_page = false;
+            let mut saw_thumb = false;
+            while !(saw_page && saw_thumb) {
+                match rx
+                    .recv_timeout(Duration::from_secs(10))
+                    .unwrap_or_else(|e| panic!("timed out waiting for {name} render: {e}"))
+                {
+                    RenderEvent::PageReady { key, pixmap } if key == page_key => {
+                        assert_sepia_paper(&format!("{name} page"), &pixmap);
+                        saw_page = true;
+                    }
+                    RenderEvent::ThumbReady { key, pixmap } if key == thumb_key => {
+                        assert_sepia_paper(&format!("{name} thumb"), &pixmap);
+                        saw_thumb = true;
+                    }
+                    RenderEvent::Failed { key, error } => {
+                        panic!("unexpected render failure for {name} {key:?}: {error}");
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn sepia_eye_care_tints_white_preserves_ink_red_seal_and_alpha() {
+        let mut pm = RenderedPixmap::clone_from_slice(
+            &[
+                255u8, 255, 255, 255, // white paper
+                0, 0, 0, 255, // black ink
+                220, 24, 24, 255, // red seal
+                128, 128, 128, 128, // 50% alpha white (premultiplied)
+            ],
+            4,
+            1,
+        );
+        apply_sepia_eye_care(&mut pm);
+        let px = pm.as_bytes();
+        // White paper -> warm sepia #F9F3E3.
+        assert_eq!(&px[0..4], &[249, 243, 227, 255]);
+        // Black ink stays pure black.
+        assert_eq!(&px[4..8], &[0, 0, 0, 255]);
+        // Red seal stays strongly red-dominant.
+        assert!(px[8] > 200 && px[9] < 30 && px[10] < 30 && px[11] == 255);
+        // Semi-transparent premultiplied white tints proportionally with rgb <= alpha.
+        assert!(px[12] <= 128 && px[13] <= 128 && px[14] <= 128);
+        assert!(px[12] > px[13] && px[13] > px[14]);
+        assert_eq!(px[15], 128);
+    }
+
+    #[test]
+    fn sepia_eye_care_lut_matches_float_formula() {
+        let SepiaLuts { r, g, b } = &SEPIA_LUTS;
+        for c in 0u8..=255 {
+            let cf = c as f32;
+            assert_eq!(r[c as usize], (cf * 249.0 / 255.0).round() as u8);
+            assert_eq!(g[c as usize], (cf * 243.0 / 255.0).round() as u8);
+            assert_eq!(b[c as usize], (cf * 227.0 / 255.0).round() as u8);
         }
     }
 }
