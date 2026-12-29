@@ -8,6 +8,26 @@ use super::{LoadedDocument, ReaderState, ReaderTab};
 
 const PREFETCH_RADIUS: usize = 2;
 
+impl ReaderState {
+    pub(super) fn activate_tab(&mut self, id: i32) {
+        // A late prefetch can evict visible pixels from the LRU while Slint still shows them.
+        // Refresh only the visible pages before the incoming tab replaces the display slots.
+        if id != self.active_tab_id
+            && self.active_displayed_doc_id == self.active_tab_id
+            && let Some(tab) = self.active_tab()
+        {
+            let (first, last, _) = tab.visible_page_range(tab.scroll_y, self.viewport_h);
+            if let Some(visible) = self.active_displayed_images.get(first..=last) {
+                for (key, pixels) in visible.iter().flatten() {
+                    self.page_cache.insert(*key, pixels.clone());
+                }
+            }
+        }
+        self.active_tab_id = id;
+        self.last_retain_window = None;
+    }
+}
+
 pub(super) struct PageWindow {
     pub first: usize,
     pub last: usize,

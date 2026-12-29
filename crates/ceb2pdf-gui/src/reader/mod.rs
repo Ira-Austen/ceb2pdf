@@ -690,8 +690,7 @@ impl ReaderManager {
                 if let Some(existing) = st.tabs.iter().find(|t| t.path == path) {
                     let id = existing.id;
                     let scroll = existing.scroll_y;
-                    st.active_tab_id = id;
-                    st.last_retain_window = None;
+                    st.activate_tab(id);
                     activated_existing_scroll = Some(scroll);
                     opened_any = true;
                     continue;
@@ -708,7 +707,7 @@ impl ReaderManager {
                 tab.unlocked_password = pwd.clone();
                 let open_seq = tab.open_seq;
                 st.tabs.push(tab);
-                st.active_tab_id = id;
+                st.activate_tab(id);
                 activated_existing_scroll = None;
                 opened_any = true;
                 to_load.push((id, path, pwd, open_seq));
@@ -937,8 +936,7 @@ impl ReaderManager {
         if !st.tabs.iter().any(|t| t.id == tab_id) {
             return;
         }
-        st.active_tab_id = tab_id;
-        st.last_retain_window = None;
+        st.activate_tab(tab_id);
         let scroll_y = st.active_tab().map(|t| t.scroll_y).unwrap_or(0.0);
         sync_all_reader_ui(&ui, &mut st, &self.models, Some(scroll_y));
         schedule_renders_locked(

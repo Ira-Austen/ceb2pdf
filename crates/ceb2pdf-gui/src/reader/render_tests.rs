@@ -412,13 +412,25 @@ mod offscreen {
         assert_eq!(ui.get_reader_current_page(), 25);
         assert!(ui.get_reader_thumbs().row_count() < 49);
 
-        // Return to the current document before the next open completion reaches Slint.
+        // Reproduce a late render evicting the displayed page before switching tabs.
         let active = ui.get_reader_active_tab_id();
+        reader
+            .state
+            .lock()
+            .unwrap()
+            .page_cache
+            .remove_matching(|key| key.doc_id == active && key.page_idx == 24);
+        assert!(ready(24) && thumb(25));
+
+        // Return to the current document before the next open completion reaches Slint.
         reader.open_paths(vec![sample_path()], None);
         let background = ui.get_reader_active_tab_id();
         assert_ne!(active, background);
         assert_eq!(ui.get_reader_thumbs().row_count(), 0);
         reader.switch_tab(active);
+        assert!(ready(24), "switching back dropped the displayed page");
+        assert!(thumb(25), "switching back dropped the displayed thumbnail");
+        assert!(reader.state.lock().unwrap().page_cache.used_bytes() <= HIGH_RES_BUDGET_BYTES);
         until(&|| {
             reader.state.lock().unwrap().tabs.iter().any(|tab| {
                 tab.id == background && tab.doc.as_ref().is_some_and(|doc| doc.page_count() == 10)
