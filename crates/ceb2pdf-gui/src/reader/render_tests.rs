@@ -341,6 +341,10 @@ mod offscreen {
         export(sample_path());
         assert!(ui.get_reader_toast_visible());
         until(&|| ui.get_reader_toast_text().starts_with("导出失败"));
+        assert!(
+            reader.in_flight_exports.lock().unwrap().is_empty(),
+            "in-flight export lock must be released before UI callback"
+        );
         advance(clock, 3200);
         assert!(!ui.get_reader_toast_visible());
 
@@ -356,7 +360,7 @@ mod offscreen {
         ui.invoke_show_reader_toast("已复制".into(), ReaderToastKind::Message);
         advance(clock, 3000);
         export(dir.clone());
-        assert!(ui.get_reader_toast_text().starts_with("正在导出"));
+        assert_eq!(ui.get_reader_toast_text(), "正在导出 PDF...");
         // Hold back the worker's completion event to simulate a long export.
         advance(clock, 10_000);
         assert!(ui.get_reader_toast_visible());

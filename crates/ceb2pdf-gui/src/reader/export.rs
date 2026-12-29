@@ -127,6 +127,9 @@ impl ReaderManager {
                 let conv = convert_file_to_directory(&input_path, output_dir, &opts)?;
                 Ok(conv.written_files.into_iter().next())
             })();
+            // Release the in-flight key before notifying the UI so an immediate retry
+            // triggered after seeing the completion/error toast is never rejected.
+            drop(_guard);
             let _ = slint::invoke_from_event_loop(move || {
                 let Some(ui) = ui_weak.upgrade() else {
                     return;
