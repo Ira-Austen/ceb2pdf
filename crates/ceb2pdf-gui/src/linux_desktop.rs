@@ -236,29 +236,29 @@ pub fn detect_system_dark() -> bool {
         let kdeglobals = home.join(".config").join("kdeglobals");
         if let Ok(text) = fs::read_to_string(kdeglobals) {
             for line in text.lines() {
-                if let Some(val) = line.trim().strip_prefix("ColorScheme=") {
-                    if val.to_ascii_lowercase().contains("dark") {
-                        log_debug!(
-                            "linux_desktop",
-                            "detect_system_dark: kdeglobals ColorScheme={} -> dark",
-                            val
-                        );
-                        return true;
-                    }
+                if let Some(val) = line.trim().strip_prefix("ColorScheme=")
+                    && val.to_ascii_lowercase().contains("dark")
+                {
+                    log_debug!(
+                        "linux_desktop",
+                        "detect_system_dark: kdeglobals ColorScheme={} -> dark",
+                        val
+                    );
+                    return true;
                 }
             }
         }
     }
     // 6. GTK_THEME environment variable fallback
-    if let Ok(val) = std::env::var("GTK_THEME") {
-        if val.to_ascii_lowercase().contains("dark") {
-            log_debug!(
-                "linux_desktop",
-                "detect_system_dark: GTK_THEME={} -> dark",
-                val
-            );
-            return true;
-        }
+    if let Ok(val) = std::env::var("GTK_THEME")
+        && val.to_ascii_lowercase().contains("dark")
+    {
+        log_debug!(
+            "linux_desktop",
+            "detect_system_dark: GTK_THEME={} -> dark",
+            val
+        );
+        return true;
     }
     log_debug!(
         "linux_desktop",
@@ -318,16 +318,16 @@ fn xdg_data_home() -> Option<PathBuf> {
 }
 
 fn write_if_changed(path: &Path, data: &[u8]) {
-    if let Some(parent) = path.parent() {
-        if let Err(e) = fs::create_dir_all(parent) {
-            log_warn!(
-                "linux_desktop",
-                "create_dir_all({}) failed: {}",
-                parent.display(),
-                e
-            );
-            return;
-        }
+    if let Some(parent) = path.parent()
+        && let Err(e) = fs::create_dir_all(parent)
+    {
+        log_warn!(
+            "linux_desktop",
+            "create_dir_all({}) failed: {}",
+            parent.display(),
+            e
+        );
+        return;
     }
     if fs::read(path).ok().as_deref() == Some(data) {
         return;

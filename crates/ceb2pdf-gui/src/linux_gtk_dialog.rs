@@ -216,13 +216,13 @@ pub fn run_helper_from_args(args: &[String]) -> i32 {
         }
     }
 
-    if !start_dir.is_empty() && start_dir != "." {
-        if let (Some(set_dir), Ok(c_dir)) =
+    if !start_dir.is_empty()
+        && start_dir != "."
+        && let (Some(set_dir), Ok(c_dir)) =
             (gtk_file_chooser_set_current_folder, CString::new(start_dir))
-        {
-            unsafe {
-                set_dir(dialog, c_dir.as_ptr());
-            }
+    {
+        unsafe {
+            set_dir(dialog, c_dir.as_ptr());
         }
     }
 

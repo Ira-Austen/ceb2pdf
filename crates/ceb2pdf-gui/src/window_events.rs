@@ -13,7 +13,7 @@ use slint::winit_030::{
 };
 
 use crate::app_state::{AppState, apply_theme, enqueue_reader_open};
-use crate::{AppWindow, Theme, file_assoc, reader};
+use crate::{AppWindow, file_assoc, reader};
 
 pub struct WindowEventDeps {
     pub state: Arc<Mutex<AppState>>,
@@ -146,7 +146,7 @@ where
                     #[cfg(target_os = "linux")]
                     apply_theme(&ui, 0, is_dark, x11_ev.load(Ordering::Relaxed), &assets_ev);
                     #[cfg(not(target_os = "linux"))]
-                    ui.global::<Theme>().set_dark_mode(is_dark);
+                    ui.global::<crate::Theme>().set_dark_mode(is_dark);
                 }
             }
             #[cfg(target_os = "linux")]

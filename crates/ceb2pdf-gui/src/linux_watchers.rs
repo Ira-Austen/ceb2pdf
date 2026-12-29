@@ -566,29 +566,28 @@ pub fn start_x11_unfocused_input_bridge(
                         }
                     }
                     Event::XinputLeave(ev)
-                        if ev.event == win_id && ev.mode == xinput::NotifyMode::NORMAL =>
-                    {
-                        if !input_state.is_focused()
+                        if ev.event == win_id
+                            && ev.mode == xinput::NotifyMode::NORMAL
+                            && !input_state.is_focused()
                             && input_state
                                 .now_ms()
                                 .saturating_sub(input_state.last_winit_move_ms())
-                                >= 50
-                        {
-                            let weak = ui_weak.clone();
-                            let st = Arc::clone(&input_state);
-                            let _ = slint::invoke_from_event_loop(move || {
-                                if st.is_focused()
-                                    || st.now_ms().saturating_sub(st.last_winit_move_ms()) < 50
-                                {
-                                    return;
-                                }
-                                if let Some(ui) = weak.upgrade() {
-                                    ui.window()
-                                        .dispatch_event(slint::platform::WindowEvent::PointerExited);
-                                    let _ = ui.window().with_winit_window(|w| w.request_redraw());
-                                }
-                            });
-                        }
+                                >= 50 =>
+                    {
+                        let weak = ui_weak.clone();
+                        let st = Arc::clone(&input_state);
+                        let _ = slint::invoke_from_event_loop(move || {
+                            if st.is_focused()
+                                || st.now_ms().saturating_sub(st.last_winit_move_ms()) < 50
+                            {
+                                return;
+                            }
+                            if let Some(ui) = weak.upgrade() {
+                                ui.window()
+                                    .dispatch_event(slint::platform::WindowEvent::PointerExited);
+                                let _ = ui.window().with_winit_window(|w| w.request_redraw());
+                            }
+                        });
                     }
                     _ => {}
                 }
