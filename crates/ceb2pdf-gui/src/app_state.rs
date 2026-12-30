@@ -86,6 +86,13 @@ pub struct AppState {
     pub theme_mode: i32, // 0=跟随系统, 1=亮色, 2=暗色
     pub system_dark: bool,
     pub log_level: i32, // 0=错误, 1=警告, 2=信息, 3=调试
+    pub window_geometry: Option<config::WindowGeometry>,
+    pub window_maximized: bool,
+    /// Set to `true` once initial restore/centering settles so transient startup events
+    /// never overwrite saved window bounds.
+    pub geometry_ready: bool,
+    /// Prevents duplicate persistence when both `on_close_window`/`CloseRequested` and `Destroyed` fire.
+    pub geometry_saved_on_close: bool,
     pub controller: BatchController,
     pub browser: FileBrowserState,
 }
@@ -103,6 +110,10 @@ impl AppState {
             theme_mode: 0,
             system_dark: false,
             log_level: 2,
+            window_geometry: None,
+            window_maximized: false,
+            geometry_ready: false,
+            geometry_saved_on_close: false,
             controller: BatchController::new(),
             browser: FileBrowserState::new(),
         }
@@ -301,8 +312,8 @@ pub fn sync_assoc_status(ui: &AppWindow, status: &file_assoc::AssocStatus) {
     ui.set_assoc_detail(status.detail.clone().into());
 }
 
-pub fn persist_config(ui: &AppWindow, st: &AppState) {
-    let cfg = config::AppConfig {
+pub fn build_config(ui: &AppWindow, st: &AppState) -> config::AppConfig {
+    config::AppConfig {
         theme_mode: st.theme_mode.clamp(0, 2),
         output_format_index: ui.get_output_format_index().clamp(0, 3),
         custom_output_dir: st.custom_output_dir.clone(),
@@ -315,7 +326,12 @@ pub fn persist_config(ui: &AppWindow, st: &AppState) {
         log_level: st.log_level.clamp(0, 3),
         single_instance: ui.get_opt_single_instance(),
         reader_sidebar_open: ui.get_reader_sidebar_open(),
-    };
+        window_geometry: st.window_geometry,
+        window_maximized: st.window_maximized,
+    }
+}
+
+pub fn save_config_and_update_ui(ui: &AppWindow, cfg: &config::AppConfig) {
     let saved = cfg.save();
     ui.set_config_path_info(
         saved
@@ -324,6 +340,11 @@ pub fn persist_config(ui: &AppWindow, st: &AppState) {
             .unwrap_or_else(|| "当前目录不可写（未启用持久化）".to_string())
             .into(),
     );
+}
+
+pub fn persist_config(ui: &AppWindow, st: &AppState) {
+    let cfg = build_config(ui, st);
+    save_config_and_update_ui(ui, &cfg);
 }
 
 /// Recursively collect `.ceb` / `.cebx` files while skipping symlinks and capping recursion depth.

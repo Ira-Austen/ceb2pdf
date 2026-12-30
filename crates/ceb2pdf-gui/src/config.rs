@@ -2,6 +2,20 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+/// Minimum and maximum persisted window dimensions in physical pixels.
+/// Keeps pre-map X11 sizing safely below `u16::MAX` and avoids multi-GB software framebuffers.
+pub const MIN_WINDOW_DIM: u32 = 200;
+pub const MAX_WINDOW_DIM: u32 = 16_384;
+
+/// Saved normal (non-maximized) window bounds in physical screen pixels.
+/// `pos` is `None` on backends that cannot report outer coordinates (e.g. Wayland).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WindowGeometry {
+    pub pos: Option<(i32, i32)>,
+    pub width: u32,
+    pub height: u32,
+}
+
 /// Portable user preferences stored in `ceb2pdf.ini` right beside the executable
 /// (or beside `ceb2pdf.app` on macOS so the signed bundle stays untouched).
 /// Passwords are never persisted.
@@ -22,6 +36,10 @@ pub struct AppConfig {
     pub single_instance: bool,
     /// Default open state of the reader left navigation panel.
     pub reader_sidebar_open: bool,
+    /// Last non-maximized window position and inner size in physical pixels (`None` => center).
+    pub window_geometry: Option<WindowGeometry>,
+    /// Whether the window was maximized when last closed.
+    pub window_maximized: bool,
 }
 
 impl Default for AppConfig {
@@ -39,6 +57,8 @@ impl Default for AppConfig {
             log_level: 2,
             single_instance: true,
             reader_sidebar_open: true,
+            window_geometry: None,
+            window_maximized: false,
         }
     }
 }
@@ -177,6 +197,11 @@ impl AppConfig {
     }
 
     pub fn apply_ini(&mut self, content: &str, check_output_dir_exists: bool) {
+        let mut win_x: Option<i32> = None;
+        let mut win_y: Option<i32> = None;
+        let mut win_w: Option<u32> = None;
+        let mut win_h: Option<u32> = None;
+
         for line in content.lines() {
             let line = line.trim();
             if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
@@ -253,8 +278,44 @@ impl AppConfig {
                         self.reader_sidebar_open = b;
                     }
                 }
+                "window_x" => {
+                    if let Ok(v) = val.parse::<i32>() {
+                        win_x = Some(v);
+                    }
+                }
+                "window_y" => {
+                    if let Ok(v) = val.parse::<i32>() {
+                        win_y = Some(v);
+                    }
+                }
+                "window_width" => {
+                    if let Ok(v) = val.parse::<u32>()
+                        && (MIN_WINDOW_DIM..=MAX_WINDOW_DIM).contains(&v)
+                    {
+                        win_w = Some(v);
+                    }
+                }
+                "window_height" => {
+                    if let Ok(v) = val.parse::<u32>()
+                        && (MIN_WINDOW_DIM..=MAX_WINDOW_DIM).contains(&v)
+                    {
+                        win_h = Some(v);
+                    }
+                }
+                "window_maximized" => {
+                    if let Some(b) = parse_bool(val) {
+                        self.window_maximized = b;
+                    }
+                }
                 _ => {}
             }
+        }
+        if let (Some(width), Some(height)) = (win_w, win_h) {
+            self.window_geometry = Some(WindowGeometry {
+                pos: win_x.zip(win_y),
+                width,
+                height,
+            });
         }
     }
 
@@ -268,6 +329,19 @@ impl AppConfig {
             .worker_threads
             .map(|n| n.max(1).to_string())
             .unwrap_or_default();
+        let geom_block = match self.window_geometry {
+            Some(g) => {
+                let pos_part = match g.pos {
+                    Some((x, y)) => format!("window_x={x}\nwindow_y={y}\n"),
+                    None => String::new(),
+                };
+                format!(
+                    "{pos_part}window_width={}\nwindow_height={}\n",
+                    g.width, g.height
+                )
+            }
+            None => String::new(),
+        };
 
         format!(
             "# ceb2pdf 便携配置文件（保存在程序所在目录，删除即可恢复默认设置）\n\
@@ -283,7 +357,9 @@ impl AppConfig {
              worker_threads={}\n\
              log_level={}\n\
              single_instance={}\n\
-             reader_sidebar_open={}\n",
+             reader_sidebar_open={}\n\
+             {}\
+             window_maximized={}\n",
             self.theme_mode.clamp(0, 2),
             self.output_format_index.clamp(0, 3),
             output_dir_str,
@@ -296,6 +372,8 @@ impl AppConfig {
             crate::logger::Level::from_index(self.log_level).as_config_str(),
             self.single_instance,
             self.reader_sidebar_open,
+            geom_block,
+            self.window_maximized,
         )
     }
 
@@ -320,22 +398,74 @@ mod tests {
 
     #[test]
     fn config_roundtrip_preserves_reader_and_single_instance_flags() {
+        let geom = WindowGeometry {
+            pos: Some((-240, 110)),
+            width: 1280,
+            height: 820,
+        };
         let cfg = AppConfig {
             theme_mode: 2,
             output_format_index: 1,
             single_instance: false,
             reader_sidebar_open: false,
+            window_geometry: Some(geom),
+            window_maximized: true,
             ..AppConfig::default()
         };
         let ini = cfg.to_ini_string();
         let mut parsed = AppConfig::default();
         assert!(parsed.single_instance);
         assert!(parsed.reader_sidebar_open);
+        assert_eq!(parsed.window_geometry, None);
+        assert!(!parsed.window_maximized);
         parsed.apply_ini(&ini, false);
         assert_eq!(parsed.theme_mode, 2);
         assert_eq!(parsed.output_format_index, 1);
         assert!(!parsed.single_instance);
         assert!(!parsed.reader_sidebar_open);
+        assert_eq!(parsed.window_geometry, Some(geom));
+        assert!(parsed.window_maximized);
+
+        // Size-only geometry (e.g. Wayland where outer_position is unsupported) round-trips cleanly.
+        let size_only = AppConfig {
+            window_geometry: Some(WindowGeometry {
+                pos: None,
+                width: 1120,
+                height: 760,
+            }),
+            ..AppConfig::default()
+        };
+        let mut parsed_size = AppConfig::default();
+        parsed_size.apply_ini(&size_only.to_ini_string(), false);
+        assert_eq!(
+            parsed_size.window_geometry,
+            Some(WindowGeometry {
+                pos: None,
+                width: 1120,
+                height: 760,
+            })
+        );
+
+        // Out-of-range dimensions and partial coordinates are handled safely.
+        let mut bad_dims = AppConfig::default();
+        bad_dims.apply_ini(
+            "window_x=100\nwindow_width=70000\nwindow_height=50\nwindow_maximized=true\n",
+            false,
+        );
+        assert_eq!(bad_dims.window_geometry, None);
+        assert!(bad_dims.window_maximized);
+
+        // Missing window_y drops only pos while keeping valid size.
+        let mut partial_pos = AppConfig::default();
+        partial_pos.apply_ini("window_x=100\nwindow_width=900\nwindow_height=600\n", false);
+        assert_eq!(
+            partial_pos.window_geometry,
+            Some(WindowGeometry {
+                pos: None,
+                width: 900,
+                height: 600,
+            })
+        );
     }
 
     #[test]

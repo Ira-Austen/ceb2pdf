@@ -1,19 +1,135 @@
 use std::path::PathBuf;
-#[cfg(target_os = "linux")]
 use std::rc::Rc;
 #[cfg(target_os = "linux")]
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::Duration;
 
-use slint::ComponentHandle;
 use slint::winit_030::{
-    EventResult, WinitWindowAccessor, winit::event::WindowEvent, winit::window::ResizeDirection,
-    winit::window::Theme as WinitTheme,
+    EventResult, WinitWindowAccessor, winit::dpi::PhysicalPosition, winit::event::WindowEvent,
+    winit::window::ResizeDirection, winit::window::Theme as WinitTheme,
+    winit::window::Window as WinitWindow,
 };
+use slint::{ComponentHandle, Timer, TimerMode};
 
 use crate::app_state::{AppState, apply_theme, enqueue_reader_open};
+use crate::window_geometry::{
+    MonitorInfo, ScreenRect, WindowSnapshot, apply_window_snapshot, resolve_initial_geometry,
+};
 use crate::{AppWindow, file_assoc, reader};
+
+fn read_live_maximized(
+    ww: &WinitWindow,
+    ui: Option<&AppWindow>,
+    slint_win: Option<&slint::Window>,
+    use_custom_titlebar: bool,
+) -> bool {
+    // Avoid `winit#4071`: calling `is_maximized()` on a borderless macOS NSWindow mutates its
+    // style mask temporarily and shifts the window below the menu bar.
+    #[cfg(target_os = "macos")]
+    if use_custom_titlebar {
+        return ui
+            .map(AppWindow::get_is_maximized)
+            .or_else(|| slint_win.map(slint::Window::is_maximized))
+            .unwrap_or(false);
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = (ui, slint_win, use_custom_titlebar);
+    ww.is_maximized()
+}
+
+fn sample_window_snapshot(
+    ww: &WinitWindow,
+    ui: Option<&AppWindow>,
+    slint_win: Option<&slint::Window>,
+    use_custom_titlebar: bool,
+) -> WindowSnapshot {
+    let minimized = ww.is_minimized().unwrap_or(false);
+    let fullscreen = ww.fullscreen().is_some();
+    let maximized = if minimized {
+        false
+    } else {
+        read_live_maximized(ww, ui, slint_win, use_custom_titlebar)
+    };
+    let inner = ww.inner_size();
+    let outer_pos = ww.outer_position().ok().map(|p| (p.x, p.y));
+    WindowSnapshot {
+        outer_pos,
+        inner_size: (inner.width, inner.height),
+        maximized,
+        minimized,
+        fullscreen,
+    }
+}
+
+fn schedule_geometry_capture(
+    timer: &Rc<Timer>,
+    ui_weak: &slint::Weak<AppWindow>,
+    state: &Arc<Mutex<AppState>>,
+    use_custom_titlebar: bool,
+) {
+    let weak = ui_weak.clone();
+    let st_arc = Arc::clone(state);
+    timer.start(
+        TimerMode::SingleShot,
+        Duration::from_millis(150),
+        move || {
+            let Some(ui) = weak.upgrade() else {
+                return;
+            };
+            let mut st = st_arc.lock().unwrap();
+            if !st.geometry_ready || st.geometry_saved_on_close {
+                return;
+            }
+            let mut snap = None;
+            let _ = ui.window().with_winit_window(|ww| {
+                snap = Some(sample_window_snapshot(
+                    ww,
+                    Some(&ui),
+                    Some(ui.window()),
+                    use_custom_titlebar,
+                ));
+            });
+            if let Some(s) = snap {
+                let st_ref = &mut *st;
+                apply_window_snapshot(s, &mut st_ref.window_geometry, &mut st_ref.window_maximized);
+            }
+        },
+    );
+}
+
+fn persist_window_geometry_on_close(
+    ui: &AppWindow,
+    state: &Arc<Mutex<AppState>>,
+    use_custom_titlebar: bool,
+    sample_live: bool,
+) {
+    let cfg = {
+        let mut st = state.lock().unwrap();
+        if st.geometry_saved_on_close {
+            return;
+        }
+        if sample_live && st.geometry_ready {
+            let mut snap = None;
+            let _ = ui.window().with_winit_window(|ww| {
+                snap = Some(sample_window_snapshot(
+                    ww,
+                    Some(ui),
+                    Some(ui.window()),
+                    use_custom_titlebar,
+                ));
+            });
+            if let Some(s) = snap {
+                let st_ref = &mut *st;
+                apply_window_snapshot(s, &mut st_ref.window_geometry, &mut st_ref.window_maximized);
+            }
+        }
+        st.geometry_saved_on_close = true;
+        crate::app_state::build_config(ui, &st)
+    };
+    crate::app_state::save_config_and_update_ui(ui, &cfg);
+}
 
 pub struct WindowEventDeps {
     pub state: Arc<Mutex<AppState>>,
@@ -44,6 +160,7 @@ where
     let state_ev = Arc::clone(&deps.state);
     let ui_weak = ui.as_weak();
     let use_custom_titlebar = deps.use_custom_titlebar;
+    let geom_timer = Rc::new(Timer::default());
     #[cfg(target_os = "linux")]
     let (x11_ev, redraw_cnt, focus_cnt, assets_ev, probe_busy_ev, input_state_ev, corner_key_ev) = (
         Arc::clone(&deps.x11_win_id),
@@ -57,12 +174,24 @@ where
     ui.window().on_winit_window_event(move |win, event| {
         match event {
             WindowEvent::Resized(new_size) => {
-                let maximized = win.is_maximized();
-                if let Some(ui) = ui_weak.upgrade() {
+                let ui_opt = ui_weak.upgrade();
+                let (maximized, minimized) = win
+                    .with_winit_window(|ww| {
+                        let min = ww.is_minimized().unwrap_or(false);
+                        let max = if min {
+                            false
+                        } else {
+                            read_live_maximized(ww, ui_opt.as_ref(), Some(win), use_custom_titlebar)
+                        };
+                        (max, min)
+                    })
+                    .unwrap_or_else(|| (win.is_maximized(), win.is_minimized()));
+                if !minimized && let Some(ui) = ui_opt {
                     ui.set_is_maximized(maximized);
                 }
+                schedule_geometry_capture(&geom_timer, &ui_weak, &state_ev, use_custom_titlebar);
                 #[cfg(target_os = "linux")]
-                if use_custom_titlebar {
+                if use_custom_titlebar && !minimized {
                     let id = x11_ev.load(Ordering::Relaxed);
                     if id != 0 {
                         let sf = f64::from(win.scale_factor());
@@ -95,7 +224,22 @@ where
                     }
                 }
                 #[cfg(not(target_os = "linux"))]
-                let _ = (new_size, use_custom_titlebar);
+                let _ = new_size;
+            }
+            WindowEvent::Moved(_) => {
+                schedule_geometry_capture(&geom_timer, &ui_weak, &state_ev, use_custom_titlebar);
+            }
+            WindowEvent::CloseRequested => {
+                geom_timer.stop();
+                if let Some(ui) = ui_weak.upgrade() {
+                    persist_window_geometry_on_close(&ui, &state_ev, use_custom_titlebar, true);
+                }
+            }
+            WindowEvent::Destroyed => {
+                geom_timer.stop();
+                if let Some(ui) = ui_weak.upgrade() {
+                    persist_window_geometry_on_close(&ui, &state_ev, use_custom_titlebar, false);
+                }
             }
             WindowEvent::HoveredFile(path) => {
                 log_debug!("dnd", "HoveredFile: {}", path.display());
@@ -178,7 +322,17 @@ where
                     let id = x11_ev.load(Ordering::Relaxed);
                     if id != 0 {
                         let sz = win.size();
-                        let maximized = win.is_maximized();
+                        let ui_opt = ui_weak.upgrade();
+                        let maximized = win
+                            .with_winit_window(|ww| {
+                                read_live_maximized(
+                                    ww,
+                                    ui_opt.as_ref(),
+                                    Some(win),
+                                    use_custom_titlebar,
+                                )
+                            })
+                            .unwrap_or_else(|| win.is_maximized());
                         let key = (
                             sz.width,
                             sz.height,
@@ -307,7 +461,11 @@ where
     });
 }
 
-pub fn wire_window_controls(ui: &AppWindow) {
+pub fn wire_window_controls(
+    ui: &AppWindow,
+    state: &Arc<Mutex<AppState>>,
+    use_custom_titlebar: bool,
+) {
     {
         let ui_weak = ui.as_weak();
         ui.on_drag_window(move || {
@@ -355,16 +513,23 @@ pub fn wire_window_controls(ui: &AppWindow) {
             if let Some(ui) = ui_weak.upgrade() {
                 let mut next_state = false;
                 let _ = ui.window().with_winit_window(|win| {
-                    next_state = !win.is_maximized();
+                    next_state = !read_live_maximized(win, Some(&ui), None, use_custom_titlebar);
                     win.set_maximized(next_state);
                 });
                 ui.set_is_maximized(next_state);
             }
         });
     }
-    ui.on_close_window(|| {
-        let _ = slint::quit_event_loop();
-    });
+    {
+        let ui_weak = ui.as_weak();
+        let state_close = Arc::clone(state);
+        ui.on_close_window(move || {
+            if let Some(ui) = ui_weak.upgrade() {
+                persist_window_geometry_on_close(&ui, &state_close, use_custom_titlebar, true);
+            }
+            let _ = slint::quit_event_loop();
+        });
+    }
 }
 
 pub fn spawn_initial_window_setup(ui: &AppWindow, deps: &WindowEventDeps) {
@@ -397,7 +562,6 @@ pub fn spawn_initial_window_setup(ui: &AppWindow, deps: &WindowEventDeps) {
             return;
         };
         if let Ok(win) = ui.window().winit_window().await {
-            ui.set_is_maximized(win.is_maximized());
             #[cfg(target_os = "linux")]
             input_state_init.set_scale_factor(win.scale_factor() as f32);
             #[cfg(target_os = "linux")]
@@ -412,17 +576,6 @@ pub fn spawn_initial_window_setup(ui: &AppWindow, deps: &WindowEventDeps) {
                 log_info!("window", "underlying x11_window_id=0x{:x}", id);
                 if id != 0 {
                     crate::linux_desktop::apply_x11_window_properties(id, &assets_init, true);
-                    if use_custom_titlebar {
-                        let sz = win.inner_size();
-                        let sf = win.scale_factor();
-                        let maximized = win.is_maximized();
-                        if let Ok(mut k) = corner_key_init.lock() {
-                            *k = (sz.width, sz.height, (sf * 100.0).round() as u16, maximized);
-                        }
-                        crate::linux_desktop::apply_x11_window_corners(
-                            id, sz.width, sz.height, sf, maximized,
-                        );
-                    }
                     crate::linux_watchers::start_x11_unfocused_input_bridge(
                         id,
                         Arc::clone(&input_state_init),
@@ -431,6 +584,114 @@ pub fn spawn_initial_window_setup(ui: &AppWindow, deps: &WindowEventDeps) {
                 }
                 id
             };
+
+            let monitor_info = |m: slint::winit_030::winit::monitor::MonitorHandle| {
+                let pos = m.position();
+                let sz = m.size();
+                MonitorInfo {
+                    rect: ScreenRect {
+                        x: pos.x,
+                        y: pos.y,
+                        width: sz.width,
+                        height: sz.height,
+                    },
+                    scale_factor: m.scale_factor(),
+                }
+            };
+            let monitors: Vec<MonitorInfo> = win.available_monitors().map(monitor_info).collect();
+            let preferred_monitor = win
+                .current_monitor()
+                .or_else(|| win.primary_monitor())
+                .or_else(|| win.available_monitors().next())
+                .map(monitor_info);
+            let inner = win.inner_size();
+            let outer = win.outer_size();
+            let frame_pad = (
+                outer.width.saturating_sub(inner.width),
+                outer.height.saturating_sub(inner.height),
+            );
+            let sf = win.scale_factor();
+            #[cfg(target_os = "linux")]
+            let desktop_workarea = if xid != 0 {
+                crate::linux_desktop::x11_workarea()
+            } else {
+                None
+            };
+            #[cfg(not(target_os = "linux"))]
+            let desktop_workarea: Option<ScreenRect> = None;
+
+            let (saved_geom, saved_max) = {
+                let st = state_init.lock().unwrap();
+                (st.window_geometry, st.window_maximized)
+            };
+            let resolved = resolve_initial_geometry(
+                saved_geom,
+                (inner.width, inner.height),
+                frame_pad,
+                sf,
+                &monitors,
+                preferred_monitor,
+                desktop_workarea,
+            );
+            if resolved.size_changed {
+                ui.window().set_size(slint::PhysicalSize::new(
+                    resolved.geometry.width,
+                    resolved.geometry.height,
+                ));
+            }
+            if let Some((tx, ty)) = resolved.geometry.pos {
+                let target_pos = PhysicalPosition::new(tx, ty);
+                if win.outer_position().ok() != Some(target_pos) {
+                    win.set_outer_position(target_pos);
+                }
+            }
+            log_info!(
+                "window",
+                "initial geometry: saved={:?} resolved={:?} centered={} maximized={}",
+                saved_geom,
+                resolved.geometry,
+                resolved.was_centered,
+                saved_max
+            );
+            {
+                let mut st = state_init.lock().unwrap();
+                st.window_geometry = Some(resolved.geometry);
+                st.window_maximized = saved_max;
+            }
+            let effective_maximized = if saved_max {
+                win.set_maximized(true);
+                ui.set_is_maximized(true);
+                true
+            } else {
+                let live_max =
+                    read_live_maximized(&win, Some(&ui), Some(ui.window()), use_custom_titlebar);
+                ui.set_is_maximized(live_max);
+                live_max
+            };
+            // Arm geometry sampling after initial async configure/maximize requests settle.
+            let st_arm = Arc::clone(&state_init);
+            Timer::single_shot(Duration::from_millis(250), move || {
+                if let Ok(mut st) = st_arm.lock() {
+                    st.geometry_ready = true;
+                }
+            });
+
+            #[cfg(target_os = "linux")]
+            if xid != 0 && use_custom_titlebar {
+                let (cw, ch) = (resolved.geometry.width, resolved.geometry.height);
+                if let Ok(mut k) = corner_key_init.lock() {
+                    *k = (cw, ch, (sf * 100.0).round() as u16, effective_maximized);
+                }
+                crate::linux_desktop::apply_x11_window_corners(
+                    xid,
+                    cw,
+                    ch,
+                    sf,
+                    effective_maximized,
+                );
+            }
+            #[cfg(not(target_os = "linux"))]
+            let _ = effective_maximized;
 
             #[cfg(target_os = "linux")]
             {

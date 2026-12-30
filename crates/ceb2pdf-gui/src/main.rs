@@ -22,6 +22,7 @@ mod reader;
 mod single_instance;
 mod task_view;
 mod window_events;
+mod window_geometry;
 mod worker;
 mod xdg_assoc;
 
@@ -512,6 +513,8 @@ fn run_app(
     initial_state.theme_mode = cfg.theme_mode.clamp(0, 2);
     initial_state.custom_output_dir = cfg.custom_output_dir.clone();
     initial_state.log_level = cfg.log_level.clamp(0, 3);
+    initial_state.window_geometry = cfg.window_geometry;
+    initial_state.window_maximized = cfg.window_maximized;
     let state = Arc::new(Mutex::new(initial_state));
     let x11_win_id = Arc::new(AtomicU32::new(0));
     let dialog_busy = Arc::new(AtomicBool::new(false));
@@ -545,7 +548,7 @@ fn run_app(
     };
 
     wire_winit_window_events(&ui, &win_deps, enqueue_paths.clone());
-    wire_window_controls(&ui);
+    wire_window_controls(&ui, &state, use_custom_titlebar);
     wire_file_browser_callbacks(&ui, &state, enqueue_paths.clone());
     wire_converter_callbacks(
         &ui,
@@ -572,6 +575,19 @@ fn run_app(
             reader.open_paths(launch.initial_files, None);
         } else {
             enqueue_paths(launch.initial_files);
+        }
+    }
+
+    if let Some(geom) = cfg.window_geometry {
+        let w = geom
+            .width
+            .clamp(config::MIN_WINDOW_DIM, config::MAX_WINDOW_DIM);
+        let h = geom
+            .height
+            .clamp(config::MIN_WINDOW_DIM, config::MAX_WINDOW_DIM);
+        ui.window().set_size(slint::PhysicalSize::new(w, h));
+        if let Some((x, y)) = geom.pos {
+            ui.window().set_position(slint::PhysicalPosition::new(x, y));
         }
     }
 

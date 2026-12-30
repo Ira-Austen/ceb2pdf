@@ -679,6 +679,8 @@ struct X11Atoms {
     gtk_theme_variant: Option<Atom>,
     kde_color_scheme: Option<Atom>,
     net_wm_window_radius: Option<Atom>,
+    net_workarea: Option<Atom>,
+    net_current_desktop: Option<Atom>,
 }
 
 struct X11Session {
@@ -702,6 +704,8 @@ impl X11Session {
         let c_gtk_var = conn.intern_atom(false, b"_GTK_THEME_VARIANT").ok();
         let c_kde_scheme = conn.intern_atom(false, b"_KDE_NET_WM_COLOR_SCHEME").ok();
         let c_radius = conn.intern_atom(false, b"_NET_WM_WINDOW_RADIUS").ok();
+        let c_workarea = conn.intern_atom(false, b"_NET_WORKAREA").ok();
+        let c_cur_desktop = conn.intern_atom(false, b"_NET_CURRENT_DESKTOP").ok();
 
         let atom_of = |cookie: Option<
             x11rb::cookie::Cookie<'_, RustConnection, xproto::InternAtomReply>,
@@ -718,6 +722,8 @@ impl X11Session {
             gtk_theme_variant: atom_of(c_gtk_var),
             kde_color_scheme: atom_of(c_kde_scheme),
             net_wm_window_radius: atom_of(c_radius),
+            net_workarea: atom_of(c_workarea),
+            net_current_desktop: atom_of(c_cur_desktop),
         };
         Ok(Self {
             conn,
@@ -756,6 +762,87 @@ where
 fn cached_net_wm_icon() -> &'static [u32] {
     static CACHE: OnceLock<Vec<u32>> = OnceLock::new();
     CACHE.get_or_init(|| icon::render_x11_net_wm_icon_argb32(ICON_SIZES))
+}
+
+/// Read the active virtual desktop's `_NET_WORKAREA` rectangle from the X11 root window
+/// so initial centering and clamping avoid overlapping panels/taskbars (e.g. `ukui-panel`).
+pub fn x11_workarea() -> Option<crate::window_geometry::ScreenRect> {
+    let mut result = None;
+    with_x11_session("x11_workarea", 0, |session| {
+        let Some(screen) = session.conn.setup().roots.get(session.screen_num) else {
+            return true;
+        };
+        let Some(workarea_atom) = session.atoms.net_workarea else {
+            return true;
+        };
+        let mut conn_ok = true;
+        let desktop_idx = match session.atoms.net_current_desktop {
+            Some(atom) => {
+                match session
+                    .conn
+                    .get_property(false, screen.root, atom, AtomEnum::CARDINAL, 0, 1)
+                {
+                    Ok(cookie) => match cookie.reply() {
+                        Ok(reply) => reply.value32().and_then(|mut it| it.next()).unwrap_or(0),
+                        Err(x11rb::errors::ReplyError::ConnectionError(_)) => {
+                            conn_ok = false;
+                            0
+                        }
+                        Err(_) => 0,
+                    },
+                    Err(_) => {
+                        conn_ok = false;
+                        0
+                    }
+                }
+            }
+            None => 0,
+        } as usize;
+        if !conn_ok {
+            return false;
+        }
+        match session.conn.get_property(
+            false,
+            screen.root,
+            workarea_atom,
+            AtomEnum::CARDINAL,
+            0,
+            64,
+        ) {
+            Ok(cookie) => match cookie.reply() {
+                Ok(reply) => {
+                    if let Some(iter) = reply.value32() {
+                        let vals: Vec<u32> = iter.collect();
+                        let fits = desktop_idx
+                            .checked_add(1)
+                            .and_then(|n| n.checked_mul(4))
+                            .is_some_and(|end| end <= vals.len());
+                        let base = if fits { desktop_idx * 4 } else { 0 };
+                        if vals.len() >= base + 4
+                            && let (Ok(x), Ok(y)) =
+                                (i32::try_from(vals[base]), i32::try_from(vals[base + 1]))
+                        {
+                            let width = vals[base + 2];
+                            let height = vals[base + 3];
+                            if width > 0 && height > 0 {
+                                result = Some(crate::window_geometry::ScreenRect {
+                                    x,
+                                    y,
+                                    width,
+                                    height,
+                                });
+                            }
+                        }
+                    }
+                }
+                Err(x11rb::errors::ReplyError::ConnectionError(_)) => conn_ok = false,
+                Err(_) => {}
+            },
+            Err(_) => conn_ok = false,
+        }
+        conn_ok
+    });
+    result
 }
 
 /// Write multi-size `_NET_WM_ICON` and (when `full`) ICCCM/EWMH taskbar identity properties.
