@@ -2,6 +2,15 @@
 
 本项目的所有重要变更都将记录在此文件中。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 
+## [v0.4.4] - 2026-12-30
+
+### 🖥️ 窗口体验
+- 首次启动或原显示器断开时，窗口自动在当前显示器工作区居中（Linux X11 读取 `_NET_WORKAREA` 避开任务栏且不跨双屏中缝）。
+- 复用现有 `ceb2pdf.ini` 持久化上次关闭的窗口位置、尺寸与最大化状态（`window_x`、`window_y`、`window_width`、`window_height`、`window_maximized`），修复银河麒麟 `ukui-kwin` 双击打开文件时窗口落点随机漂移的问题。
+- 针对混合 DPI 多屏、Wayland 仅尺寸记录、最大化/最小化切换及自绘标题栏关闭路径补齐状态保护与校验。
+
+---
+
 ## [v0.4.3] - 2026-12-29
 
 ### 📖 阅读器
