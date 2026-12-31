@@ -130,6 +130,23 @@ pub fn center_in_rect(workarea: ScreenRect, outer_w: u32, outer_h: u32) -> (i32,
     )
 }
 
+/// Guard against bogus WM frame extents (e.g. `winit` X11 `get_frame_extents_heuristic`
+/// returning the full screen/parent container height before `deepin-kwin` sets `_NET_FRAME_EXTENTS`).
+fn sanitize_frame_pad(frame_pad: (u32, u32), area: ScreenRect, scale_factor: f64) -> (u32, u32) {
+    let max_pad = (240.0 * scale_factor).round() as u32;
+    let sanitize_axis = |pad: u32, dim: u32| {
+        if pad > max_pad || pad.saturating_mul(2) >= dim {
+            0
+        } else {
+            pad
+        }
+    };
+    (
+        sanitize_axis(frame_pad.0, area.width),
+        sanitize_axis(frame_pad.1, area.height),
+    )
+}
+
 fn clamp_inner_to_area(
     w: u32,
     h: u32,
@@ -199,17 +216,18 @@ pub fn resolve_initial_geometry(
     if let Some(geom) = saved
         && let Some((gx, gy)) = geom.pos
     {
-        let outer_rect = ScreenRect {
-            x: gx,
-            y: gy,
-            width: geom.width.saturating_add(frame_pad.0),
-            height: geom.height.saturating_add(frame_pad.1),
-        };
         // Pick the monitor workarea with the largest visible overlap using that monitor's DPI.
         let best_area = workareas
             .iter()
             .copied()
             .filter_map(|(area, sf)| {
+                let pad = sanitize_frame_pad(frame_pad, area, sf);
+                let outer_rect = ScreenRect {
+                    x: gx,
+                    y: gy,
+                    width: geom.width.saturating_add(pad.0),
+                    height: geom.height.saturating_add(pad.1),
+                };
                 let min_vis_w = (f64::from(MIN_VISIBLE_W_LOGICAL) * sf).round().max(80.0) as u32;
                 let min_vis_h = (f64::from(MIN_VISIBLE_H_LOGICAL) * sf).round().max(48.0) as u32;
                 let overlap = outer_rect.intersect(area)?;
@@ -217,19 +235,20 @@ pub fn resolve_initial_geometry(
                     Some((
                         area,
                         sf,
+                        pad,
                         u64::from(overlap.width) * u64::from(overlap.height),
                     ))
                 } else {
                     None
                 }
             })
-            .max_by_key(|(_, _, px)| *px)
-            .map(|(area, sf, _)| (area, sf));
+            .max_by_key(|(_, _, _, px)| *px)
+            .map(|(area, sf, pad, _)| (area, sf, pad));
 
-        if let Some((area, sf)) = best_area {
-            let (cw, ch) = clamp_inner_to_area(geom.width, geom.height, frame_pad, area, sf);
-            let outer_w = cw.saturating_add(frame_pad.0);
-            let outer_h = ch.saturating_add(frame_pad.1);
+        if let Some((area, sf, pad)) = best_area {
+            let (cw, ch) = clamp_inner_to_area(geom.width, geom.height, pad, area, sf);
+            let outer_w = cw.saturating_add(pad.0);
+            let outer_h = ch.saturating_add(pad.1);
             // Keep the titlebar reachable (top >= area.y) and horizontally inside the workarea.
             let max_x = area.right() - i64::from(outer_w);
             let max_y = area.bottom() - i64::from(outer_h);
@@ -255,27 +274,33 @@ pub fn resolve_initial_geometry(
         }
     }
 
-    // No monitor or workarea info available: never overwrite saved position with (0, 0).
+    // No monitor or workarea info available: never overwrite saved position with (0, 0),
+    // but still apply any saved non-default size.
     let Some((area, sf)) = fallback_area else {
-        return ResolvedGeometry {
-            geometry: saved.unwrap_or(WindowGeometry {
+        let geometry = match saved {
+            Some(g) => WindowGeometry {
+                pos: g.pos,
+                width: g.width.clamp(MIN_WINDOW_DIM, MAX_WINDOW_DIM),
+                height: g.height.clamp(MIN_WINDOW_DIM, MAX_WINDOW_DIM),
+            },
+            None => WindowGeometry {
                 pos: None,
                 width: current_inner.0.clamp(1, MAX_WINDOW_DIM),
                 height: current_inner.1.clamp(1, MAX_WINDOW_DIM),
-            }),
+            },
+        };
+        return ResolvedGeometry {
+            geometry,
             was_centered: false,
-            size_changed: false,
+            size_changed: geometry.width != current_inner.0 || geometry.height != current_inner.1,
         };
     };
 
     let base_w = saved.map(|g| g.width).unwrap_or(current_inner.0);
     let base_h = saved.map(|g| g.height).unwrap_or(current_inner.1);
-    let (cw, ch) = clamp_inner_to_area(base_w, base_h, frame_pad, area, sf);
-    let (cx, cy) = center_in_rect(
-        area,
-        cw.saturating_add(frame_pad.0),
-        ch.saturating_add(frame_pad.1),
-    );
+    let pad = sanitize_frame_pad(frame_pad, area, sf);
+    let (cw, ch) = clamp_inner_to_area(base_w, base_h, pad, area, sf);
+    let (cx, cy) = center_in_rect(area, cw.saturating_add(pad.0), ch.saturating_add(pad.1));
     ResolvedGeometry {
         geometry: WindowGeometry {
             pos: Some((cx, cy)),
@@ -534,7 +559,7 @@ mod tests {
         let res_empty_saved =
             resolve_initial_geometry(Some(saved), (1040, 712), (0, 0), 1.0, &[], None, None);
         assert!(!res_empty_saved.was_centered);
-        assert!(!res_empty_saved.size_changed);
+        assert!(res_empty_saved.size_changed);
         assert_eq!(res_empty_saved.geometry, saved);
 
         let res_empty_none =
@@ -617,6 +642,61 @@ mod tests {
                 width: 1300,
                 height: 860,
             })
+        );
+    }
+
+    #[test]
+    fn corrupt_wm_frame_pad_cannot_squash_window_to_top_edge() {
+        let m = mon(0, 0, 1920, 1080, 1.0);
+        let workarea = ScreenRect {
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1040,
+        };
+        let saved = WindowGeometry {
+            pos: Some((440, 164)),
+            width: 1040,
+            height: 712,
+        };
+        // `(880, 368)` isolates `pad > max_pad` (`368 * 2 < 1040`).
+        for bogus_pad in [(0, 1080), (0, 1040), (1920, 0), (1000, 1000), (880, 368)] {
+            let res = resolve_initial_geometry(
+                Some(saved),
+                (1040, 712),
+                bogus_pad,
+                1.0,
+                &[m],
+                Some(m),
+                Some(workarea),
+            );
+            assert_eq!(
+                res.geometry, saved,
+                "bogus frame_pad {bogus_pad:?} must not squash or pin window to y=0"
+            );
+        }
+
+        // First-launch fallback centering also rejects bogus frame_pad.
+        let res_centered = resolve_initial_geometry(
+            None,
+            (1040, 712),
+            (0, 1080),
+            1.0,
+            &[m],
+            Some(m),
+            Some(workarea),
+        );
+        assert!(res_centered.was_centered);
+        assert_eq!(res_centered.geometry, saved);
+
+        // Legitimate HiDPI 2.0x SSD borders `(32, 78)` are preserved.
+        let m2 = mon(0, 0, 3840, 2160, 2.0);
+        let res_hidpi_ssd =
+            resolve_initial_geometry(None, (2080, 1424), (32, 78), 2.0, &[m2], Some(m2), None);
+        assert!(res_hidpi_ssd.was_centered);
+        assert_eq!(
+            res_hidpi_ssd.geometry.pos,
+            Some(((3840 - (2080 + 32)) / 2, (2160 - (1424 + 78)) / 2))
         );
     }
 }

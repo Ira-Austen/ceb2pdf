@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Minimum and maximum persisted window dimensions in physical pixels.
-/// Keeps pre-map X11 sizing safely below `u16::MAX` and avoids multi-GB software framebuffers.
+/// Keeps X11 sizing safely below `u16::MAX` and avoids multi-GB software framebuffers.
 pub const MIN_WINDOW_DIM: u32 = 200;
 pub const MAX_WINDOW_DIM: u32 = 16_384;
 

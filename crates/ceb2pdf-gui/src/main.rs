@@ -183,7 +183,7 @@ fn select_backend(
     force_gpu: bool,
     force_wayland: bool,
     use_custom_titlebar: bool,
-) -> Result<()> {
+) -> Result<bool> {
     #[cfg(target_os = "linux")]
     {
         use slint::winit_030::winit::platform::wayland::WindowAttributesExtWayland;
@@ -216,6 +216,7 @@ fn select_backend(
         if using_wayland {
             let _ = slint::set_xdg_app_id("ceb2pdf");
         }
+        Ok(using_wayland)
     }
 
     #[cfg(not(target_os = "linux"))]
@@ -227,8 +228,8 @@ fn select_backend(
                 .renderer_name("software".into())
                 .select()?;
         }
+        Ok(false)
     }
-    Ok(())
 }
 
 fn spawn_enqueue_and_inspect(
@@ -423,7 +424,7 @@ fn run_app(
     #[cfg(target_os = "linux")]
     let linux_assets = Arc::new(linux_desktop::ensure_desktop_assets());
 
-    select_backend(
+    let using_wayland = select_backend(
         use_software,
         launch.force_gpu,
         launch.force_wayland,
@@ -578,14 +579,20 @@ fn run_app(
         }
     }
 
+    // Apply only saved position pre-map to avoid `ukui-kwin` Smart Placement flash.
+    // Sizing runs after `winit_window().await` once the true monitor DPI scale factor is known,
+    // except on Wayland where Slint's `physical_size_before_scale_factor` guard handles older
+    // compositors that defer `wl_surface.enter` until after the first buffer commit.
     if let Some(geom) = cfg.window_geometry {
-        let w = geom
-            .width
-            .clamp(config::MIN_WINDOW_DIM, config::MAX_WINDOW_DIM);
-        let h = geom
-            .height
-            .clamp(config::MIN_WINDOW_DIM, config::MAX_WINDOW_DIM);
-        ui.window().set_size(slint::PhysicalSize::new(w, h));
+        if using_wayland {
+            let w = geom
+                .width
+                .clamp(config::MIN_WINDOW_DIM, config::MAX_WINDOW_DIM);
+            let h = geom
+                .height
+                .clamp(config::MIN_WINDOW_DIM, config::MAX_WINDOW_DIM);
+            ui.window().set_size(slint::PhysicalSize::new(w, h));
+        }
         if let Some((x, y)) = geom.pos {
             ui.window().set_position(slint::PhysicalPosition::new(x, y));
         }

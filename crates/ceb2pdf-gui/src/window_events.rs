@@ -39,6 +39,20 @@ fn read_live_maximized(
     ww.is_maximized()
 }
 
+fn read_window_position(ww: &WinitWindow, use_custom_titlebar: bool) -> Option<(i32, i32)> {
+    // On Linux X11 with frameless CSD, `outer_position()` invokes `winit`'s
+    // `get_frame_extents_heuristic()` which can climb parent containers before
+    // `deepin-kwin` settles `_NET_FRAME_EXTENTS`; `inner_position()` uses direct
+    // `XTranslateCoordinates` and matches the borderless frame exactly.
+    #[cfg(target_os = "linux")]
+    if use_custom_titlebar {
+        return ww.inner_position().ok().map(|p| (p.x, p.y));
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = use_custom_titlebar;
+    ww.outer_position().ok().map(|p| (p.x, p.y))
+}
+
 fn sample_window_snapshot(
     ww: &WinitWindow,
     ui: Option<&AppWindow>,
@@ -53,7 +67,7 @@ fn sample_window_snapshot(
         read_live_maximized(ww, ui, slint_win, use_custom_titlebar)
     };
     let inner = ww.inner_size();
-    let outer_pos = ww.outer_position().ok().map(|p| (p.x, p.y));
+    let outer_pos = read_window_position(ww, use_custom_titlebar);
     WindowSnapshot {
         outer_pos,
         inner_size: (inner.width, inner.height),
@@ -605,11 +619,15 @@ pub fn spawn_initial_window_setup(ui: &AppWindow, deps: &WindowEventDeps) {
                 .or_else(|| win.available_monitors().next())
                 .map(monitor_info);
             let inner = win.inner_size();
-            let outer = win.outer_size();
-            let frame_pad = (
-                outer.width.saturating_sub(inner.width),
-                outer.height.saturating_sub(inner.height),
-            );
+            let frame_pad = if use_custom_titlebar {
+                (0, 0)
+            } else {
+                let outer = win.outer_size();
+                (
+                    outer.width.saturating_sub(inner.width),
+                    outer.height.saturating_sub(inner.height),
+                )
+            };
             let sf = win.scale_factor();
             #[cfg(target_os = "linux")]
             let desktop_workarea = if xid != 0 {
@@ -641,10 +659,19 @@ pub fn spawn_initial_window_setup(ui: &AppWindow, deps: &WindowEventDeps) {
             }
             if let Some((tx, ty)) = resolved.geometry.pos {
                 let target_pos = PhysicalPosition::new(tx, ty);
-                if win.outer_position().ok() != Some(target_pos) {
+                if read_window_position(&win, use_custom_titlebar) != Some((tx, ty)) {
                     win.set_outer_position(target_pos);
                 }
             }
+            log_debug!(
+                "window",
+                "geometry inputs: inner={}x{} frame_pad={:?} sf={} workarea={:?}",
+                inner.width,
+                inner.height,
+                frame_pad,
+                sf,
+                desktop_workarea
+            );
             log_info!(
                 "window",
                 "initial geometry: saved={:?} resolved={:?} centered={} maximized={}",
@@ -773,7 +800,6 @@ pub fn spawn_initial_window_setup(ui: &AppWindow, deps: &WindowEventDeps) {
             }
             #[cfg(not(target_os = "linux"))]
             {
-                let _ = use_custom_titlebar;
                 let mode = {
                     let mut st = state_init.lock().unwrap();
                     st.system_dark = is_dark;
